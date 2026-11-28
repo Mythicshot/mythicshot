@@ -2981,6 +2981,7 @@ dependencies = [
  "global-hotkey",
  "image",
  "keyring",
+ "libc",
  "log",
  "mythicshot-capture",
  "mythicshot-destinations",
