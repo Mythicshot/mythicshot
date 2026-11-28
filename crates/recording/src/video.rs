@@ -1511,12 +1511,14 @@ mod tests {
         // The frames file itself as the output, under any name that is that file: refused, and
         // neither written over nor removed.
         let codec = Fake::new(Fault::None);
+        // The literal path is caught by comparing the paths; spelled through `.` it is caught
+        // only once both are resolved, the way every other name of the file is.
         let mut own = vec![b.rec.dir.join(FRAMES_FILE), b.rec.dir.join(".").join(FRAMES_FILE)];
         // The name in capitals is that file only on a disk that folds case (Windows, and macOS
-        // as it comes); on one that does not (Linux) it is another file, tried below.
+        // as it comes); on one that does not (Linux) it is another file, see
+        // `the_frames_name_in_capitals_is_another_file_where_the_disk_keeps_case`.
         let upper = b.rec.dir.join(FRAMES_FILE.to_uppercase());
-        let folds_case = std::fs::symlink_metadata(&upper).is_ok();
-        if folds_case {
+        if std::fs::symlink_metadata(&upper).is_ok() {
             own.push(b.rec.dir.join(".").join(FRAMES_FILE.to_uppercase()));
         }
         // A symbolic link to it, where one can be made without asking (not on Windows).
@@ -1533,16 +1535,25 @@ mod tests {
         }
         assert!(codec.touched.lock().unwrap().is_empty());
         assert_eq!(b.frames_bytes(), before);
-        if !folds_case {
-            // There the name in capitals is a new file beside the frames, archived into like
-            // any other output, and the frames file is left as it was.
-            let result = b.rec.archive_video(&Fake::new(Fault::None), &upper, &[], &ANY_SIZE, &|_, _, _| true);
-            assert!(result.is_ok(), "{result:?}");
-            assert!(upper.is_file());
-            std::fs::remove_file(&upper).unwrap();
-        }
-        assert_eq!(b.frames_bytes(), before);
         drop(links);
+    }
+
+    #[test]
+    fn the_frames_name_in_capitals_is_another_file_where_the_disk_keeps_case() {
+        let b = bench(96, 80, 12);
+        let before = b.frames_bytes();
+        let upper = b.rec.dir.join(FRAMES_FILE.to_uppercase());
+        if std::fs::symlink_metadata(&upper).is_ok() {
+            // Windows, and macOS as it comes: the same file, refused in the test above.
+            println!("skipped: this disk folds case");
+            return;
+        }
+        // Linux: a new file beside the frames, archived into like any other output, and the
+        // frames file is left as it was.
+        let result = b.rec.archive_video(&Fake::new(Fault::None), &upper, &[], &ANY_SIZE, &|_, _, _| true);
+        assert!(result.is_ok(), "{result:?}");
+        assert!(upper.is_file());
+        assert_eq!(b.frames_bytes(), before);
     }
 
     #[test]
