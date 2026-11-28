@@ -1180,9 +1180,9 @@ mod tests {
         let out = dir.path().join("out.mkv");
         std::fs::write(&out, b"half a video").unwrap();
         let started = Instant::now();
-        let asked = Cell::new(0usize);
-        let keep_going = |_: usize| {
-            asked.set(asked.get() + 1);
+        let asked = RefCell::new(Vec::new());
+        let keep_going = |done: usize| {
+            asked.borrow_mut().push(done);
             true
         };
         let result = run_encode(stand_in("deaf", &out), BIG, 8, &mut big_frames(), &out, u64::MAX, &keep_going, &limits(400, 60_000));
@@ -1190,7 +1190,24 @@ mod tests {
         // It waited for the bound, was not left to its 120 seconds, and the output is gone.
         assert!(started.elapsed() >= Duration::from_millis(400), "{:?}", started.elapsed());
         assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
-        assert!(asked.get() > 3, "cancel was asked {} times", asked.get());
+        // The bound is only ever found by a look, which asks the cancel first; and with not one
+        // frame taken, every look was made while the first frame waited.
+        assert!(!asked.borrow().is_empty() && asked.borrow().iter().all(|done| *done == 0), "{:?}", asked.borrow());
+        assert!(!out.exists());
+
+        // While the child does not read, the cancel is asked again and again, not once a frame:
+        // a no at the fourth question ends the run, with no frame taken. How many questions fit
+        // into a stall bound depends on how long each wait really takes on a busy computer
+        // (three, once, in 400 ms), so this is shown with a bound that cannot pass first.
+        std::fs::write(&out, b"half a video").unwrap();
+        asked.borrow_mut().clear();
+        let fourth_is_no = |done: usize| {
+            asked.borrow_mut().push(done);
+            asked.borrow().len() < 4
+        };
+        let result = run_encode(stand_in("deaf", &out), BIG, 8, &mut big_frames(), &out, u64::MAX, &fourth_is_no, &limits(60_000, 60_000));
+        assert!(matches!(result, Err(CodecError::Cancelled)), "{result:?}");
+        assert_eq!(*asked.borrow(), [0, 0, 0, 0], "cancel was asked {} times", asked.borrow().len());
         assert!(!out.exists());
 
         // The total bound stops a child too, also one whose output keeps growing.
@@ -1533,16 +1550,30 @@ mod tests {
 
     #[test]
     fn a_stream_that_stops_short_and_hangs_is_stopped_at_the_stall_bound() {
+        // The stall clock starts with the program, so the bound must be longer than the
+        // stand-in (a whole test program) takes to start and write its four frames, or it is
+        // found before the first frame: with the other tests of the crate running, that start
+        // was measured at 1 to 2 s, and the old bound of 400 ms failed two runs in four. The
+        // 8 seconds the run may take hold the start, the bound and the stop, which waits up to
+        // COLLECT (2 s) for the pipe threads; the start may take as long as the bound when
+        // both are 3 s, the most either can have. The clock of the 8 seconds starts when the
+        // run does, not while the command is made (that runs a stand-in of its own to count
+        // its preamble).
+        assert_eq!(COLLECT, Duration::from_secs(2));
+        let stall = Duration::from_secs(3);
+        let cmd = emitting("emit-hang", 4 * FRAME + 500);
         let started = Instant::now();
-        let (result, seen) = decode_from(emitting("emit-hang", 4 * FRAME + 500), 5, &limits(400, 30_000), &|_| true);
+        let (result, seen) = decode_from(cmd, 5, &Limits { stall, ..limits(0, 30_000) }, &|_| true);
         assert!(matches!(result, Err(CodecError::TimedOut { bound: Bound::Stall })), "{result:?}");
         assert_eq!(seen, vec![0, 1, 2, 3]);
+        assert!(started.elapsed() >= stall, "{:?}", started.elapsed());
         assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
         // The same with the caller's own error, and with a panic in it: the child is stopped.
+        let (no_room, panics) = (emitting("emit-hang", 4 * FRAME), emitting("emit-hang", 4 * FRAME));
         let started = Instant::now();
-        let result = run_decode(emitting("emit-hang", 4 * FRAME), FRAME, 5, &mut |_, _| Err("no room".into()), &|_| true, &limits(15_000, 30_000));
+        let result = run_decode(no_room, FRAME, 5, &mut |_, _| Err("no room".into()), &|_| true, &limits(15_000, 30_000));
         assert!(matches!(&result, Err(CodecError::Caller(text)) if text == "no room"), "{result:?}");
-        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_decode(emitting("emit-hang", 4 * FRAME), FRAME, 5, &mut |_, _| panic!("the caller panics"), &|_| true, &limits(15_000, 30_000))));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_decode(panics, FRAME, 5, &mut |_, _| panic!("the caller panics"), &|_| true, &limits(15_000, 30_000))));
         assert!(caught.is_err());
         assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
     }
