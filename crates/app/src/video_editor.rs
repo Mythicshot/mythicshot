@@ -2983,14 +2983,36 @@ mod tests {
         let out = frames(&mut ed);
         let panel = panel_of(&out).unwrap();
         assert!(in_panel(&out, panel, "quality").is_none() && in_panel(&out, panel, "fps").is_none() && in_panel(&out, panel, "Loop forever").is_some());
-        // A video format: its fps and no looping, when ffmpeg is there to make it (else it gives way to GIF, as the export panel does).
+        // A video format: its fps and no looping when ffmpeg is there to make it, and shown as GIF
+        // (kept as MP4) when there is none, as the export panel does. What the search found is
+        // set here, never read from this computer: other tests in this run may have looked.
+        let found = FfmpegForTest::set(Found::Ok);
         ed.video.as_mut().unwrap().format = Format::Mp4;
         let out = frames(&mut ed);
         let panel = panel_of(&out).unwrap();
-        if ed.video.as_ref().unwrap().format == Format::Mp4 {
-            assert!(in_panel(&out, panel, "fps").is_some() && in_panel(&out, panel, "Loop forever").is_none() && in_panel(&out, panel, "quality").is_none());
-        } else {
-            assert!(in_panel(&out, panel, "quality").is_some() && in_panel(&out, panel, "fps").is_none());
+        assert!(in_panel(&out, panel, "fps").is_some() && in_panel(&out, panel, "Loop forever").is_none() && in_panel(&out, panel, "quality").is_none());
+        drop(found);
+        let _found = FfmpegForTest::set(Found::None);
+        let out = frames(&mut ed);
+        let panel = panel_of(&out).unwrap();
+        assert!(in_panel(&out, panel, "quality").is_some() && in_panel(&out, panel, "Loop forever").is_some() && in_panel(&out, panel, "fps").is_none(), "shown as GIF");
+        assert_eq!(ed.video.as_ref().unwrap().format, Format::Mp4, "kept as MP4");
+    }
+
+    /// Says what the search for ffmpeg found for the Timeline view's panel, on this test's thread,
+    /// until dropped.
+    struct FfmpegForTest;
+
+    impl FfmpegForTest {
+        fn set(found: Found) -> FfmpegForTest {
+            FFMPEG_FOR_TEST.with(|f| f.set(Some(found)));
+            FfmpegForTest
+        }
+    }
+
+    impl Drop for FfmpegForTest {
+        fn drop(&mut self) {
+            FFMPEG_FOR_TEST.with(|f| f.set(None));
         }
     }
 
