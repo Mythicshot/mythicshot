@@ -90,6 +90,8 @@ mod tests {
         assert!(matches!(asked.as_slice(), [a] if a.starts_with("print ")), "{asked:?}");
     }
 
+    /// Windows hands the capture to the mail app as an attachment (Simple MAPI).
+    #[cfg(windows)]
     #[test]
     fn no_mail_app_is_opened() {
         let tmp = tempfile::tempdir().unwrap();
@@ -97,6 +99,17 @@ mod tests {
         assert_eq!(dest::send(DestId::Email, &picture(), &context(tmp.path())), Ok(Sent::EmailOpened));
         let asked = stubs::take();
         assert!(matches!(asked.as_slice(), [a] if a.starts_with("email ") && a.ends_with("(Stub)")), "{asked:?}");
+    }
+
+    /// Other systems have no attachment call: the capture goes on the clipboard and a new email
+    /// is opened by its link, both stand-ins here.
+    #[cfg(not(windows))]
+    #[test]
+    fn no_mail_app_is_opened() {
+        let tmp = tempfile::tempdir().unwrap();
+        stubs::take();
+        assert_eq!(dest::send(DestId::Email, &picture(), &context(tmp.path())), Ok(Sent::EmailFallback));
+        assert_eq!(stubs::take(), ["clipboard image 4x3", "open url mailto:?subject=Stub"]);
     }
 
     #[test]
