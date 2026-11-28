@@ -746,9 +746,12 @@ impl Staged {
         // names of one file succeeds and does nothing, so the temporary name would stay
         // beside the frames: it is removed here. The file under the real name is the same data
         // and stays. After any other rename the temporary name is gone and this finds nothing.
-        // A removal that fails leaves the save as done as it is; the name is this call's own.
-        if std::fs::symlink_metadata(&self.frames_tmp).is_ok() {
-            let _ = patiently(|| std::fs::remove_file(&self.frames_tmp));
+        // A removal that fails leaves the save as done as it is, and says so in the program's
+        // log (`crash.log`, which takes the errors of every library): one line, never a path.
+        if std::fs::symlink_metadata(&self.frames_tmp).is_ok()
+            && let Err(e) = patiently(|| std::fs::remove_file(&self.frames_tmp))
+        {
+            log::error!("{}", leftover_line(&e));
         }
         Ok(())
     }
@@ -766,6 +769,12 @@ impl Staged {
             let _ = std::fs::remove_file(&self.frames);
         }
     }
+}
+
+/// What the log says when a save's own temporary name could not be removed. The error's text
+/// is the system's own and holds no path; the line never names the folder.
+fn leftover_line(e: &io::Error) -> String {
+    format!("The recording was saved, but a temporary file beside it could not be removed ({e}).")
 }
 
 /// Try a rename or a removal again for half a second while another program has the file open.
@@ -1194,6 +1203,17 @@ mod tests {
         let second = folder(tmp.path(), "second");
         assert_eq!(again.save_into(&second), Ok(as_frames(size)));
         assert_every_frame(&opened(&second));
+    }
+
+    #[test]
+    fn the_line_for_a_temporary_file_left_behind_names_no_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let named = folder(tmp.path(), "a-folder-of-the-users-own");
+        // A folder cannot be removed as a file: a real error of the removal, from a real path.
+        let e = std::fs::remove_file(&named).unwrap_err();
+        let line = leftover_line(&e);
+        assert!(line.starts_with("The recording was saved, but a temporary file beside it could not be removed ("), "{line}");
+        assert!(!line.contains("a-folder-of-the-users-own") && !line.contains(&*tmp.path().to_string_lossy()), "{line}");
     }
 
     #[test]

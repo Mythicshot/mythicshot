@@ -3041,6 +3041,7 @@ dependencies = [
  "gifski",
  "image",
  "imgref",
+ "log",
  "pinray",
  "png",
  "rgb",
