@@ -1508,14 +1508,41 @@ mod tests {
         let result = other.archive_video(&Fake::new(Fault::None), &b.out, &[], &ANY_SIZE, &|_, _, _| true);
         assert!(matches!(result, Err(ArchiveError::Unusable(_))), "{result:?}");
         assert!(!b.out.exists());
-        // The frames file itself as the output: refused, and neither written over nor removed.
+        // The frames file itself as the output, under any name that is that file: refused, and
+        // neither written over nor removed.
         let codec = Fake::new(Fault::None);
-        for own in [b.rec.dir.join(FRAMES_FILE), b.rec.dir.join(".").join(FRAMES_FILE.to_uppercase())] {
-            let result = b.rec.archive_video(&codec, &own, &[], &ANY_SIZE, &|_, _, _| true);
-            assert!(matches!(result, Err(ArchiveError::Unusable(_))), "{result:?}");
+        let mut own = vec![b.rec.dir.join(FRAMES_FILE), b.rec.dir.join(".").join(FRAMES_FILE)];
+        // The name in capitals is that file only on a disk that folds case (Windows, and macOS
+        // as it comes); on one that does not (Linux) it is another file, tried below.
+        let upper = b.rec.dir.join(FRAMES_FILE.to_uppercase());
+        let folds_case = std::fs::symlink_metadata(&upper).is_ok();
+        if folds_case {
+            own.push(b.rec.dir.join(".").join(FRAMES_FILE.to_uppercase()));
+        }
+        // A symbolic link to it, where one can be made without asking (not on Windows).
+        let links = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            let link = links.path().join("frames.mkv");
+            std::os::unix::fs::symlink(b.rec.dir.join(FRAMES_FILE), &link).unwrap();
+            own.push(link);
+        }
+        for own in &own {
+            let result = b.rec.archive_video(&codec, own, &[], &ANY_SIZE, &|_, _, _| true);
+            assert!(matches!(result, Err(ArchiveError::Unusable(_))), "{}: {result:?}", own.display());
         }
         assert!(codec.touched.lock().unwrap().is_empty());
         assert_eq!(b.frames_bytes(), before);
+        if !folds_case {
+            // There the name in capitals is a new file beside the frames, archived into like
+            // any other output, and the frames file is left as it was.
+            let result = b.rec.archive_video(&Fake::new(Fault::None), &upper, &[], &ANY_SIZE, &|_, _, _| true);
+            assert!(result.is_ok(), "{result:?}");
+            assert!(upper.is_file());
+            std::fs::remove_file(&upper).unwrap();
+        }
+        assert_eq!(b.frames_bytes(), before);
+        drop(links);
     }
 
     #[test]
