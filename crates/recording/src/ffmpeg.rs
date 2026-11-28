@@ -422,12 +422,15 @@ struct Limits {
     stall: Duration,
     total: Duration,
     poll: Duration,
+    /// What the bounds are measured with: always [`Instant::now`], except in a test that has
+    /// to hold time still while a stand-in starts.
+    clock: fn() -> Instant,
 }
 
 impl Limits {
     fn for_frames(frames: usize) -> Limits {
         let per_frame = PER_FRAME.checked_mul(u32::try_from(frames).unwrap_or(u32::MAX)).unwrap_or(Duration::MAX);
-        Limits { stall: STALL, total: BASE_TIME.saturating_add(per_frame), poll: POLL }
+        Limits { stall: STALL, total: BASE_TIME.saturating_add(per_frame), poll: POLL, clock: Instant::now }
     }
 }
 
@@ -440,18 +443,19 @@ struct Watch<'a> {
 
 impl<'a> Watch<'a> {
     fn start(limits: &'a Limits) -> Self {
-        let now = Instant::now();
+        let now = (limits.clock)();
         Watch { limits, started: now, moved: now }
     }
 
     fn moved(&mut self) {
-        self.moved = Instant::now();
+        self.moved = (self.limits.clock)();
     }
 
     fn check(&self) -> Result<(), CodecError> {
-        if self.started.elapsed() > self.limits.total {
+        let now = (self.limits.clock)();
+        if now.saturating_duration_since(self.started) > self.limits.total {
             Err(CodecError::TimedOut { bound: Bound::Total })
-        } else if self.moved.elapsed() > self.limits.stall {
+        } else if now.saturating_duration_since(self.moved) > self.limits.stall {
             Err(CodecError::TimedOut { bound: Bound::Stall })
         } else {
             Ok(())
@@ -1165,8 +1169,38 @@ mod tests {
         cmd
     }
 
+    thread_local! {
+        /// The instant [`held_clock`] answers while held. Of this thread only: the watch of a
+        /// run is kept on the thread that calls the runner.
+        static HELD: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    /// A clock for [`Limits::clock`] that stands still while [`hold_clock`] holds it, and is
+    /// the real one otherwise.
+    fn held_clock() -> Instant {
+        HELD.with(Cell::get).unwrap_or_else(Instant::now)
+    }
+
+    fn hold_clock() {
+        HELD.with(|held| held.set(Some(Instant::now())));
+    }
+
+    fn release_clock() {
+        HELD.with(|held| held.set(None));
+    }
+
+    #[test]
+    fn the_held_clock_stands_still_until_it_is_released() {
+        hold_clock();
+        let a = held_clock();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(held_clock(), a);
+        release_clock();
+        assert!(held_clock() >= a + Duration::from_millis(20));
+    }
+
     fn limits(stall_ms: u64, total_ms: u64) -> Limits {
-        Limits { stall: Duration::from_millis(stall_ms), total: Duration::from_millis(total_ms), poll: Duration::from_millis(20) }
+        Limits { stall: Duration::from_millis(stall_ms), total: Duration::from_millis(total_ms), poll: Duration::from_millis(20), clock: Instant::now }
     }
 
     /// Frames of one megabyte, more than a pipe takes without a reader.
@@ -1577,32 +1611,71 @@ mod tests {
 
     #[test]
     fn a_stream_that_stops_short_and_hangs_is_stopped_at_the_stall_bound() {
-        // The stall clock starts with the program, so the bound must be longer than the
-        // stand-in (a whole test program) takes to start and write its four frames, or it is
-        // found before the first frame: with the other tests of the crate running, that start
-        // was measured at 1 to 2 s, and the old bound of 400 ms failed two runs in four. The
-        // 8 seconds the run may take hold the start, the bound and the stop, which waits up to
-        // COLLECT (2 s) for the pipe threads; the start may take as long as the bound when
-        // both are 3 s, the most either can have. The clock of the 8 seconds starts when the
-        // run does, not while the command is made (that runs a stand-in of its own to count
-        // its preamble).
-        assert_eq!(COLLECT, Duration::from_secs(2));
-        let stall = Duration::from_secs(3);
+        // The stall clock starts with the program, and the stand-in (a whole test program) can
+        // take seconds to start on a busy computer: with the real clock any bound is a bet on
+        // that. So the run's clock is held still until the fourth frame is handed over, and
+        // runs as the real one from then on. What is measured is then only what the name says:
+        // the four frames come, and from the last of them the hang is stopped at the bound.
+        let stall = Duration::from_millis(400);
         let cmd = emitting("emit-hang", 4 * FRAME + 500);
-        let started = Instant::now();
-        let (result, seen) = decode_from(cmd, 5, &Limits { stall, ..limits(0, 30_000) }, &|_| true);
+        let mut seen = Vec::new();
+        let last = Cell::new(None);
+        let mut each = |i: usize, px: &[u8]| {
+            assert_eq!(px.len(), FRAME);
+            seen.push(i);
+            if i == 3 {
+                release_clock();
+                last.set(Some(Instant::now()));
+            }
+            Ok(())
+        };
+        hold_clock();
+        let result = run_decode(cmd, FRAME, 5, &mut each, &|_| true, &Limits { stall, clock: held_clock, ..limits(0, 30_000) });
+        release_clock();
         assert!(matches!(result, Err(CodecError::TimedOut { bound: Bound::Stall })), "{result:?}");
         assert_eq!(seen, vec![0, 1, 2, 3]);
-        assert!(started.elapsed() >= stall, "{:?}", started.elapsed());
-        assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
-        // The same with the caller's own error, and with a panic in it: the child is stopped.
+        // Not before the bound, counted from the last frame; and not far after it: the stop
+        // waits at most COLLECT (2 s) for the pipe threads, and a run that waited out the
+        // stand-in's 15 s hang instead would take far longer than the 1 s left over.
+        let after = last.get().expect("the fourth frame came").elapsed();
+        assert_eq!(COLLECT, Duration::from_secs(2));
+        assert!(after >= stall, "{after:?}");
+        assert!(after < stall + COLLECT + Duration::from_secs(1), "{after:?}");
+        // The same with the caller's own error, and with a panic in it: the child is stopped,
+        // counted from when the caller's function was handed the first frame.
         let (no_room, panics) = (emitting("emit-hang", 4 * FRAME), emitting("emit-hang", 4 * FRAME));
-        let started = Instant::now();
-        let result = run_decode(no_room, FRAME, 5, &mut |_, _| Err("no room".into()), &|_| true, &limits(15_000, 30_000));
+        let asked = Cell::new(None);
+        let result = run_decode(
+            no_room,
+            FRAME,
+            5,
+            &mut |_, _| {
+                asked.set(Some(Instant::now()));
+                Err("no room".into())
+            },
+            &|_| true,
+            &limits(15_000, 30_000),
+        );
         assert!(matches!(&result, Err(CodecError::Caller(text)) if text == "no room"), "{result:?}");
-        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_decode(panics, FRAME, 5, &mut |_, _| panic!("the caller panics"), &|_| true, &limits(15_000, 30_000))));
+        let took = asked.get().expect("the caller was asked").elapsed();
+        assert!(took < Duration::from_secs(8), "{took:?}");
+        let asked = Cell::new(None);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_decode(
+                panics,
+                FRAME,
+                5,
+                &mut |_, _| {
+                    asked.set(Some(Instant::now()));
+                    panic!("the caller panics")
+                },
+                &|_| true,
+                &limits(15_000, 30_000),
+            )
+        }));
         assert!(caught.is_err());
-        assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+        let took = asked.get().expect("the caller was asked").elapsed();
+        assert!(took < Duration::from_secs(8), "{took:?}");
     }
 
     #[test]
