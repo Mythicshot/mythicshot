@@ -152,10 +152,26 @@ fn process_alive(pid: u32) -> bool {
             }
         }
     }
-    #[cfg(not(windows))]
+    // Signal 0 asks the system whether the process exists and sends nothing. There is no /proc
+    // on every system (macOS has none), so it is not looked at. A process of another user exists
+    // too (EPERM). An id that cannot name one process has no owner: 0 addresses the caller's
+    // process group, and an id past the system's range is none.
+    #[cfg(unix)]
     {
-        let proc = Path::new("/proc");
-        !proc.is_dir() || proc.join(pid.to_string()).exists()
+        let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
+        if pid <= 0 {
+            return false;
+        }
+        // SAFETY: signal 0 is never delivered; the call only checks the id.
+        if unsafe { libc::kill(pid, 0) } == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = pid;
+        true
     }
 }
 

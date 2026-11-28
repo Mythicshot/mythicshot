@@ -2,6 +2,11 @@
 
 Every merged fix or update gets the next version number (0.2.1, 0.2.2, and so on) and one entry here, newest first. The version shows in Mythicshot under Preferences.
 
+## 0.2.45 (2026-11-28)
+
+- On macOS and Linux, a site left locked by an export that had already ended can be added to again right away, instead of after two hours. Windows already worked this way.
+- The tests no longer depend on a video tool being installed, on Windows paths or on Windows-only file behaviour, so the automatic checks can pass on Windows, macOS and Linux. Not confirmed on macOS and Linux until those checks have run.
+
 ## 0.2.44 (2026-11-28)
 
 - Preferences › General has "Zoom with Ctrl + and Ctrl -", on by default. Turned off, Ctrl and plus, minus or 0 no longer zoom Mythicshot's windows, and reach the field you type in like any other key. Turning it off also puts the zoom back to 100%.

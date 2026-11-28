@@ -475,7 +475,15 @@ pub(crate) mod tests {
 
     #[test]
     fn the_readme_is_looked_for_beside_the_program() {
-        let exe = std::path::Path::new(r"C:\Program Files\Mythicshot\mythicshot.exe");
-        assert_eq!(readme_beside(exe), std::path::Path::new(r"C:\Program Files\Mythicshot\README.md"));
+        // A folder of this system, with this system's separator.
+        let folder = std::env::temp_dir().join("Program Files").join("Mythicshot");
+        assert_eq!(readme_beside(&folder.join("mythicshot.exe")), folder.join("README.md"));
+        assert_eq!(readme_beside(&folder.join("mythicshot")), folder.join("README.md"), "a program without an extension");
+        // Where the installer puts it on Windows.
+        #[cfg(windows)]
+        {
+            let exe = std::path::Path::new(r"C:\Program Files\Mythicshot\mythicshot.exe");
+            assert_eq!(readme_beside(exe), std::path::Path::new(r"C:\Program Files\Mythicshot\README.md"));
+        }
     }
 }
