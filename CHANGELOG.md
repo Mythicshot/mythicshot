@@ -2,6 +2,12 @@
 
 Every merged fix or update gets the next version number (0.2.1, 0.2.2, and so on) and one entry here, newest first. The version shows in Mythicshot under Preferences.
 
+## 0.2.46 (2026-11-28)
+
+- On macOS and Linux, saving a recording again into the same folder no longer leaves a temporary file beside it. Windows already worked this way.
+- If a temporary file beside a saved recording cannot be removed, the log says so, without naming the folder.
+- More tests hold on macOS and Linux and on a busy computer: the archive, encode-stall and decode-stall tests. Not confirmed on macOS and Linux until the automatic checks have run.
+
 ## 0.2.45 (2026-11-28)
 
 - On macOS and Linux, a site left locked by an export that had already ended can be added to again right away, instead of after two hours. Windows already worked this way.

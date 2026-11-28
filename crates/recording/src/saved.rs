@@ -740,7 +740,20 @@ impl Staged {
                 _ => {}
             }
         }
-        patiently(|| std::fs::rename(&self.frames_tmp, &self.frames))
+        patiently(|| std::fs::rename(&self.frames_tmp, &self.frames))?;
+        // Saved again into the folder it was linked into before, the temporary name is a
+        // second link to the very file already in place. Outside Windows a rename between two
+        // names of one file succeeds and does nothing, so the temporary name would stay
+        // beside the frames: it is removed here. The file under the real name is the same data
+        // and stays. After any other rename the temporary name is gone and this finds nothing.
+        // A removal that fails leaves the save as done as it is, and says so in the program's
+        // log (`crash.log`, which takes the errors of every library): one line, never a path.
+        if std::fs::symlink_metadata(&self.frames_tmp).is_ok()
+            && let Err(e) = patiently(|| std::fs::remove_file(&self.frames_tmp))
+        {
+            log::error!("{}", leftover_line(&e));
+        }
+        Ok(())
     }
 
     fn swap_index(&self) -> io::Result<()> {
@@ -756,6 +769,12 @@ impl Staged {
             let _ = std::fs::remove_file(&self.frames);
         }
     }
+}
+
+/// What the log says when a save's own temporary name could not be removed. The error's text
+/// is the system's own and holds no path; the line never names the folder.
+fn leftover_line(e: &io::Error) -> String {
+    format!("The recording was saved, but a temporary file beside it could not be removed ({e}).")
 }
 
 /// Try a rename or a removal again for half a second while another program has the file open.
@@ -1187,6 +1206,17 @@ mod tests {
     }
 
     #[test]
+    fn the_line_for_a_temporary_file_left_behind_names_no_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let named = folder(tmp.path(), "a-folder-of-the-users-own");
+        // A folder cannot be removed as a file: a real error of the removal, from a real path.
+        let e = std::fs::remove_file(&named).unwrap_err();
+        let line = leftover_line(&e);
+        assert!(line.starts_with("The recording was saved, but a temporary file beside it could not be removed ("), "{line}");
+        assert!(!line.contains("a-folder-of-the-users-own") && !line.contains(&*tmp.path().to_string_lossy()), "{line}");
+    }
+
+    #[test]
     fn saving_needs_a_folder_that_exists_and_a_recording_with_frames() {
         let tmp = tempfile::tempdir().unwrap();
         let rec = recorded(tmp.path());
@@ -1204,8 +1234,10 @@ mod tests {
         let rec = recorded(tmp.path());
         let kept = folder(tmp.path(), "kept");
         rec.save_into(&kept).unwrap();
-        // The same recording saved again from its temp folder, by link and by copy.
+        // The same recording saved again from its temp folder, by link and by copy. The link
+        // is a second name of the frames file already there; no temporary name stays behind.
         let size = rec.save_into(&kept).unwrap().bytes;
+        assert_eq!(names(&kept), [FRAMES_FILE, INDEX_FILE]);
         assert_eq!(rec.save_with(&kept, no_link, copy_whole), Ok(as_frames(size)));
         assert_eq!(names(&kept), [FRAMES_FILE, INDEX_FILE]);
         // A save that fails leaves the frames that were there before it.
@@ -2044,6 +2076,10 @@ mod tests {
 
         // By link: no copy is made, and neither the frames nor a format-1 index are written.
         let linked = folder(tmp.path(), "linked");
+        assert_eq!(expanded.save_with(&linked, |from, to| std::fs::hard_link(from, to), no_copy), Ok(as_video));
+        is_the_video_form(&linked);
+        // Kept again into the same folder by link: the new link is a second name of the video
+        // already there, and no temporary name is left beside it.
         assert_eq!(expanded.save_with(&linked, |from, to| std::fs::hard_link(from, to), no_copy), Ok(as_video));
         is_the_video_form(&linked);
         // By copy when a link cannot be made.
