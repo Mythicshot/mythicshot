@@ -154,8 +154,8 @@ fn process_alive(pid: u32) -> bool {
     }
     // Signal 0 asks the system whether the process exists and sends nothing. There is no /proc
     // on every system (macOS has none), so it is not looked at. A process of another user exists
-    // too (EPERM). An id that cannot name one process (0 and the negative ones address groups)
-    // has no owner.
+    // too (EPERM). An id that cannot name one process has no owner: 0 addresses the caller's
+    // process group, and an id past the system's range is none.
     #[cfg(unix)]
     {
         let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
