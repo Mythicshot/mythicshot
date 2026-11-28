@@ -740,7 +740,17 @@ impl Staged {
                 _ => {}
             }
         }
-        patiently(|| std::fs::rename(&self.frames_tmp, &self.frames))
+        patiently(|| std::fs::rename(&self.frames_tmp, &self.frames))?;
+        // Saved again into the folder it was linked into before, the temporary name is a
+        // second link to the very file already in place. Outside Windows a rename between two
+        // names of one file succeeds and does nothing, so the temporary name would stay
+        // beside the frames: it is removed here. The file under the real name is the same data
+        // and stays. After any other rename the temporary name is gone and this finds nothing.
+        // A removal that fails leaves the save as done as it is; the name is this call's own.
+        if std::fs::symlink_metadata(&self.frames_tmp).is_ok() {
+            let _ = patiently(|| std::fs::remove_file(&self.frames_tmp));
+        }
+        Ok(())
     }
 
     fn swap_index(&self) -> io::Result<()> {
@@ -1204,8 +1214,10 @@ mod tests {
         let rec = recorded(tmp.path());
         let kept = folder(tmp.path(), "kept");
         rec.save_into(&kept).unwrap();
-        // The same recording saved again from its temp folder, by link and by copy.
+        // The same recording saved again from its temp folder, by link and by copy. The link
+        // is a second name of the frames file already there; no temporary name stays behind.
         let size = rec.save_into(&kept).unwrap().bytes;
+        assert_eq!(names(&kept), [FRAMES_FILE, INDEX_FILE]);
         assert_eq!(rec.save_with(&kept, no_link, copy_whole), Ok(as_frames(size)));
         assert_eq!(names(&kept), [FRAMES_FILE, INDEX_FILE]);
         // A save that fails leaves the frames that were there before it.
@@ -2044,6 +2056,10 @@ mod tests {
 
         // By link: no copy is made, and neither the frames nor a format-1 index are written.
         let linked = folder(tmp.path(), "linked");
+        assert_eq!(expanded.save_with(&linked, |from, to| std::fs::hard_link(from, to), no_copy), Ok(as_video));
+        is_the_video_form(&linked);
+        // Kept again into the same folder by link: the new link is a second name of the video
+        // already there, and no temporary name is left beside it.
         assert_eq!(expanded.save_with(&linked, |from, to| std::fs::hard_link(from, to), no_copy), Ok(as_video));
         is_the_video_form(&linked);
         // By copy when a link cannot be made.
