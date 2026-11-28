@@ -1667,16 +1667,11 @@ mod tests {
     #[test]
     fn a_project_that_cannot_be_rewritten_is_converted_once_and_not_again_in_this_run() {
         alone("a_project_that_cannot_be_rewritten_is_converted_once_and_not_again_in_this_run", || {
-            let read_only = |path: &Path, on: bool| {
-                let mut permissions = std::fs::metadata(path).unwrap().permissions();
-                permissions.set_readonly(on);
-                std::fs::set_permissions(path, permissions).unwrap();
-            };
             for how in [How::Faithful, How::Shifted] {
                 let w = World::new();
                 let saved = w.save(CH_A);
                 let project_file = saved.dir.join("project.json");
-                read_only(&project_file, true);
+                unrewritable(&saved.dir, &project_file, true);
                 let whole = files(&saved.dir);
                 let fake = Fake::that(how);
                 let gate = open_gate();
@@ -1690,13 +1685,38 @@ mod tests {
                     }
                     assert_eq!(fake.encodes(), 1);
                 });
-                read_only(&project_file, false);
+                unrewritable(&saved.dir, &project_file, false);
                 assert_eq!((files(&saved.dir) == whole, w.converting_folders(), w.info(CH_A).form), (true, 0, Form::Frames));
                 // Why it was given up is logged, in the store's words, without a name.
                 let lines = lines_without_names(&w);
                 assert!(lines.iter().any(|line| line.contains("keeps its frames") || line.contains("could not be noted")), "{lines:#?}");
             }
         });
+    }
+
+    /// Make a project's file one that cannot be replaced, or undo that. On Windows a read-only
+    /// file is never replaced, also not by a rename. Elsewhere a rename replaces a read-only file
+    /// whenever its folder may be written, so there the folder is made read-only: nothing new can
+    /// be put in it, the video included.
+    fn unrewritable(dir: &Path, project_file: &Path, on: bool) {
+        #[cfg(windows)]
+        {
+            let _ = dir;
+            let mut permissions = std::fs::metadata(project_file).unwrap().permissions();
+            permissions.set_readonly(on);
+            std::fs::set_permissions(project_file, permissions).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = project_file;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(if on { 0o555 } else { 0o755 })).unwrap();
+            if on {
+                // A user the system lets write anywhere (root) would make this test prove nothing.
+                let probe = dir.join("probe");
+                assert!(std::fs::write(&probe, b"").is_err(), "a read-only folder took a new file: run the tests as a user without that power");
+            }
+        }
     }
 
     #[test]
