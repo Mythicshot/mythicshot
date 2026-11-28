@@ -1084,6 +1084,7 @@ mod tests {
     const CHILD_MODE: &str = "MYTHICSHOT_TEST_CHILD";
     const CHILD_FILE: &str = "MYTHICSHOT_TEST_CHILD_FILE";
     const CHILD_BYTES: &str = "MYTHICSHOT_TEST_CHILD_BYTES";
+    const CHILD_READY: &str = "MYTHICSHOT_TEST_CHILD_READY";
 
     /// Not a test of its own: what the stand-in child does when the runner tests start this
     /// test program again with [`CHILD_MODE`] set. Without it, nothing.
@@ -1110,6 +1111,10 @@ mod tests {
                 let mut err = std::io::stderr();
                 for _ in 0..(4 << 10) {
                     err.write_all(&[b'e'; 1 << 10]).unwrap();
+                }
+                // Says, for a test that asks, that it has started and reads from now on.
+                if let Some(ready) = std::env::var_os(CHILD_READY) {
+                    std::fs::write(ready, b"").unwrap();
                 }
                 let read = std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).unwrap();
                 std::fs::write(std::env::var_os(CHILD_FILE).unwrap(), read.to_string()).unwrap();
@@ -1198,14 +1203,15 @@ mod tests {
         // While the child does not read, the cancel is asked again and again, not once a frame:
         // a no at the fourth question ends the run, with no frame taken. How many questions fit
         // into a stall bound depends on how long each wait really takes on a busy computer
-        // (three, once, in 400 ms), so this is shown with a bound that cannot pass first.
+        // (three, once, in 400 ms), so this is shown with a bound four waits cannot reach even
+        // at 2 s each (10 s), short enough that a cancel no longer asked fails within it.
         std::fs::write(&out, b"half a video").unwrap();
         asked.borrow_mut().clear();
         let fourth_is_no = |done: usize| {
             asked.borrow_mut().push(done);
             asked.borrow().len() < 4
         };
-        let result = run_encode(stand_in("deaf", &out), BIG, 8, &mut big_frames(), &out, u64::MAX, &fourth_is_no, &limits(60_000, 60_000));
+        let result = run_encode(stand_in("deaf", &out), BIG, 8, &mut big_frames(), &out, u64::MAX, &fourth_is_no, &limits(10_000, 60_000));
         assert!(matches!(result, Err(CodecError::Cancelled)), "{result:?}");
         assert_eq!(*asked.borrow(), [0, 0, 0, 0], "cancel was asked {} times", asked.borrow().len());
         assert!(!out.exists());
@@ -1444,14 +1450,21 @@ mod tests {
     fn the_probe_returns_when_a_grandchild_still_holds_the_pipe() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("unused");
+        // Each probe below returns after the stand-in's start-up (and its grandchild's), the
+        // wait for the text (COLLECT, 2 s) and the stop's wait for the pipe threads (COLLECT
+        // again): start-up + 4 s. 12 s leaves 8 s for start-ups, which take a second or two on
+        // a busy computer. A probe that waited for the grandchild instead would take its 15 s
+        // nap at least, so 12 s still catches it.
+        assert_eq!(COLLECT, Duration::from_secs(2));
+        let ceiling = Duration::from_secs(12);
         // The program ended well, and its output never ends.
         let started = Instant::now();
         assert!(capture_cmd(stand_in("orphan", &file), Duration::from_secs(10)).is_none());
-        assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+        assert!(started.elapsed() < ceiling, "{:?}", started.elapsed());
         // The program never ends: stopped at the bound, and its output never ends either.
         let started = Instant::now();
         assert!(capture_cmd(stand_in("family", &file), Duration::from_millis(300)).is_none());
-        assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+        assert!(started.elapsed() < ceiling, "{:?}", started.elapsed());
         // A program that ends well by itself is read whole.
         assert!(capture_cmd(stand_in("quiet", &file), Duration::from_secs(10)).is_some());
         assert!(capture_cmd(stand_in("fail", &file), Duration::from_secs(10)).is_none());
@@ -1476,18 +1489,32 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let count = dir.path().join("count.txt");
         let out = dir.path().join("out.mkv");
+        let ready = dir.path().join("ready");
         let mut left = 3;
-        // Every frame takes the caller longer than the stall bound.
+        // Every frame takes the caller longer than the stall bound. The stall clock starts
+        // with the program, so the first frame waits until the stand-in has started and reads
+        // (it says so with a file): its start-up, a second or more on a busy computer, must not
+        // eat the bound before the caller's 700 ms are measured against it. Time the caller
+        // takes is not the program's stall, the waiting included.
         let mut next = |buf: &mut Vec<u8>| {
             if left == 0 {
                 return Ok(false);
+            }
+            if left == 3 {
+                let waited = Instant::now();
+                while !ready.exists() {
+                    assert!(waited.elapsed() < Duration::from_secs(20), "the stand-in never started reading");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
             left -= 1;
             std::thread::sleep(Duration::from_millis(700));
             buf.resize(BIG, 1);
             Ok(true)
         };
-        let result = run_encode(stand_in("flood", &count), BIG, 3, &mut next, &out, u64::MAX, &|_| true, &limits(600, 30_000));
+        let mut cmd = stand_in("flood", &count);
+        cmd.env(CHILD_READY, &ready);
+        let result = run_encode(cmd, BIG, 3, &mut next, &out, u64::MAX, &|_| true, &limits(600, 30_000));
         assert!(result.is_ok(), "{result:?}");
     }
 
