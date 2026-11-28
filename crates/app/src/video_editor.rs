@@ -3113,7 +3113,7 @@ mod tests {
         assert!(!ed.prefs_changed);
 
         // MP4 saved, ffmpeg reported missing: shown as GIF, kept as MP4, nothing saved.
-        FFMPEG_FOR_TEST.with(|f| f.set(Some(Found::None)));
+        let _found = FfmpegForTest::set(Found::None);
         let saved = crate::settings::EditorPrefs { export_format: "mp4".into(), ..prefs.clone() };
         let mut ed = video_editor_with(&tmp.path().join("mp4"), saved.clone());
         ed.video.as_mut().unwrap().format = Format::Mp4;
@@ -3135,7 +3135,6 @@ mod tests {
             sized(&mut ed, &ctx, size, vec![]);
         }
         assert!(!ed.prefs_changed, "once");
-        FFMPEG_FOR_TEST.with(|f| f.set(None));
     }
 
     /// "Delete frame" in the panel, clicked once, deletes the frame once: a later Space or Enter does
