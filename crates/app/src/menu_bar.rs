@@ -545,7 +545,7 @@ pub(crate) mod tests {
         assert!(mythicshot_destinations::is_mail_address(FEEDBACK_ADDRESS));
         // The app's own version, and nothing about the computer.
         assert_eq!(feedback_subject(), concat!("Mythicshot feedback (", env!("CARGO_PKG_VERSION"), ")"));
-        assert_eq!(mythicshot_destinations::mail_link(FEEDBACK_ADDRESS, &feedback_subject()), concat!("mailto:hello@mythicshot.com?subject=Mythicshot%20feedback%20%28", env!("CARGO_PKG_VERSION"), "%29"));
+        assert_eq!(mythicshot_destinations::mail_link(FEEDBACK_ADDRESS, &feedback_subject()), format!("mailto:hello@mythicshot.com?subject=Mythicshot%20feedback%20%28{}%29", mythicshot_destinations::url_escape(env!("CARGO_PKG_VERSION"))));
     }
 
     /// What each entry that leaves the app asks the system to open, through the stand-ins (a test
@@ -558,7 +558,7 @@ pub(crate) mod tests {
         for (request, asked) in [
             (AppRequest::DownloadPage, DOWNLOAD_PAGE.to_string()),
             (AppRequest::ReportProblem, REPORT_PAGE.to_string()),
-            (AppRequest::SendFeedback, format!("mailto:hello@mythicshot.com?subject=Mythicshot%20feedback%20%28{}%29", env!("CARGO_PKG_VERSION"))),
+            (AppRequest::SendFeedback, format!("mailto:hello@mythicshot.com?subject=Mythicshot%20feedback%20%28{}%29", mythicshot_destinations::url_escape(env!("CARGO_PKG_VERSION")))),
         ] {
             assert_eq!(open_link(request), Some(Ok(())), "{request:?}");
             assert_eq!(stubs::take(), [format!("open url {asked}")], "{request:?}");

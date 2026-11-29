@@ -278,7 +278,7 @@ pub fn is_mail_address(address: &str) -> bool {
 pub fn open_new_mail(to: &str, subject: &str) -> Result<(), String> {
     let plain_subject = !subject.is_empty() && subject.chars().count() <= MAX_SUBJECT_CHARS && !subject.chars().any(char::is_control);
     if !is_mail_address(to) || !plain_subject {
-        return Err("that is not an e-mail address that can be opened".to_string());
+        return Err("that message cannot be opened".to_string());
     }
     platform::open_url(&mail_link(to, subject))
 }
@@ -367,7 +367,8 @@ fn unique(path: PathBuf) -> PathBuf {
     (2..).map(|n| dir.join(format!("{stem} ({n}).{ext}"))).find(|p| !p.exists()).expect("a free file name")
 }
 
-fn url_escape(s: &str) -> String {
+/// Percent-encode `s` for a link: every byte but letters, digits and `- _ . ~`.
+pub fn url_escape(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
@@ -472,6 +473,8 @@ mod tests {
     #[test]
     fn url_escaping() {
         assert_eq!(url_escape("Capture 12:30"), "Capture%2012%3A30");
+        // A version with build metadata keeps its plus sign as a plus sign.
+        assert_eq!(url_escape("0.2.47+1"), "0.2.47%2B1");
     }
 
     #[test]
@@ -530,7 +533,7 @@ mod tests {
         let long = "a".repeat(MAX_SUBJECT_CHARS + 1);
         for (to, subject) in [("a@x.dev?cc=b@y.dev", "s"), ("a@x.dev,b@y.dev", "s"), ("calc.exe", "s"), ("https://x.dev/", "s"), ("a@x.dev", ""), ("a@x.dev", "a\nb"), ("a@x.dev", "a\r\nCc: b@y.dev"), ("a@x.dev", long.as_str())] {
             let e = open_new_mail(to, subject).unwrap_err();
-            assert_eq!(e, "that is not an e-mail address that can be opened", "{to:?} {subject:?}");
+            assert_eq!(e, "that message cannot be opened", "{to:?} {subject:?}");
             assert!(!e.contains(to));
         }
         // The plain web address rule is untouched: it still refuses every mailto link.
