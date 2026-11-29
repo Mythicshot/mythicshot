@@ -26,7 +26,7 @@ pub const DOWNLOAD_PAGE: &str = "https://mythicshot.com/download/";
 pub const REPORT_PAGE: &str = "https://github.com/Mythicshot/mythicshot/issues/new";
 
 /// Where "Send feedback" addresses its new message.
-pub const FEEDBACK_ADDRESS: &str = "hello@mythicshot.com";
+pub const FEEDBACK_ADDRESS: &str = "support@mythicshot.com";
 
 /// The subject of the message "Send feedback" opens: the app's own version and nothing else, so
 /// nothing about the computer goes with it.
@@ -541,11 +541,11 @@ pub(crate) mod tests {
     fn the_ways_to_reach_the_makers_are_fixed() {
         assert_eq!(REPORT_PAGE, "https://github.com/Mythicshot/mythicshot/issues/new");
         assert!(mythicshot_destinations::is_web_link(REPORT_PAGE), "a link the browser is asked to open");
-        assert_eq!(FEEDBACK_ADDRESS, "hello@mythicshot.com");
+        assert_eq!(FEEDBACK_ADDRESS, "support@mythicshot.com");
         assert!(mythicshot_destinations::is_mail_address(FEEDBACK_ADDRESS));
         // The app's own version, and nothing about the computer.
         assert_eq!(feedback_subject(), concat!("Mythicshot feedback (", env!("CARGO_PKG_VERSION"), ")"));
-        assert_eq!(mythicshot_destinations::mail_link(FEEDBACK_ADDRESS, &feedback_subject()), format!("mailto:hello@mythicshot.com?subject=Mythicshot%20feedback%20%28{}%29", mythicshot_destinations::url_escape(env!("CARGO_PKG_VERSION"))));
+        assert_eq!(mythicshot_destinations::mail_link(FEEDBACK_ADDRESS, &feedback_subject()), format!("mailto:support@mythicshot.com?subject=Mythicshot%20feedback%20%28{}%29", mythicshot_destinations::url_escape(env!("CARGO_PKG_VERSION"))));
     }
 
     /// What each entry that leaves the app asks the system to open, through the stand-ins (a test
@@ -558,7 +558,7 @@ pub(crate) mod tests {
         for (request, asked) in [
             (AppRequest::DownloadPage, DOWNLOAD_PAGE.to_string()),
             (AppRequest::ReportProblem, REPORT_PAGE.to_string()),
-            (AppRequest::SendFeedback, format!("mailto:hello@mythicshot.com?subject=Mythicshot%20feedback%20%28{}%29", mythicshot_destinations::url_escape(env!("CARGO_PKG_VERSION")))),
+            (AppRequest::SendFeedback, format!("mailto:support@mythicshot.com?subject=Mythicshot%20feedback%20%28{}%29", mythicshot_destinations::url_escape(env!("CARGO_PKG_VERSION")))),
         ] {
             assert_eq!(open_link(request), Some(Ok(())), "{request:?}");
             assert_eq!(stubs::take(), [format!("open url {asked}")], "{request:?}");

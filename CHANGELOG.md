@@ -2,6 +2,10 @@
 
 Every merged fix or update gets the next version number (0.2.1, 0.2.2, and so on) and one entry here, newest first. The version shows in Mythicshot under Preferences.
 
+## 0.2.48 (2026-11-29)
+
+- "Send feedback" in the Help menu now opens a new message to support@mythicshot.com.
+
 ## 0.2.47 (2026-11-28)
 
 - The Help menu has "Report a problem", which opens a new issue on the project’s page in your browser.
