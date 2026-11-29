@@ -255,6 +255,39 @@ pub fn open_url_at(url: &str, anchor: &str) -> Result<(), String> {
     platform::open_url(&format!("{url}#{anchor}"))
 }
 
+/// Longest subject [`open_new_mail`] puts in a new message.
+const MAX_SUBJECT_CHARS: usize = 100;
+
+/// Whether `address` is one plain e-mail address: lowercase letters, digits and `. - _` before
+/// a single `@`, then a host name of lowercase letters, digits, dots and dashes with at least one
+/// dot. No second address, no query, no escape, space or any other character, so nothing in it
+/// can add a recipient, a body or an attachment, or mean anything to the system's "open".
+pub fn is_mail_address(address: &str) -> bool {
+    let Some((local, host)) = address.split_once('@') else { return false };
+    let plain = |part: &str, extra: &[u8]| {
+        !part.is_empty() && !part.starts_with(['.', '-']) && !part.ends_with(['.', '-']) && !part.contains("..") && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-' || extra.contains(&b))
+    };
+    local.len() <= 64 && host.len() <= 253 && plain(local, b"_") && plain(host, b"") && host.contains('.')
+}
+
+/// Open the default mail program with a new message to `to` and the subject `subject`, and
+/// nothing else: no body, no copy, no attachment. `to` must be one plain address
+/// ([`is_mail_address`]) and `subject` 1 to 100 characters without control characters; the
+/// subject is percent-encoded here. Anything else is refused before the system is asked, and the
+/// error never repeats it. [`open_url`]'s rule is untouched: it still refuses every `mailto:`.
+pub fn open_new_mail(to: &str, subject: &str) -> Result<(), String> {
+    let plain_subject = !subject.is_empty() && subject.chars().count() <= MAX_SUBJECT_CHARS && !subject.chars().any(char::is_control);
+    if !is_mail_address(to) || !plain_subject {
+        return Err("that is not an e-mail address that can be opened".to_string());
+    }
+    platform::open_url(&mail_link(to, subject))
+}
+
+/// The `mailto:` link [`open_new_mail`] opens: the address, then the subject percent-encoded.
+pub fn mail_link(to: &str, subject: &str) -> String {
+    format!("mailto:{to}?subject={}", url_escape(subject))
+}
+
 /// A new, unused path in the captures folder from the file name pattern.
 /// The pattern may contain `/` or `\` to make subfolders.
 pub fn new_path(ctx: &Context) -> Result<PathBuf, String> {
@@ -439,5 +472,69 @@ mod tests {
     #[test]
     fn url_escaping() {
         assert_eq!(url_escape("Capture 12:30"), "Capture%2012%3A30");
+    }
+
+    #[test]
+    fn only_one_plain_mail_address_counts() {
+        for ok in ["hello@mythicshot.com", "a.b-c_d@x.dev", "a@b.c"] {
+            assert!(is_mail_address(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "hello",
+            "@x.dev",
+            "hello@",
+            "hello@localhost",
+            "Hello@x.dev",
+            "hello@X.dev",
+            "a@b@x.dev",
+            "a,b@x.dev",
+            "a@x.dev,b@y.dev",
+            "a@x.dev?cc=b@y.dev",
+            "a@x.dev?body=x",
+            "a@x.dev&attach=c:/x",
+            "a%40b@x.dev",
+            "a b@x.dev",
+            "a@x .dev",
+            ".a@x.dev",
+            "a.@x.dev",
+            "a..b@x.dev",
+            "a@.x.dev",
+            "a@x.dev.",
+            "a@-x.dev",
+            "a@x..dev",
+            "a+b@x.dev",
+            "mailto:a@x.dev",
+            "a@x.dev\n",
+            "a@x.d\u{e9}v",
+            " a@x.dev",
+        ] {
+            assert!(!is_mail_address(bad), "{bad:?}");
+        }
+        assert!(is_mail_address(&format!("{}@x.dev", "a".repeat(64))));
+        assert!(!is_mail_address(&format!("{}@x.dev", "a".repeat(65))));
+    }
+
+    #[test]
+    fn a_new_mail_has_the_address_and_the_encoded_subject_only() {
+        assert_eq!(mail_link("hello@mythicshot.com", "Mythicshot feedback (0.2.46)"), "mailto:hello@mythicshot.com?subject=Mythicshot%20feedback%20%280.2.46%29");
+        // Nothing in a subject can end it and start another field.
+        assert_eq!(mail_link("a@x.dev", "a&body=b?c#d%e=f"), "mailto:a@x.dev?subject=a%26body%3Db%3Fc%23d%25e%3Df");
+        assert_eq!(mail_link("a@x.dev", "\u{e9}"), "mailto:a@x.dev?subject=%C3%A9");
+    }
+
+    #[test]
+    fn open_new_mail_refuses_anything_else_without_starting_anything() {
+        // Each of these is refused before the system is asked (one that got through would open
+        // the mail program: none here does), and the message does not repeat it.
+        let long = "a".repeat(MAX_SUBJECT_CHARS + 1);
+        for (to, subject) in [("a@x.dev?cc=b@y.dev", "s"), ("a@x.dev,b@y.dev", "s"), ("calc.exe", "s"), ("https://x.dev/", "s"), ("a@x.dev", ""), ("a@x.dev", "a\nb"), ("a@x.dev", "a\r\nCc: b@y.dev"), ("a@x.dev", long.as_str())] {
+            let e = open_new_mail(to, subject).unwrap_err();
+            assert_eq!(e, "that is not an e-mail address that can be opened", "{to:?} {subject:?}");
+            assert!(!e.contains(to));
+        }
+        // The plain web address rule is untouched: it still refuses every mailto link.
+        assert!(!is_web_link("mailto:hello@mythicshot.com"));
+        assert!(!is_web_link(&mail_link("hello@mythicshot.com", "s")));
     }
 }
