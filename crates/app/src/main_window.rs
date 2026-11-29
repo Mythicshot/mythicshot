@@ -1150,10 +1150,10 @@ pub(crate) mod tests {
         }
         // Close window closes only the window; Quit and the help go to the app, in order.
         let mut s = fresh(Page::Home);
-        for (menu, entry) in [("File", "Quit Mythicshot"), ("Help", "Troubleshooting"), ("Help", "Open the log folder"), ("Help", "Download page")] {
+        for (menu, entry) in [("File", "Quit Mythicshot"), ("Help", "Troubleshooting"), ("Help", "Open the log folder"), ("Help", "Download page"), ("Help", "Report a problem"), ("Help", "Send feedback")] {
             choose(&mut s, menu, entry);
         }
-        assert_eq!(s.app_requests, vec![AppRequest::Run(Command::Exit), AppRequest::Troubleshooting, AppRequest::LogFolder, AppRequest::DownloadPage]);
+        assert_eq!(s.app_requests, vec![AppRequest::Run(Command::Exit), AppRequest::Troubleshooting, AppRequest::LogFolder, AppRequest::DownloadPage, AppRequest::ReportProblem, AppRequest::SendFeedback]);
         assert!(s.nav.is_open());
         choose(&mut s, "File", "Close window");
         assert!(!s.nav.is_open());

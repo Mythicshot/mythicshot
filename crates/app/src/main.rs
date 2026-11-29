@@ -1294,8 +1294,9 @@ impl App {
                     _ => self.notify(menu_bar::NO_README.into()),
                 }
             }
-            AppRequest::DownloadPage => {
-                if let Err(e) = dest::open_url(menu_bar::DOWNLOAD_PAGE) {
+            // The browser or the mail program; a failure is said as Download page has always said it.
+            AppRequest::DownloadPage | AppRequest::ReportProblem | AppRequest::SendFeedback => {
+                if let Some(Err(e)) = menu_bar::open_link(request) {
                     self.notify(e);
                 }
             }

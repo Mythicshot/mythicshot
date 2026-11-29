@@ -2,6 +2,11 @@
 
 Every merged fix or update gets the next version number (0.2.1, 0.2.2, and so on) and one entry here, newest first. The version shows in Mythicshot under Preferences.
 
+## 0.2.47 (2026-11-28)
+
+- The Help menu has "Report a problem", which opens a new issue on the project’s page in your browser.
+- The Help menu has "Send feedback", which opens a new message to hello@mythicshot.com with the version in the subject and nothing else filled in.
+
 ## 0.2.46 (2026-11-28)
 
 - On macOS and Linux, saving a recording again into the same folder no longer leaves a temporary file beside it. Windows already worked this way.
