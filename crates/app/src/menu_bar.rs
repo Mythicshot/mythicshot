@@ -21,6 +21,31 @@ use crate::tray::Command;
 /// The page "Download page" opens in the browser.
 pub const DOWNLOAD_PAGE: &str = "https://mythicshot.com/download/";
 
+/// The page "Report a problem" opens in the browser: a new issue on the project's own public
+/// repository.
+pub const REPORT_PAGE: &str = "https://github.com/Mythicshot/mythicshot/issues/new";
+
+/// Where "Send feedback" addresses its new message.
+pub const FEEDBACK_ADDRESS: &str = "hello@mythicshot.com";
+
+/// The subject of the message "Send feedback" opens: the app's own version and nothing else, so
+/// nothing about the computer goes with it.
+pub fn feedback_subject() -> String {
+    format!("Mythicshot feedback ({})", env!("CARGO_PKG_VERSION"))
+}
+
+/// Open what an entry that leaves the app points at: [`DOWNLOAD_PAGE`] or [`REPORT_PAGE`] in the
+/// browser, or a new message to [`FEEDBACK_ADDRESS`] in the mail program. None for a request that
+/// is not one of these. The error is the system's, and never repeats the link.
+pub fn open_link(request: AppRequest) -> Option<Result<(), String>> {
+    Some(match request {
+        AppRequest::DownloadPage => mythicshot_destinations::open_url(DOWNLOAD_PAGE),
+        AppRequest::ReportProblem => mythicshot_destinations::open_url(REPORT_PAGE),
+        AppRequest::SendFeedback => mythicshot_destinations::open_new_mail(FEEDBACK_ADDRESS, &feedback_subject()),
+        _ => return None,
+    })
+}
+
 /// The hover text of "Properties" where there is nothing to set yet. Approved wording.
 pub const NOTHING_TO_SET: &str = "Nothing to set here yet";
 
@@ -49,6 +74,8 @@ pub enum Entry {
     Troubleshooting,
     LogFolder,
     DownloadPage,
+    ReportProblem,
+    SendFeedback,
     /// Preferences at the Updates section, and the check its Check now starts.
     CheckForUpdates,
     About,
@@ -76,6 +103,9 @@ impl Entry {
             Entry::LogFolder => "Open the log folder",
             Entry::DownloadPage => "Download page",
             // The owner's wording.
+            Entry::ReportProblem => "Report a problem",
+            Entry::SendFeedback => "Send feedback",
+            // The owner's wording.
             Entry::CheckForUpdates => "Check for updates",
             Entry::About => "About Mythicshot",
         }
@@ -96,6 +126,8 @@ impl Entry {
             Entry::Troubleshooting => AppRequest::Troubleshooting,
             Entry::LogFolder => AppRequest::LogFolder,
             Entry::DownloadPage => AppRequest::DownloadPage,
+            Entry::ReportProblem => AppRequest::ReportProblem,
+            Entry::SendFeedback => AppRequest::SendFeedback,
             Entry::CheckForUpdates => AppRequest::CheckForUpdates,
             Entry::Save | Entry::Export | Entry::PublishTour | Entry::CloseWindow | Entry::Undo | Entry::Redo | Entry::Copy | Entry::Delete | Entry::Properties => return None,
         })
@@ -117,6 +149,10 @@ pub enum AppRequest {
     LogFolder,
     /// Open [`DOWNLOAD_PAGE`] in the browser.
     DownloadPage,
+    /// Open [`REPORT_PAGE`] in the browser.
+    ReportProblem,
+    /// Open a new message to [`FEEDBACK_ADDRESS`] with [`feedback_subject`] in the mail program.
+    SendFeedback,
     /// Show the main window on Preferences at the Updates section and check now, as its Check
     /// now button does (`main_window::Shared::check_for_updates`).
     CheckForUpdates,
@@ -224,9 +260,14 @@ pub fn menus(state: &State) -> Vec<Menu> {
         edit.push(vec![Item { checked: Some(open), ..item(Entry::Properties, enabled, "") }]);
     }
     let prefs = vec![Tab::ALL.iter().map(|t| item(Entry::Preferences(*t), true, "")).collect(), vec![item(Entry::Workspace, true, "")]];
-    // Check for updates is always usable: with a check running it starts none, and only shows the
-    // section, whose status line says so.
-    let help = vec![vec![item(Entry::Troubleshooting, true, ""), item(Entry::LogFolder, true, ""), item(Entry::DownloadPage, true, "")], vec![item(Entry::CheckForUpdates, true, "")], vec![item(Entry::About, true, "")]];
+    // The help, then the ways to reach the makers. Check for updates is always usable: with a
+    // check running it starts none, and only shows the section, whose status line says so.
+    let help = vec![
+        vec![item(Entry::Troubleshooting, true, ""), item(Entry::LogFolder, true, ""), item(Entry::DownloadPage, true, "")],
+        vec![item(Entry::ReportProblem, true, ""), item(Entry::SendFeedback, true, "")],
+        vec![item(Entry::CheckForUpdates, true, "")],
+        vec![item(Entry::About, true, "")],
+    ];
     TITLES.into_iter().zip([file, edit, prefs, help]).map(|(title, groups)| Menu { title, groups }).collect()
 }
 
@@ -386,7 +427,7 @@ pub(crate) mod tests {
         assert_eq!(labels(&all[1]), vec![vec!["Undo", "Redo"], vec!["Copy", "Delete"], vec!["Properties"]]);
         // The Preferences page's own section names, then the page that holds the sign-in.
         assert_eq!(labels(&all[2]), vec![vec!["General", "Output", "Hotkeys"], vec!["Workspace"]]);
-        assert_eq!(labels(&all[3]), vec![vec!["Troubleshooting", "Open the log folder", "Download page"], vec!["Check for updates"], vec!["About Mythicshot"]]);
+        assert_eq!(labels(&all[3]), vec![vec!["Troubleshooting", "Open the log folder", "Download page"], vec!["Report a problem", "Send feedback"], vec!["Check for updates"], vec!["About Mythicshot"]]);
         // A window without the panel has no Properties entry.
         let main = menus(&State::default());
         assert_eq!(labels(&main[1]), vec![vec!["Undo", "Redo"], vec!["Copy", "Delete"]]);
@@ -399,7 +440,7 @@ pub(crate) mod tests {
             assert!(!find(&none, e).enabled, "{e:?}");
         }
         // What is always there: capture, record, the pages, closing and quitting, and the help.
-        for e in [Entry::CaptureRegion, Entry::RecordRegion, Entry::OpenTours, Entry::CloseWindow, Entry::Quit, Entry::Workspace, Entry::Troubleshooting, Entry::LogFolder, Entry::DownloadPage, Entry::CheckForUpdates, Entry::About] {
+        for e in [Entry::CaptureRegion, Entry::RecordRegion, Entry::OpenTours, Entry::CloseWindow, Entry::Quit, Entry::Workspace, Entry::Troubleshooting, Entry::LogFolder, Entry::DownloadPage, Entry::ReportProblem, Entry::SendFeedback, Entry::CheckForUpdates, Entry::About] {
             assert!(find(&none, e).enabled, "{e:?}");
         }
         for t in Tab::ALL {
@@ -425,7 +466,7 @@ pub(crate) mod tests {
         // A shortcut the user cleared shows nothing, and every entry without one shows nothing.
         let none = Keys::from(|_| String::new(), |_| String::new());
         assert!(menus(&State { keys: none, ..Default::default() }).iter().flat_map(|m| m.items()).all(|i| i.shortcut.is_empty()));
-        for e in [Entry::OpenTours, Entry::Export, Entry::PublishTour, Entry::CloseWindow, Entry::Quit, Entry::CheckForUpdates, Entry::About] {
+        for e in [Entry::OpenTours, Entry::Export, Entry::PublishTour, Entry::CloseWindow, Entry::Quit, Entry::ReportProblem, Entry::SendFeedback, Entry::CheckForUpdates, Entry::About] {
             assert!(find(&all, e).shortcut.is_empty(), "{e:?}");
         }
     }
@@ -445,6 +486,8 @@ pub(crate) mod tests {
         assert_eq!(Entry::Troubleshooting.app_request(), Some(AppRequest::Troubleshooting));
         assert_eq!(Entry::LogFolder.app_request(), Some(AppRequest::LogFolder));
         assert_eq!(Entry::DownloadPage.app_request(), Some(AppRequest::DownloadPage));
+        assert_eq!(Entry::ReportProblem.app_request(), Some(AppRequest::ReportProblem));
+        assert_eq!(Entry::SendFeedback.app_request(), Some(AppRequest::SendFeedback));
         assert_eq!(Entry::CheckForUpdates.app_request(), Some(AppRequest::CheckForUpdates), "from an editor, the app opens the section and checks");
         for e in [Entry::Save, Entry::Export, Entry::PublishTour, Entry::CloseWindow, Entry::Undo, Entry::Redo, Entry::Copy, Entry::Delete, Entry::Properties] {
             assert_eq!(e.app_request(), None, "{e:?} is the window's own");
@@ -466,11 +509,65 @@ pub(crate) mod tests {
             let at = help.groups.iter().position(|g| g.iter().any(|i| i.entry == Entry::CheckForUpdates)).unwrap();
             assert_eq!(help.groups[at].len(), 1, "a group of its own");
             assert!(help.groups[at + 1].iter().any(|i| i.entry == Entry::About), "right above About");
-            assert!(help.groups[at - 1].iter().any(|i| i.entry == Entry::DownloadPage), "under the help and the download page");
+            assert!(help.groups[at - 1].iter().any(|i| i.entry == Entry::SendFeedback), "under the way to reach the makers");
+            assert!(help.groups[at - 2].iter().any(|i| i.entry == Entry::DownloadPage), "and under the help and the download page");
             let it = find(&all, Entry::CheckForUpdates);
             assert!(it.enabled && it.checked.is_none() && it.shortcut.is_empty(), "{it:?}");
         }
         assert_eq!(Entry::CheckForUpdates.label(), "Check for updates");
+    }
+
+    /// The owner's wording, once each, in a group of their own after the help and before Check for
+    /// updates, always usable and without a shortcut.
+    #[test]
+    fn report_a_problem_and_send_feedback_have_a_group_of_their_own() {
+        for state in [State::default(), State { busy: true, properties: Some((true, false)), ..Default::default() }] {
+            let all = menus(&state);
+            let help = all.iter().find(|m| m.title == "Help").unwrap();
+            for label in ["Report a problem", "Send feedback"] {
+                assert_eq!(all.iter().flat_map(|m| m.items()).filter(|i| i.entry.label() == label).count(), 1, "{label} once in all the menus");
+            }
+            assert_eq!(help.groups[1].iter().map(|i| i.entry).collect::<Vec<_>>(), [Entry::ReportProblem, Entry::SendFeedback]);
+            assert!(help.groups[0].iter().any(|i| i.entry == Entry::DownloadPage) && help.groups[2].iter().any(|i| i.entry == Entry::CheckForUpdates));
+            for it in &help.groups[1] {
+                assert!(it.enabled && it.checked.is_none() && it.shortcut.is_empty(), "{it:?}");
+            }
+        }
+        assert_eq!((Entry::ReportProblem.label(), Entry::SendFeedback.label()), ("Report a problem", "Send feedback"));
+    }
+
+    /// Both lead outside the app to one fixed place each; nothing typed in the app reaches them.
+    #[test]
+    fn the_ways_to_reach_the_makers_are_fixed() {
+        assert_eq!(REPORT_PAGE, "https://github.com/Mythicshot/mythicshot/issues/new");
+        assert!(mythicshot_destinations::is_web_link(REPORT_PAGE), "a link the browser is asked to open");
+        assert_eq!(FEEDBACK_ADDRESS, "hello@mythicshot.com");
+        assert!(mythicshot_destinations::is_mail_address(FEEDBACK_ADDRESS));
+        // The app's own version, and nothing about the computer.
+        assert_eq!(feedback_subject(), concat!("Mythicshot feedback (", env!("CARGO_PKG_VERSION"), ")"));
+        assert_eq!(mythicshot_destinations::mail_link(FEEDBACK_ADDRESS, &feedback_subject()), concat!("mailto:hello@mythicshot.com?subject=Mythicshot%20feedback%20%28", env!("CARGO_PKG_VERSION"), "%29"));
+    }
+
+    /// What each entry that leaves the app asks the system to open, through the stand-ins (a test
+    /// build never opens a browser or a mail program). The same link on every system: Windows
+    /// and the others hand it to the same opener, which records it here.
+    #[test]
+    fn the_entries_that_leave_the_app_open_their_link_and_nothing_else() {
+        use mythicshot_destinations::stubs;
+        stubs::take();
+        for (request, asked) in [
+            (AppRequest::DownloadPage, DOWNLOAD_PAGE.to_string()),
+            (AppRequest::ReportProblem, REPORT_PAGE.to_string()),
+            (AppRequest::SendFeedback, format!("mailto:hello@mythicshot.com?subject=Mythicshot%20feedback%20%28{}%29", env!("CARGO_PKG_VERSION"))),
+        ] {
+            assert_eq!(open_link(request), Some(Ok(())), "{request:?}");
+            assert_eq!(stubs::take(), [format!("open url {asked}")], "{request:?}");
+        }
+        // The rest are not links: nothing is opened for them here.
+        for request in [AppRequest::Troubleshooting, AppRequest::LogFolder, AppRequest::CheckForUpdates, AppRequest::Preferences(Tab::General), AppRequest::Page(Page::Tours), AppRequest::Run(Command::Exit)] {
+            assert_eq!(open_link(request), None, "{request:?}");
+        }
+        assert!(stubs::take().is_empty());
     }
 
     #[test]
