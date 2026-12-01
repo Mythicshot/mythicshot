@@ -596,4 +596,6 @@ fn busy(what: &str, retry_after: Option<u32>, waited: bool) -> String {
 }
 
 #[cfg(test)]
+mod direct_tests;
+#[cfg(test)]
 mod tests;

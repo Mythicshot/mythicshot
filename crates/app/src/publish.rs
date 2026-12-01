@@ -42,6 +42,8 @@ pub mod connect;
 pub mod ending;
 pub mod share;
 #[cfg(test)]
+pub(crate) mod direct_testkit;
+#[cfg(test)]
 pub(crate) mod standin;
 pub mod storage;
 

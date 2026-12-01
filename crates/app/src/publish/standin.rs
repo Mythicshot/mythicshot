@@ -82,14 +82,17 @@ impl Drop for Standin {
 }
 
 /// A stand-in that answers each request with `handler`, given the request and how many earlier
-/// requests had the same line.
-pub(crate) fn standin(handler: impl Fn(&Seen, usize) -> Answer + Send + 'static) -> Standin {
+/// requests had the same line. Each connection is served on a thread of its own, so a request
+/// that hangs holds up no other.
+pub(crate) fn standin(handler: impl Fn(&Seen, usize) -> Answer + Send + Sync + 'static) -> Standin {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let stop = Arc::new(AtomicBool::new(false));
     let (seen2, stop2) = (seen.clone(), stop.clone());
+    let handler = Arc::new(handler);
     let thread = std::thread::spawn(move || {
+        let mut serving: Vec<JoinHandle<()>> = Vec::new();
         for conn in listener.incoming() {
             if stop2.load(Ordering::SeqCst) {
                 break;
@@ -97,9 +100,14 @@ pub(crate) fn standin(handler: impl Fn(&Seen, usize) -> Answer + Send + 'static)
             let Ok(mut conn) = conn else { continue };
             let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
             let Some(req) = read_full(&conn) else { continue };
-            let same = seen2.lock().unwrap().iter().filter(|r: &&Seen| r.line == req.line).count();
-            seen2.lock().unwrap().push(req.clone());
-            match handler(&req, same) {
+            let same = {
+                let mut seen = seen2.lock().unwrap();
+                let same = seen.iter().filter(|r: &&Seen| r.line == req.line).count();
+                seen.push(req.clone());
+                same
+            };
+            let (handler, stop3) = (handler.clone(), stop2.clone());
+            serving.push(std::thread::spawn(move || match handler(&req, same) {
                 Answer::Status(code, headers, body) => {
                     let mut out = format!("HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
                     for (k, v) in headers {
@@ -112,12 +120,15 @@ pub(crate) fn standin(handler: impl Fn(&Seen, usize) -> Answer + Send + 'static)
                 }
                 Answer::Hang => {
                     let until = Instant::now() + Duration::from_secs(10);
-                    while !stop2.load(Ordering::SeqCst) && Instant::now() < until {
+                    while !stop3.load(Ordering::SeqCst) && Instant::now() < until {
                         std::thread::sleep(Duration::from_millis(20));
                     }
                 }
                 Answer::Drop => drop(conn),
-            }
+            }));
+        }
+        for t in serving {
+            let _ = t.join();
         }
     });
     Standin { port, seen, stop, thread: Some(thread) }
