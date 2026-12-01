@@ -41,6 +41,7 @@ pub mod access;
 pub mod connect;
 pub mod ending;
 pub mod share;
+pub mod storage;
 
 use std::fmt;
 use std::path::{Component, Path};
