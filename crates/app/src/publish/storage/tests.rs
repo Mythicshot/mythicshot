@@ -348,7 +348,7 @@ fn assert_never_printed(case: &str, outcome: &PutOutcome) {
     assert_clean(case, &format!("{error:?}"));
     assert_clean(case, &format!("{error:#?}"));
     assert_clean(case, &error.to_string());
-    let boxed: Box<dyn std::error::Error> = Box::new(error.clone());
+    let boxed: Box<dyn std::error::Error> = Box::new(*error);
     assert_clean(case, &format!("{boxed} {boxed:?}"));
     assert_clean(case, &crate::crash_log::log_line("2026-11-30 12:00:00", log::Level::Error, "mythicshot::publish::storage", &format!("{error}")));
     assert_clean(case, &crate::crash_log::log_line("2026-11-30 12:00:00", log::Level::Error, "mythicshot::publish::storage", &format!("{outcome:?}")));
@@ -390,7 +390,7 @@ fn no_failure_ever_prints_the_address() {
     // Addresses refused before anything is sent.
     for bad in [format!("http://storage.example/{PATH_MARKER}?X-Amz-Signature={QUERY_MARKER}"), format!("https://u:p@storage.example/{PATH_MARKER}?X-Amz-Signature={QUERY_MARKER}"), format!("ftp://x/{PATH_MARKER}?{QUERY_MARKER}")] {
         let e = StorageAddress::parse(&bad).unwrap_err();
-        assert_never_printed("bad address", &PutOutcome::Failed(e.clone()));
+        assert_never_printed("bad address", &PutOutcome::Failed(e));
         let e = PartAddress::from_answer(&answer_for(&bad, BODY)).unwrap_err();
         assert_never_printed("bad address in an answer", &PutOutcome::Failed(e));
     }
