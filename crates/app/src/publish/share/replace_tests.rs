@@ -88,6 +88,7 @@ fn an_image_is_replaced_through_the_site_and_keeps_its_id_and_link() {
     want.extend(parts(3));
     want.push(format!("PUT /api/v1/media/{RID}/preview"));
     want.push(format!("POST /api/v1/media/{RID}/commit"));
+    want.push(format!("GET /api/v1/media/{ITEM}"));
     assert_eq!(s.lines(), want);
     // The create: the file's fields and nothing else.
     let create: Value = serde_json::from_slice(&s.bodies("POST /api/v1/media/")[0]).unwrap();
@@ -253,12 +254,21 @@ fn a_cancel_mid_way_gives_the_replace_up_and_leaves_the_item_stamped() {
     assert_eq!(s.open_replaces(), 0);
 }
 
-// ---- A lost commit answer ----
+// ---- The proof: the item's own read after every commit ----
 
 #[test]
-fn a_commit_sent_again_after_a_lost_answer_gets_the_items_answer() {
+fn every_commit_is_followed_by_the_items_own_read_which_alone_confirms() {
+    let s = plain_site();
+    s.hold(ITEM, "image", "image/png", b"stamped");
+    run(&s, &image(150), yes).result.expect("confirmed");
+    let lines = s.lines();
+    assert_eq!(lines[lines.len() - 2..], [format!("POST /api/v1/media/{RID}/commit"), format!("GET /api/v1/media/{ITEM}")]);
+}
+
+#[test]
+fn a_lost_commit_that_swapped_is_confirmed_by_last_replace() {
     // The first commit swaps the files but its answer never arrives; the one sent again answers
-    // the item, as this replace is the last one swapped into it.
+    // the item, and the item's read names this replace as the last one swapped in.
     let s = plain_site();
     s.hold(ITEM, "image", "image/png", b"stamped");
     s.book.lock().unwrap().lose_commit_answers = 1;
@@ -268,14 +278,22 @@ fn a_commit_sent_again_after_a_lost_answer_gets_the_items_answer() {
     let lines = s.lines();
     let commit = format!("POST /api/v1/media/{RID}/commit");
     assert_eq!(lines.iter().filter(|l| **l == commit).count(), 2, "{lines:?}");
-    assert_eq!(lines.last(), Some(&commit), "no confirming read is needed: {lines:?}");
+    assert_eq!(lines.last(), Some(&format!("GET /api/v1/media/{ITEM}")), "{lines:?}");
     assert!(!lines.iter().any(|l| l.starts_with("DELETE")), "{lines:?}");
     assert_eq!(s.item(ITEM).unwrap().file, item.data);
 }
 
 #[test]
-fn a_lost_commit_overtaken_by_another_replace_is_confirmed_from_the_items_details() {
-    // Swapped in, answer lost, then another replace swapped in before the commit was sent again: 404.
+fn a_lost_commit_that_did_not_swap_cannot_be_told() {
+    let s = site(64, false, |_, _| Put::Store, |req, _, _| (req.line == format!("POST /api/v1/media/{RID}/commit")).then_some(Answer::Drop));
+    s.hold(ITEM, "image", "image/png", b"stamped");
+    assert_eq!(run(&s, &image(150), yes).result.unwrap_err(), ReplaceError::Unconfirmed);
+    assert!(s.item(ITEM).unwrap().stamped);
+}
+
+#[test]
+fn a_lost_commit_overtaken_by_another_replace_cannot_be_told() {
+    // Swapped in, answer lost, then another client's replace swapped in before it was sent again.
     let s = site(64, false, |_, _| Put::Store, |req, same, book| {
         if req.line == format!("POST /api/v1/media/{RID}/commit") && same == 1 {
             book.lock().unwrap().items.get_mut(ITEM).unwrap().last_replace = Some("med_ffffffffffffffffffffffff".into());
@@ -284,9 +302,43 @@ fn a_lost_commit_overtaken_by_another_replace_is_confirmed_from_the_items_detail
     });
     s.hold(ITEM, "image", "image/png", b"stamped");
     s.book.lock().unwrap().lose_commit_answers = 1;
+    assert_eq!(run(&s, &image(150), yes).result.unwrap_err(), ReplaceError::Unconfirmed);
+}
+
+#[test]
+fn a_commit_answered_200_then_overtaken_by_another_replace_cannot_be_told() {
+    let s = site(64, false, |_, _| Put::Store, |req, _, book| {
+        if req.line == format!("GET /api/v1/media/{ITEM}") {
+            let mut b = book.lock().unwrap();
+            let item = b.items.get_mut(ITEM).unwrap();
+            // Another client's replace, with a clean file of the same size, between the commit and the read.
+            if item.last_replace.as_deref() == Some(RID) {
+                item.last_replace = Some("med_ffffffffffffffffffffffff".into());
+            }
+        }
+        None
+    });
+    s.hold(ITEM, "image", "image/png", b"stamped");
+    assert_eq!(run(&s, &image(150), yes).result.unwrap_err(), ReplaceError::Unconfirmed);
+}
+
+#[test]
+fn an_item_whose_site_stored_no_mark_with_the_same_size_and_a_lost_commit_that_never_swapped_cannot_be_told() {
+    // The upgrade race: the item reads unmarked, its file is of the very size and type sent, and the
+    // commit never took effect. Only `last_replace` could prove it, and it does not.
     let item = image(150);
-    run(&s, &item, yes).result.expect("confirmed: the item is online, unmarked, with this file's size and type");
-    assert_eq!(s.lines().last(), Some(&format!("GET /api/v1/media/{ITEM}")));
+    let s = site(64, false, |_, _| Put::Store, |req, _, _| (req.line == format!("POST /api/v1/media/{RID}/commit")).then_some(Answer::Drop));
+    s.hold(ITEM, "image", "image/png", &item.data);
+    s.book.lock().unwrap().items.get_mut(ITEM).unwrap().stamped = false;
+    assert_eq!(run(&s, &item, yes).result.unwrap_err(), ReplaceError::Unconfirmed);
+}
+
+#[test]
+fn a_site_without_last_replace_cannot_confirm() {
+    let s = plain_site();
+    s.hold(ITEM, "image", "image/png", b"stamped");
+    s.book.lock().unwrap().no_last_replace = true;
+    assert_eq!(run(&s, &image(150), yes).result.unwrap_err(), ReplaceError::Unconfirmed);
 }
 
 #[test]
@@ -300,15 +352,6 @@ fn a_lost_commit_answer_with_the_item_gone_is_gone() {
     });
     s.hold(ITEM, "image", "image/png", b"stamped");
     assert_eq!(run(&s, &image(150), yes).result.unwrap_err(), ReplaceError::Gone);
-}
-
-#[test]
-fn a_lost_commit_answer_with_the_item_still_stamped_cannot_be_told() {
-    let s = site(64, false, |_, _| Put::Store, |req, _, _| (req.line == format!("POST /api/v1/media/{RID}/commit")).then_some(Answer::Drop));
-    s.hold(ITEM, "image", "image/png", b"stamped");
-    let r = run(&s, &image(150), yes);
-    assert_eq!(r.result.unwrap_err(), ReplaceError::Unconfirmed);
-    assert!(s.item(ITEM).unwrap().stamped);
 }
 
 #[test]
@@ -331,12 +374,12 @@ fn a_404_of_a_part_or_the_commit_is_gone_only_when_the_items_own_read_says_so() 
 }
 
 #[test]
-fn a_commit_answer_about_another_item_is_not_understood() {
+fn a_commit_answer_about_another_item_is_no_proof() {
     let s = site(64, false, |_, _| Put::Store, |req, _, _| {
         (req.line == format!("POST /api/v1/media/{RID}/commit")).then(|| json_answer(200, &json!({ "id": "med_bbbbbbbbbbbbbbbbbbbbbbbb", "path": "/i/x", "link": "https://img.example.com/i/x" }).to_string()))
     });
     s.hold(ITEM, "image", "image/png", b"stamped");
-    assert!(matches!(run(&s, &image(150), yes).result, Err(ReplaceError::Failed(_))));
+    assert!(run(&s, &image(150), yes).result.is_err());
 }
 
 // ---- The site's refusals ----

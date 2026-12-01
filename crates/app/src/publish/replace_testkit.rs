@@ -14,7 +14,10 @@
 //! - a replace of an item that is not there (or not this workspace's) is 404 before the body is
 //!   read; title, access or viewers in the body are 400; a replace needs room for both files
 //!   (413 `storage_full` with the three numbers); a deleted item closes its open replaces;
-//! - `DELETE /api/v1/media/{replace id}` gives a replace up and leaves the item alone.
+//! - `DELETE /api/v1/media/{replace id}` gives a replace up and leaves the item alone;
+//! - the owner's read of an item and a replace commit's 200 carry `last_replace`, the id of the
+//!   replace last swapped into the item (null when none); a site not yet updated leaves it out
+//!   (`no_last_replace`).
 //!
 //! Refusals the site gives from state the stand-in does not hold (409 `replace_unavailable`,
 //! `too_many_replaces`, `too_large_to_restrict`, 413 `media_too_large`, 429, 401) are answered by
@@ -92,6 +95,8 @@ pub(crate) struct Book {
     pub(crate) allowance: Option<(u64, u64)>,
     /// So many replace commits take effect and then lose their answer (the connection drops).
     pub(crate) lose_commit_answers: usize,
+    /// The site is not yet updated: its answers leave `last_replace` out.
+    pub(crate) no_last_replace: bool,
 }
 
 pub(crate) struct Site {
@@ -144,7 +149,14 @@ fn answer(req: &Seen, part_bytes: usize, direct: bool, kit: &Kit, book: &Mutex<B
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     match (method, segs.as_slice()) {
         ("GET", ["api", "v1", "media", id]) => match b.items.get(*id) {
-            Some(h) => json_answer(200, &json!({ "id": id, "kind": h.kind, "title": h.title, "content_type": h.content_type, "bytes": h.bytes, "stamped": h.stamped, "state": "online", "link": h.link, "path": h.path, "has_preview": h.preview.is_some() }).to_string()),
+            Some(h) => {
+                let mut out = json!({ "id": id, "kind": h.kind, "title": h.title, "content_type": h.content_type, "bytes": h.bytes, "stamped": h.stamped, "state": "online", "link": h.link, "path": h.path, "has_preview": h.preview.is_some() });
+                // The owner's answer names the replace last swapped into the item, or null.
+                if !b.no_last_replace {
+                    out["last_replace"] = json!(h.last_replace);
+                }
+                json_answer(200, &out.to_string())
+            }
             None => json_answer(404, GONE),
         },
         ("POST", ["api", "v1", "media", id, "replace"]) => {
@@ -231,7 +243,7 @@ fn answer(req: &Seen, part_bytes: usize, direct: bool, kit: &Kit, book: &Mutex<B
             let Some(open) = b.open.get(*rid).cloned() else {
                 // Sent again: the item's answer while this replace is the last swapped into it, else no item.
                 return match b.items.iter().find(|(_, h)| h.last_replace.as_deref() == Some(*rid)) {
-                    Some((id, h)) => json_answer(200, &json!({ "id": id, "link_id": "x", "kind": h.kind, "path": h.path, "link": h.link }).to_string()),
+                    Some((id, h)) => json_answer(200, &json!({ "id": id, "link_id": "x", "kind": h.kind, "path": h.path, "link": h.link, "last_replace": rid }).to_string()),
                     None => json_answer(404, GONE),
                 };
             };
@@ -248,7 +260,10 @@ fn answer(req: &Seen, part_bytes: usize, direct: bool, kit: &Kit, book: &Mutex<B
             item.stamped = open.stamped;
             item.preview = open.preview.clone();
             item.last_replace = Some(rid.to_string());
-            let out = json!({ "id": open.item, "link_id": "x", "kind": item.kind, "path": item.path, "link": item.link });
+            let mut out = json!({ "id": open.item, "link_id": "x", "kind": item.kind, "path": item.path, "link": item.link });
+            if !b.no_last_replace {
+                out["last_replace"] = json!(rid);
+            }
             b.open.remove(*rid);
             if b.lose_commit_answers > 0 {
                 b.lose_commit_answers -= 1;

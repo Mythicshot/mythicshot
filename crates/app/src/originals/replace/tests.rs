@@ -872,3 +872,60 @@ fn a_long_wait_on_the_commit_stops_the_run_with_the_wait_line() {
     assert_eq!(summary.stopped, Some(wait_line(Some(900))));
     assert_eq!(w.files(), a.files);
 }
+
+// ---- The proof of a replace, the list as the run reads it ----
+
+#[test]
+fn without_the_sites_proof_nothing_counts_as_replaced_and_nothing_is_deleted() {
+    // A site not yet updated: its read leaves `last_replace` out.
+    let w = World::new(plain_site());
+    w.s.book.lock().unwrap().no_last_replace = true;
+    let a = w.keep(Kind::Image, IMG, &png(1), true);
+    let summary = w.run(&w.plan().unwrap(), &Running::default());
+    assert_eq!((summary.replaced, summary.not.clone()), (0, vec![(label(&a), NOT_CHECKED.to_string())]));
+    assert_eq!(w.ids(), vec![IMG.to_string()]);
+    assert_eq!(w.files(), a.files);
+    // The upgrade race with a file of the same size online and a commit that never took effect.
+    let image = png(2);
+    let w = World::new(site(64, false, |_, _| Put::Store, |req, _, _| req.line.ends_with("/commit").then_some(Answer::Drop)));
+    let b = w.keep_as(Kind::Image, IMG, &image, false, Some(WS), &w.server(), false);
+    w.s.hold(IMG, "image", "image/png", &image);
+    w.s.book.lock().unwrap().items.get_mut(IMG).unwrap().stamped = false;
+    let summary = w.run(&w.plan().unwrap(), &Running::default());
+    assert_eq!((summary.replaced, summary.not.clone()), (0, vec![(label(&b), NOT_CHECKED.to_string())]));
+    assert_eq!(w.files(), b.files);
+}
+
+#[test]
+fn a_list_that_cannot_be_read_mid_run_stops_it_and_never_says_missing() {
+    let w = World::new(plain_site());
+    let a = w.keep(Kind::Image, IMG, &png(1), true);
+    let plan = w.plan().unwrap();
+    let list = w.originals().dir().join(crate::originals::LIST_FILE);
+    let kept = std::fs::read(&list).unwrap();
+    std::fs::write(&list, b"{ damaged").unwrap();
+    let summary = w.run(&plan, &Running::default());
+    assert_eq!((summary.replaced, summary.stopped.as_deref()), (0, Some(LIST_UNREADABLE)));
+    assert!(summary.not.is_empty());
+    assert!(!w.s.lines().iter().any(|l| l.starts_with("POST")));
+    std::fs::write(&list, kept).unwrap();
+    assert_eq!(w.files(), a.files);
+}
+
+#[test]
+fn a_clip_whose_kept_preview_was_removed_stays_listed_and_offered() {
+    let w = World::new(plain_site());
+    let o = w.originals();
+    w.s.hold(CLIP, "clip", "video/mp4", b"stamped");
+    let draft = Draft { server: w.server(), workspace_id: Some(WS.into()), kind: Kind::Clip, item_id: CLIP.into(), chapter_id: None, link: None, stored_stamped: true, content_type: Some("video/mp4".into()), width: Some(64), height: Some(48), duration_ms: Some(3000) };
+    let e = o.commit_with(o.put_bytes("mp4", &mp4(1)).unwrap(), Some(o.put_bytes("png", b"\x89PNG\r\n\x1a\npreview").unwrap()), draft).unwrap();
+    std::fs::remove_file(o.dir().join(&e.files[1])).unwrap();
+    assert_eq!(o.usage().count, 1, "the clip itself is here: it is counted");
+    assert_eq!(w.ids(), vec![CLIP.to_string()], "a missing preview never drops the entry");
+    let ws = crate::publish::Workspace { name: "W".into(), version: Some("0.1.106".into()), id: Some(WS.into()), account: None, stamp_uploads: false };
+    assert!(offered(&o, &w.s.base(), &ws));
+    // Its clip gone too: then it is surely gone.
+    std::fs::remove_file(o.dir().join(&e.files[0])).unwrap();
+    o.usage();
+    assert!(w.ids().is_empty());
+}
