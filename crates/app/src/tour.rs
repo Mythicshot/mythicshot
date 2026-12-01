@@ -766,7 +766,16 @@ fn write_into(
         let img = fit_image(img);
         // The stamp goes on the picture as it is sized, before it is encoded, so the file carries
         // it whatever the encoding makes of it afterwards.
-        let img = if stamp { stamp_step(&img).map_err(|_| NOT_STAMPABLE.to_string())? } else { img };
+        // Only a picture too small for the stamp gives the stamped bundle up for a clean one; any other
+        // failure to draw it fails the export, so no clean step ever goes under `stamped: true`.
+        let img = if stamp {
+            stamp_step(&img).map_err(|e| match e {
+                mythicshot_editor::stamp::NotStamped::TooSmall { .. } => NOT_STAMPABLE.to_string(),
+                other => format!("A step picture could not be stamped: {other}."),
+            })?
+        } else {
+            img
+        };
         let (bytes, ext, img, smaller) = encode_within(img, MAX_STEP_BYTES)?;
         squeezed += usize::from(smaller);
         let name = format!("step-{:03}.{ext}", i + 1);

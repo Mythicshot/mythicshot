@@ -739,7 +739,8 @@ impl ShareDialog {
                 }
                 self.granted = shared.access;
                 self.clean_not_kept = shared.kept_clean == Some(false);
-                self.stamped_unmarked = shared.kept_clean.is_some() && shared.stamped == Some(false);
+                // It says a clean copy was kept: only when one was.
+                self.stamped_unmarked = shared.kept_clean == Some(true) && shared.stamped == Some(false);
                 self.stage = Stage::Online { link: shared.link, copied };
                 Some(ShareAction::Status(online_heading(self.kind)))
             }

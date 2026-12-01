@@ -1,7 +1,9 @@
 //! The Output tab's section about the clean copies of stamped uploads ([`crate::originals`]):
-//! what they take, and one button that deletes them all after a question, the way a saved
-//! recording is removed. What they take is read on a thread of its own, when the tab is opened,
-//! after a project is saved or removed and after a delete; drawing never reads the disk.
+//! what the clean copies of images and clips take, and one button that deletes them all after a
+//! question, the way a saved recording is removed. Tour recordings are saved recordings: they are
+//! counted and removed in the saved recordings' own section, never here. What the clean copies
+//! take is read on a thread of its own, when the tab is opened, after a project is saved or
+//! removed, after the list changes and after a delete; drawing never reads the disk.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -22,15 +24,6 @@ pub const KEEP_THEM: &str = "Keep them";
 /// The question. Proposed, for approval.
 pub const QUESTION: &str = "Delete every clean copy? The stamped uploads stay online, but they can no longer be replaced with clean copies. This cannot be undone.";
 
-/// The question, with a sentence counting the tour recordings that go with the clean copies:
-/// those kept only for a stamped upload. Nothing more when there are none. Proposed, for approval.
-pub fn question(recordings: usize) -> String {
-    match recordings {
-        0 => QUESTION.to_string(),
-        1 => format!("{QUESTION} 1 tour recording kept only for this is deleted too."),
-        n => format!("{QUESTION} {n} tour recordings kept only for this are deleted too."),
-    }
-}
 /// The size line with nothing kept. Proposed, for approval.
 pub const NONE_KEPT: &str = "No clean copies are kept.";
 
@@ -156,19 +149,13 @@ pub fn read_in_background(dir: &Path, ctx: egui::Context) -> Receiver<Usage> {
     rx
 }
 
-/// Delete every clean copy in `dir` on a thread of its own, and draw again when done. A tour's
-/// project kept only for its stamped upload is removed by the saved recordings' own removal.
+/// Delete every clean copy in `dir` on a thread of its own, and draw again when done. Tour
+/// recordings stay: they are saved recordings.
 pub fn delete_in_background(dir: &Path, ctx: egui::Context) -> Receiver<Deleted> {
     let (tx, rx) = std::sync::mpsc::channel();
     let dir = dir.to_path_buf();
     std::thread::spawn(move || {
-        let root = crate::project::Store::default_root();
-        let store = root.clone().map(crate::project::Store::at);
-        let remove = |project: &Path| match &store {
-            Some(s) => s.remove_project(project).is_ok(),
-            None => false,
-        };
-        let said = Originals::at(dir).delete_all(root.as_deref(), &remove);
+        let said = Originals::at(dir).delete_all();
         let _ = tx.send(said);
         ctx.request_repaint();
     });
@@ -194,7 +181,7 @@ pub fn section(ui: &mut egui::Ui, clean: &mut CleanCopies, delete: &mut dyn FnMu
     if clean.asking {
         theme::danger_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.add(egui::Label::new(RichText::new(question(usage.recordings)).color(theme::DANGER_TEXT)).wrap());
+            ui.add(egui::Label::new(RichText::new(QUESTION).color(theme::DANGER_TEXT)).wrap());
             ui.add_space(theme::SPACE_1);
             ui.horizontal(|ui| {
                 if ui.add(theme::danger_button(DELETE)).clicked() {
@@ -237,8 +224,8 @@ mod tests {
     #[test]
     fn the_size_line_counts_and_measures() {
         assert_eq!(size_line(Usage::default()), NONE_KEPT);
-        assert_eq!(size_line(Usage { bytes: 2_621_440, count: 1, recordings: 0 }), "1 clean copy takes 2.5 MB.");
-        assert_eq!(size_line(Usage { bytes: 3 * 1_048_576, count: 4, recordings: 0 }), "4 clean copies take 3.0 MB.");
+        assert_eq!(size_line(Usage { bytes: 2_621_440, count: 1 }), "1 clean copy takes 2.5 MB.");
+        assert_eq!(size_line(Usage { bytes: 3 * 1_048_576, count: 4 }), "4 clean copies take 3.0 MB.");
     }
 
     #[test]
@@ -247,22 +234,22 @@ mod tests {
         let mut reads = 0;
         c.refresh(1, true, &mut |_| {
             reads += 1;
-            ready(Usage { bytes: 10, count: 2, recordings: 0 })
+            ready(Usage { bytes: 10, count: 2 })
         });
         assert_eq!(reads, 1);
         c.refresh(1, false, &mut |_| unreachable!("no second read while one is back and nothing changed"));
-        assert_eq!(c.usage(), Some(Usage { bytes: 10, count: 2, recordings: 0 }));
+        assert_eq!(c.usage(), Some(Usage { bytes: 10, count: 2 }));
         c.refresh(1, false, &mut |_| unreachable!());
         // A project saved meanwhile: read again.
-        c.refresh(2, false, &mut |_| ready(Usage { bytes: 12, count: 3, recordings: 0 }));
+        c.refresh(2, false, &mut |_| ready(Usage { bytes: 12, count: 3 }));
         c.refresh(2, false, &mut |_| unreachable!());
-        assert_eq!(c.usage(), Some(Usage { bytes: 12, count: 3, recordings: 0 }));
+        assert_eq!(c.usage(), Some(Usage { bytes: 12, count: 3 }));
     }
 
     #[test]
     fn a_delete_needs_its_question_answered() {
         let mut c = CleanCopies::at(Some(PathBuf::from("C:/o")));
-        c.refresh(1, true, &mut |_| ready(Usage { bytes: 10, count: 2, recordings: 0 }));
+        c.refresh(1, true, &mut |_| ready(Usage { bytes: 10, count: 2 }));
         c.refresh(1, false, &mut |_| unreachable!());
         // Without the question there is nothing to confirm.
         c.confirm(&mut |_| unreachable!("nothing deletes without the question"));
@@ -292,21 +279,18 @@ mod tests {
     #[test]
     fn a_delete_that_fails_says_so() {
         let mut c = CleanCopies::at(Some(PathBuf::from("C:/o")));
-        c.refresh(1, true, &mut |_| ready(Usage { bytes: 10, count: 1, recordings: 0 }));
+        c.refresh(1, true, &mut |_| ready(Usage { bytes: 10, count: 1 }));
         c.refresh(1, false, &mut |_| unreachable!());
         c.ask();
         c.confirm(&mut |_| ready(Err(originals::NOT_ALL_DELETED.to_string())));
-        c.refresh(1, false, &mut |_| ready(Usage { bytes: 10, count: 1, recordings: 0 }));
+        c.refresh(1, false, &mut |_| ready(Usage { bytes: 10, count: 1 }));
         assert_eq!(c.note.as_deref(), Some(originals::NOT_ALL_DELETED));
     }
 
     #[test]
-    fn the_question_names_no_recordings_since_none_is_ever_deleted() {
-        for n in [0, 1, 3] {
-            assert_eq!(question(n), QUESTION);
-        }
+    fn the_size_line_never_says_none_take_something() {
         // Never "0 clean copies take" anything.
-        assert_eq!(size_line(Usage { bytes: 500, count: 0, recordings: 0 }), NONE_KEPT);
+        assert_eq!(size_line(Usage { bytes: 500, count: 0 }), NONE_KEPT);
     }
 
     /// The section drawn with copies kept: its heading, the size line, the button; asked, the
@@ -332,7 +316,7 @@ mod tests {
             all.join(" | ")
         };
         let mut c = CleanCopies::at(Some(PathBuf::from("C:/o")));
-        c.refresh(1, true, &mut |_| ready(Usage { bytes: 3 * 1_048_576, count: 3, recordings: 1 }));
+        c.refresh(1, true, &mut |_| ready(Usage { bytes: 3 * 1_048_576, count: 3 }));
         c.refresh(1, false, &mut |_| unreachable!());
         let page = drawn(&mut c);
         for want in [HEADING, "3 clean copies take 3.0 MB.", DELETE] {

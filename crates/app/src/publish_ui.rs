@@ -222,11 +222,7 @@ pub fn tidy_saved_recordings(store: &Store) {
 /// The setting "keep the recording when I publish a tour": set at start-up and whenever the
 /// settings change.
 pub fn set_keep_recordings(keep: bool) {
-    let was = std::mem::replace(&mut config().keep_recordings, keep);
-    // Turned on: the recordings kept only for stamped uploads are the user's saved recordings now.
-    if keep && !was {
-        crate::originals::keep_turned_on();
-    }
+    config().keep_recordings = keep;
 }
 
 /// Whether an upload keeps its recording on this computer.
@@ -669,9 +665,10 @@ pub struct Run {
     stamp: Mutex<StampNote>,
 }
 
-/// What a tour's result says about its stamp, each once: the recording was kept only so the
-/// tour can be replaced with a clean copy (`keep recordings` is off), the clean copy could not
-/// be kept, or the upload carries the stamp although the site stored no mark.
+/// What a tour's result says about its stamp, each once: the recording was kept so the tour can
+/// be replaced with a clean copy although `keep recordings` is off, the clean copy could not be
+/// kept, or the upload carries the stamp although the site stored no mark (said only when the
+/// clean copy was kept).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StampNote {
     pub kept_for_stamp: bool,
@@ -689,7 +686,8 @@ impl StampNote {
         if self.kept_for_stamp {
             out.push(KEPT_FOR_STAMP);
         }
-        if self.unmarked {
+        // It says a clean copy was kept: only when one was.
+        if self.unmarked && !self.clean_not_kept {
             out.push(STAMPED_UNMARKED);
         }
         out
@@ -970,7 +968,7 @@ pub const CLEAN_NOT_KEPT: &str = "Mythicshot could not keep a clean copy of this
 pub const STAMPED_UNMARKED: &str = "This upload carries the Mythicshot stamp. Mythicshot kept a clean copy, so it can be replaced later.";
 /// On a tour's result when `keep recordings` is off and the recording was kept only because the
 /// upload was stamped. Proposed, for approval.
-pub const KEPT_FOR_STAMP: &str = "The recording is kept on this computer so the tour can be replaced with a clean copy later. Preferences shows how much space clean copies take.";
+pub const KEPT_FOR_STAMP: &str = "The recording is kept on this computer so the tour can be replaced with a clean copy later. You can remove it under Preferences › Output.";
 
 /// The size of what is saved on this computer, as the Tours page and Preferences both write
 /// it: KB under a megabyte, MB with one decimal, whole megabytes from a hundred up, and GB

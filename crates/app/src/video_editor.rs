@@ -353,27 +353,25 @@ pub(crate) fn keeping_for_stamp<'a>(given: &'a Keeping, stamped: bool, state: &P
     }
 }
 
-/// Whether a project is saved at `up`'s place already, before this upload's save.
-fn project_there(keeping: &Keeping, server: &str, up: &Published) -> bool {
-    let (Keeping::In(store), Ok(server)) = (keeping, crate::publish::check_server(server)) else { return false };
-    let key = ProjectKey { server, tour_id: up.tour_id.clone(), chapter_id: up.chapter_id.clone() };
-    store.dir_for(&key).is_some_and(|dir| dir.join("project.json").is_file())
-}
-
 /// After the save of an upload's project, what the list of clean originals is told, and what the
 /// result says about it.
 ///
-/// - A stamped upload's project goes on the list. It is marked as kept only for this upload when
-///   no project was there before the save and the user does not keep recordings (`user_keeps`:
-///   the setting is on, or the project is one the user opened and updated): only such a project
-///   is ever deleted with the clean copies. A project that could not be saved or listed is said
-///   once ("could not keep a clean copy"), as is a mark the site did not store.
-/// - Any upload the user keeps takes the mark off a project listed at its place: the user has
-///   kept it on purpose now.
-#[allow(clippy::too_many_arguments)]
-fn after_keep(keeping: &Keeping, user_keeps: bool, existed: bool, stamping: Option<&crate::originals::Stamping>, server: &str, up: &Published, state: &PublishState, kept: &Kept) -> publish_ui::StampNote {
+/// - A stamped upload's project goes on the list as its clean original. It is an ordinary saved
+///   recording; when the user does not keep recordings (`user_keeps` false: the setting is off and
+///   the project is not one the user opened and updated), the result says once where it can be
+///   removed. A project that could not be saved or listed is said once ("could not keep a clean
+///   copy"); a mark the site did not store is said only when the clean copy was kept.
+/// - An unstamped upload or update takes the chapter's entry off the list: what is online is newer
+///   than the listed original. The recording stays.
+fn after_keep(keeping: &Keeping, user_keeps: bool, stamping: Option<&crate::originals::Stamping>, server: &str, up: &Published, state: &PublishState, kept: &Kept) -> publish_ui::StampNote {
     use crate::originals::{Draft, Kind};
     let mut note = publish_ui::StampNote::default();
+    let Some(stamping) = stamping else {
+        if let (Ok(server), Some(o)) = (crate::publish::check_server(server), state.originals()) {
+            let _ = o.forget_tour(&server, &up.tour_id, &up.chapter_id);
+        }
+        return note;
+    };
     let place = match (keeping, kept, crate::publish::check_server(server)) {
         (Keeping::In(store), Kept::Saved { .. }, Ok(server)) => {
             let key = ProjectKey { server: server.clone(), tour_id: up.tour_id.clone(), chapter_id: up.chapter_id.clone() };
@@ -381,18 +379,10 @@ fn after_keep(keeping: &Keeping, user_keeps: bool, existed: bool, stamping: Opti
         }
         _ => None,
     };
-    let Some(stamping) = stamping else {
-        if let (true, Some((_, dir)), Some(o)) = (user_keeps, &place, state.originals()) {
-            let _ = o.unflag(dir);
-        }
-        return note;
-    };
-    note.unmarked = up.stamped == Some(false);
     let Some((server, dir)) = place else {
         note.clean_not_kept = true;
         return note;
     };
-    let only_for_this = !user_keeps && !existed;
     let bytes = Store::project_bytes(&dir);
     let draft = Draft {
         server,
@@ -407,8 +397,11 @@ fn after_keep(keeping: &Keeping, user_keeps: bool, existed: bool, stamping: Opti
         height: None,
         duration_ms: None,
     };
-    match state.originals().map(|o| o.add_tour(draft, dir, only_for_this, bytes)) {
-        Some(Ok(_)) => note.kept_for_stamp = only_for_this,
+    match state.originals().map(|o| o.add_tour(draft, dir, bytes)) {
+        Some(Ok(_)) => {
+            note.kept_for_stamp = !user_keeps;
+            note.unmarked = up.stamped == Some(false);
+        }
         _ => {
             eprintln!("Clean originals: the list could not be written (1 tour).");
             note.clean_not_kept = true;
@@ -711,9 +704,8 @@ fn publish_job_full(
                 if restricted {
                     publish_ui::note_unfinished_restriction(&up.tour_id);
                 }
-                let existed = project_there(keeping.as_ref(), server, up);
                 kept = keep_recording(keeping.as_ref(), save, Some(limit), &|| !worker.is_cancelled(), server, up, state, title, tour_title);
-                worker.set_stamp_note(after_keep(keeping.as_ref(), user_keeps, existed, stamping.as_ref(), server, up, state, &kept));
+                worker.set_stamp_note(after_keep(keeping.as_ref(), user_keeps, stamping.as_ref(), server, up, state, &kept));
             },
             |images| {
                 worker.set_publishing(images);
@@ -815,9 +807,8 @@ fn update_job_with(
                 !worker.is_cancelled()
             },
             |up| {
-                let existed = project_there(keeping.as_ref(), server, up);
                 kept = keep_recording(keeping.as_ref(), save, None, &|| true, server, up, state, title, &target.tour_title);
-                worker.set_stamp_note(after_keep(keeping.as_ref(), user_keeps, existed, stamping.as_ref(), server, up, state, &kept));
+                worker.set_stamp_note(after_keep(keeping.as_ref(), user_keeps, stamping.as_ref(), server, up, state, &kept));
             },
             |images| {
                 worker.set_publishing(images);

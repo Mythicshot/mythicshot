@@ -131,8 +131,8 @@ fn a_list_of_a_newer_format_is_left_alone_and_says_so() {
     std::fs::write(o.dir().join(LIST_FILE), newer).unwrap();
     assert_eq!(o.try_entries(), Err(ListError::Newer(2)));
     assert!(o.commit(o.put_bytes("png", b"x").unwrap(), draft(Kind::Image, "med_1")).is_err());
-    assert!(o.add_tour(tour("tour_1"), PathBuf::from("p"), false, 1).is_err());
-    assert_eq!(o.delete_all(None, &|_| true), Err("This list of clean copies was written by a newer Mythicshot, so nothing was deleted.".to_string()));
+    assert!(o.add_tour(tour("tour_1"), PathBuf::from("p"), 1).is_err());
+    assert_eq!(o.delete_all(), Err("This list of clean copies was written by a newer Mythicshot, so nothing was deleted.".to_string()));
     assert_eq!(std::fs::read(o.dir().join(LIST_FILE)).unwrap(), newer);
     assert_eq!(files_but_lock(o.dir()), vec![LIST_FILE.to_string()]);
 }
@@ -147,7 +147,7 @@ fn a_busy_list_fails_the_change_and_deletes_nothing() {
     let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(o.dir().join(LIST_FILE)).unwrap();
     assert_eq!(o.try_entries(), Err(ListError::Busy));
     assert!(o.commit(o.put_bytes("png", b"two").unwrap(), draft(Kind::Image, "med_2")).is_err(), "a failure to keep");
-    assert_eq!(o.delete_all(None, &|_| true), Err(LIST_UNREADABLE.to_string()));
+    assert_eq!(o.delete_all(), Err(LIST_UNREADABLE.to_string()));
     drop(held);
     assert_eq!(std::fs::read(o.dir().join(LIST_FILE)).unwrap(), before);
     assert!(o.dir().join(&kept.files[0]).exists(), "nothing was deleted");
@@ -216,14 +216,15 @@ fn deleting_them_all_deletes_the_apps_own_files_and_tour_entries_but_never_a_rec
     std::fs::write(o.dir().join(&young_bad), b"{").unwrap();
     // Tour entries in every state there has ever been, in the saved recordings and outside them.
     let (a, b, c) = (project_in(&store, "p1"), project_in(&store, "p2"), project_in(t.path(), "outside"));
-    o.add_tour(tour("tour_1"), a.clone(), true, 10).unwrap();
-    o.add_tour(tour("tour_2"), b.clone(), false, 10).unwrap();
-    o.add_tour(tour("tour_3"), c.clone(), true, 10).unwrap();
-    let n = o.delete_all(Some(&store), &|dir| panic!("a recording was to be removed: {}", dir.display()));
+    o.add_tour(tour("tour_1"), a.clone(), 10).unwrap();
+    o.add_tour(tour("tour_2"), b.clone(), 10).unwrap();
+    o.add_tour(tour("tour_3"), c.clone(), 10).unwrap();
+    // No removal of anything outside the folder is even possible: delete_all takes none.
+    let n = o.delete_all();
     assert_eq!(n, Ok(2), "the image and the clip");
     assert!(a.join("project.json").exists() && b.join("project.json").exists() && c.join("project.json").exists(), "every recording stays");
     assert!(o.entries().is_empty(), "the clean copies are dropped, tour entries included");
-    assert_eq!(files_but_lock(o.dir()), vec![".pending-o-9-9-1.png".to_string(), young_bad, "notes.txt".to_string(), LIST_FILE.to_string()]);
+    assert_eq!(files_but_lock(o.dir()), vec![".pending-o-9-9-1.png".to_string(), "notes.txt".to_string(), LIST_FILE.to_string(), young_bad]);
 }
 
 #[cfg(windows)]
@@ -234,7 +235,7 @@ fn a_file_that_cannot_be_deleted_keeps_its_entry() {
     let stuck = o.commit(o.put_bytes("png", b"open").unwrap(), draft(Kind::Image, "med_1")).unwrap();
     let gone = o.commit(o.put_bytes("png", b"free").unwrap(), draft(Kind::Image, "med_2")).unwrap();
     let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(o.dir().join(&stuck.files[0])).unwrap();
-    assert_eq!(o.delete_all(None, &|_| true), Err(NOT_ALL_DELETED.to_string()));
+    assert_eq!(o.delete_all(), Err(NOT_ALL_DELETED.to_string()));
     drop(held);
     assert!(o.dir().join(&stuck.files[0]).exists());
     assert_eq!(o.entries(), vec![stuck], "only the one that went is taken off");
@@ -247,7 +248,7 @@ fn an_originals_folder_that_is_not_a_real_folder_is_left_alone() {
     let not_a_folder = t.path().join("originals");
     std::fs::write(&not_a_folder, b"a file").unwrap();
     let o = Originals::at(not_a_folder.clone());
-    assert_eq!(o.delete_all(None, &|_| true), Err(LIST_UNREADABLE.to_string()));
+    assert_eq!(o.delete_all(), Err(LIST_UNREADABLE.to_string()));
     assert_eq!(std::fs::read(&not_a_folder).unwrap(), b"a file");
 }
 
@@ -267,7 +268,7 @@ fn an_originals_folder_that_is_a_junction_is_left_alone() {
         return;
     }
     let o = Originals::at(link.clone());
-    assert_eq!(o.delete_all(None, &|_| true), Err(LIST_UNREADABLE.to_string()));
+    assert_eq!(o.delete_all(), Err(LIST_UNREADABLE.to_string()));
     assert!(elsewhere.join("o-1-2-3.png").exists(), "nothing behind the junction was deleted");
     let _ = std::fs::remove_dir(&link);
 }
@@ -280,8 +281,8 @@ fn usage_counts_only_the_image_and_clip_files_and_takes_off_only_what_is_surely_
     let image = o.commit(o.put_bytes("png", b"image").unwrap(), draft(Kind::Image, "med_1")).unwrap();
     let clip = o.commit(o.put_bytes("gif", b"clip").unwrap(), draft(Kind::Clip, "med_2")).unwrap();
     let p1 = project_in(t.path(), "p1");
-    o.add_tour(tour("tour_1"), p1.clone(), true, 10).unwrap();
-    o.add_tour(tour("tour_2"), project_in(t.path(), "p2"), false, 10).unwrap();
+    o.add_tour(tour("tour_1"), p1.clone(), 10).unwrap();
+    o.add_tour(tour("tour_2"), project_in(t.path(), "p2"), 10).unwrap();
     std::fs::write(o.dir().join("o-stray.png"), b"stray").unwrap();
     let u = o.usage();
     assert_eq!((u.count, u.bytes), (2, 5 + 4), "tour recordings are saved recordings, counted there");
@@ -301,8 +302,8 @@ fn usage_counts_only_the_image_and_clip_files_and_takes_off_only_what_is_surely_
 #[test]
 fn a_tour_entry_is_removed_by_its_site_tour_and_chapter() {
     let (t, o) = folder();
-    o.add_tour(tour("tour_1"), project_in(t.path(), "p1"), false, 1).unwrap();
-    o.add_tour(Draft { chapter_id: Some("ch_2".into()), ..tour("tour_1") }, project_in(t.path(), "p2"), false, 1).unwrap();
+    o.add_tour(tour("tour_1"), project_in(t.path(), "p1"), 1).unwrap();
+    o.add_tour(Draft { chapter_id: Some("ch_2".into()), ..tour("tour_1") }, project_in(t.path(), "p2"), 1).unwrap();
     // An unstamped upload over chapter 1: its listed original is older than what is online.
     assert!(o.forget_tour("https://demo.example.com", "tour_1", "ch_1").unwrap());
     let left: Vec<Option<String>> = o.entries().into_iter().map(|e| e.chapter_id).collect();

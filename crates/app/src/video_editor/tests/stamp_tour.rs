@@ -111,10 +111,9 @@ impl Place {
         st.originals = Some(self.originals());
         st
     }
-    /// "Delete clean copies", as Preferences does it, with the store's own removal at hand.
+    /// "Delete clean copies", as Preferences does it.
     fn delete_clean_copies(&self) -> Result<usize, String> {
-        let store = self.store();
-        self.originals().delete_all(Some(&self.projects()), &|dir| store.remove_project(dir).is_ok())
+        self.originals().delete_all()
     }
     fn project_dir(&self, s: &Stub) -> PathBuf {
         self.store().dir_for(&key_at(s)).unwrap()
