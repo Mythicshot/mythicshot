@@ -129,11 +129,6 @@ impl Kit {
         Ok(object)
     }
 
-    /// How many addresses were handed out.
-    pub(crate) fn issued(&self) -> usize {
-        self.book.lock().unwrap().issued.len()
-    }
-
     /// The storage's PUTs, as the part numbers they were for.
     pub(crate) fn puts(&self) -> Vec<usize> {
         let b = self.book.lock().unwrap();

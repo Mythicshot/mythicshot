@@ -42,10 +42,8 @@
 //!   The guarantee depends on `crash_log` never writing a line below an error from them
 //!   (`network_library_refuses` in `crash_log`, applied whatever the max level); keep it that way.
 //!
-//! Nothing calls this yet; the upload flows take it up next.
-
-// The upload flows that use this are the next cards; until then nothing outside the tests does.
-#![cfg_attr(not(test), allow(dead_code))]
+//! [`Direct`] drives one upload's parts through all of this; the image and clip flow
+//! ([`super::share`]) uses it.
 
 use std::fmt;
 use std::io::ErrorKind;
@@ -122,13 +120,8 @@ fn valid_port(p: &str) -> bool {
 impl StorageAddress {
     /// Takes `raw` when it is an `https://` address with a host and no user name or `#`, printable
     /// ASCII without spaces, at most [`MAX_ADDRESS_CHARS`] long. The error never holds `raw`.
-    pub fn parse(raw: &str) -> Result<StorageAddress, StorageError> {
-        Self::parse_for(raw, SiteScheme::Https)
-    }
-
-    /// [`parse`](Self::parse), where `http://` is also taken when the site is
-    /// [`SiteScheme::LoopbackHttp`], and then only to the IP literals 127.0.0.1 and [::1] (never a
-    /// name such as localhost).
+    /// `http://` is taken only when the site is [`SiteScheme::LoopbackHttp`], and then only to the
+    /// IP literals 127.0.0.1 and [::1] (never a name such as localhost).
     fn parse_for(raw: &str, site: SiteScheme) -> Result<StorageAddress, StorageError> {
         if raw.is_empty() || raw.len() > MAX_ADDRESS_CHARS || !raw.bytes().all(|b| b.is_ascii_graphic()) || raw.contains(['#', '\\']) {
             return Err(StorageError::BadAddress);
@@ -241,15 +234,13 @@ pub struct PartAddress {
     pub address_id: String,
     pub address: StorageAddress,
     pub headers: PutHeaders,
-    /// When the address stops working, in milliseconds since 1970 by the site's clock (two
-    /// minutes after it was signed). Not checked here: this computer's clock may differ.
-    pub expires_at_ms: i64,
 }
 
 impl PartAddress {
     /// Reads the answer `site` (the client that asked) got. An answer that is not exactly this
-    /// shape is refused: `BadAnswer` for the id or the time, `BadAddress` for the address (an
-    /// `http://` one only from a loopback `http://` site, see [`StorageAddress::parse`]),
+    /// shape is refused: `BadAnswer` for the id or the time (`expires_at`, required but not kept:
+    /// this computer's clock may differ from the site's, so the storage's 403 is what counts), `BadAddress` for the address (an
+    /// `http://` one only from a loopback `http://` site, see [`StorageAddress::parse_for`]),
     /// `BadHeaders` for the headers. The error never holds any of it. Drop the answer straight
     /// after this (see the module doc).
     pub(super) fn from_answer(answer: &Value, site: &Client) -> Result<PartAddress, StorageError> {
@@ -259,10 +250,10 @@ impl PartAddress {
     fn from_answer_for(answer: &Value, site: SiteScheme) -> Result<PartAddress, StorageError> {
         let address_id = answer.get("address_id").and_then(Value::as_str).filter(|id| is_id(id, "put_")).ok_or(StorageError::BadAnswer)?;
         let url = answer.get("url").and_then(Value::as_str).ok_or(StorageError::BadAnswer)?;
-        let expires_at_ms = answer.get("expires_at").and_then(Value::as_i64).filter(|ms| *ms > 0).ok_or(StorageError::BadAnswer)?;
+        answer.get("expires_at").and_then(Value::as_i64).filter(|ms| *ms > 0).ok_or(StorageError::BadAnswer)?;
         let address = StorageAddress::parse_for(url, site)?;
         let headers = PutHeaders::from_answer(answer.get("headers").unwrap_or(&Value::Null))?;
-        Ok(PartAddress { address_id: address_id.to_string(), address, headers, expires_at_ms })
+        Ok(PartAddress { address_id: address_id.to_string(), address, headers })
     }
 }
 
@@ -476,7 +467,7 @@ impl StorageClient {
 }
 
 /// An agent for storage. `https_only` for every real address; the loopback agent alone allows
-/// plain HTTP, and [`StorageAddress::parse`] gives it only loopback IP addresses of a loopback site.
+/// plain HTTP, and [`StorageAddress::parse_for`] gives it only loopback IP addresses of a loopback site.
 fn agent(https_only: bool, timeouts: Timeouts) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_connect(Some(timeouts.connect))
@@ -498,6 +489,197 @@ fn agent(https_only: bool, timeouts: Timeouts) -> ureq::Agent {
         .new_agent()
 }
 
+// ---- One upload's parts straight to storage ----
+
+/// The longest `retry-after` a direct send waits for, once per address request and once per
+/// report, and only in a flow that waits at all (see [`Host::pause`]).
+const MAX_WAIT_SECONDS: u32 = 60;
+
+/// How a part given to [`Direct::send`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Sent {
+    /// The site holds the part: nothing more to send for it.
+    Held,
+    /// Send the part through the site, the classic way, as if there were no storage. With
+    /// `maybe_held` the site may hold it already (a report whose answer was lost or that was still
+    /// being checked), so a classic send answered "already sent" means it is done.
+    ThroughSite { maybe_held: bool },
+}
+
+const THROUGH_SITE: Sent = Sent::ThroughSite { maybe_held: false };
+
+/// The user cancelled during a direct send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Cancelled;
+
+/// What the upload flow lends a direct send: its progress, its cancel and its waits.
+pub(super) trait Host {
+    /// Reports progress as it stands, without moving it on; false when the user cancelled.
+    fn go_on(&mut self) -> bool;
+    /// Waits `d`, cancel checked meanwhile: `Some(false)` when cancelled. `None` for a flow that
+    /// never waits for the site; the part then goes through the site at once.
+    fn pause(&mut self, d: std::time::Duration) -> Option<bool>;
+}
+
+/// One upload's sending straight to storage. Made only when the site says it takes it
+/// ([`Direct::start`]); once storage or the site's answers say it cannot work, it stays off for
+/// the rest of the upload and every part goes through the site.
+///
+/// Every part ends one of two ways: the site holds it, or the flow sends it through the site
+/// as it always did. That classic send replaces whatever the site holds for that part, so no
+/// fall back can leave a part twice, out of order or missing; the parts are sent one after the
+/// other, each finished before the next. Nothing here says anything to the user: a failure here
+/// only ever means the classic send, whose messages are the ones the flow always had.
+pub(super) struct Direct<'a> {
+    client: &'a Client,
+    storage: StorageClient,
+    on: bool,
+}
+
+/// What an address request came to.
+enum Asked {
+    Address(PartAddress),
+    Held,
+    Again,
+    ThroughSite,
+}
+
+impl<'a> Direct<'a> {
+    /// Asks the site once (`GET /api/v1/uploads/direct`) and starts when `wanted` says yes to its
+    /// answer (`media` for images and clips, `steps` for tours). None: everything as before.
+    pub(super) fn start(client: &'a Client, wanted: impl FnOnce(DirectUploads) -> bool) -> Option<Direct<'a>> {
+        wanted(direct_uploads_on(client)).then(|| Direct { client, storage: StorageClient::with_timeouts(client.timeouts), on: true })
+    }
+
+    /// Sends the part whose classic path is `part_path` (such as `/api/v1/media/:id/parts/:n`)
+    /// straight to storage: an address from `{part_path}/address`, one PUT, a report to
+    /// `{part_path}/landed`. Anything not listed means: this part through the site.
+    ///
+    /// - Address request: 200 → the PUT (an answer that cannot be read: storage off for the
+    ///   upload); `part_held` → held; `direct_unavailable` → storage off for the upload;
+    ///   `busy` (429) and `try_later` (503) → wait once if at most a minute and the flow waits,
+    ///   then ask again; no answer, `address_limit`, `too_many_items` and every refusal → through
+    ///   the site.
+    /// - PUT: `Stored` and `MaybeLanded` → the report; `AskAgain` → a new address once per part,
+    ///   then through the site; `Unreachable` → storage off for the upload; `Failed` → through
+    ///   the site.
+    /// - Report: 2xx and `part_held` → held; `bad_checksum`, `labelled`, `direct_unavailable` →
+    ///   storage off for the upload; `checking` (409), `try_later` (503), `too_many_items` (429)
+    ///   → wait once as above and report again, else through the site (maybe held); no answer →
+    ///   report again once, else through the site (maybe held); `not_landed`, `superseded`,
+    ///   `no_address` and every other answer → through the site.
+    pub(super) fn send(&mut self, part_path: &str, data: &[u8], host: &mut dyn Host) -> Result<Sent, Cancelled> {
+        if !self.on {
+            return Ok(THROUGH_SITE);
+        }
+        let body = serde_json::json!({ "bytes": data.len(), "sha256": PartChecksum::of(data).hex() }).to_string().into_bytes();
+        let (address_path, landed_path) = (format!("{part_path}/address"), format!("{part_path}/landed"));
+        let (mut asked_again, mut waited) = (false, false);
+        loop {
+            if !host.go_on() {
+                return Err(Cancelled);
+            }
+            let part = match self.address(&address_path, &body, &mut waited, host)? {
+                Asked::Address(part) => part,
+                Asked::Held => return Ok(Sent::Held),
+                Asked::Again => continue,
+                Asked::ThroughSite => return Ok(THROUGH_SITE),
+            };
+            if !host.go_on() {
+                return Err(Cancelled);
+            }
+            match self.storage.put_part(&part, data) {
+                PutOutcome::Stored | PutOutcome::MaybeLanded(_) => return self.report(&landed_path, &part.address_id, host),
+                // A new address, once per part.
+                PutOutcome::AskAgain(_) if !asked_again => asked_again = true,
+                PutOutcome::AskAgain(_) | PutOutcome::Failed(_) => return Ok(THROUGH_SITE),
+                PutOutcome::Unreachable(_) => {
+                    self.on = false;
+                    return Ok(THROUGH_SITE);
+                }
+            }
+        }
+    }
+
+    /// `POST {part}/address`. The answer holds the address in plain text: it is read here into a
+    /// [`PartAddress`] and dropped with the reply, never shown or kept.
+    fn address(&mut self, path: &str, body: &[u8], waited: &mut bool, host: &mut dyn Host) -> Result<Asked, Cancelled> {
+        let Ok(reply) = self.client.send(Method::Post, path, Some(("application/json", body))) else {
+            return Ok(Asked::ThroughSite);
+        };
+        if reply.status == 200 {
+            return Ok(match reply.json().and_then(|v| PartAddress::from_answer(&v, self.client).ok()) {
+                Some(part) => Asked::Address(part),
+                // An answer that cannot be used will not get better for the next part.
+                None => {
+                    self.on = false;
+                    Asked::ThroughSite
+                }
+            });
+        }
+        Ok(match (reply.status, reply.error_code().as_deref()) {
+            (_, Some("part_held")) => Asked::Held,
+            (_, Some("direct_unavailable")) => {
+                self.on = false;
+                Asked::ThroughSite
+            }
+            (429, Some("busy")) | (503, Some("try_later")) if self.wait(reply.retry_after, waited, host)? => Asked::Again,
+            _ => Asked::ThroughSite,
+        })
+    }
+
+    /// `POST {part}/landed`, after a PUT that stored the part or may have.
+    fn report(&mut self, path: &str, address_id: &str, host: &mut dyn Host) -> Result<Sent, Cancelled> {
+        let body = serde_json::json!({ "address_id": address_id }).to_string().into_bytes();
+        let (mut resent, mut waited) = (false, false);
+        loop {
+            if !host.go_on() {
+                return Err(Cancelled);
+            }
+            let reply = match self.client.send(Method::Post, path, Some(("application/json", &body))) {
+                Ok(reply) => reply,
+                // No answer: sent again once; a part the first one got taken answers 204.
+                Err(_) if !resent => {
+                    resent = true;
+                    continue;
+                }
+                Err(_) => return Ok(Sent::ThroughSite { maybe_held: true }),
+            };
+            if (200..=299).contains(&reply.status) {
+                return Ok(Sent::Held);
+            }
+            match (reply.status, reply.error_code().as_deref()) {
+                (_, Some("part_held")) => return Ok(Sent::Held),
+                // The storage kept something else, or the site cannot confirm what it kept: not again.
+                (_, Some("bad_checksum" | "labelled" | "direct_unavailable")) => {
+                    self.on = false;
+                    return Ok(THROUGH_SITE);
+                }
+                (409, Some("checking")) | (503, Some("try_later")) | (429, Some("too_many_items")) => {
+                    if !self.wait(reply.retry_after, &mut waited, host)? {
+                        return Ok(Sent::ThroughSite { maybe_held: true });
+                    }
+                }
+                // not_landed, superseded, no_address, a refused part, anything else.
+                _ => return Ok(THROUGH_SITE),
+            }
+        }
+    }
+
+    /// Waits as the site asked, once, at most a minute, in a flow that waits: true when waited.
+    fn wait(&mut self, retry_after: Option<u32>, waited: &mut bool, host: &mut dyn Host) -> Result<bool, Cancelled> {
+        let Some(seconds) = retry_after.filter(|s| *s <= MAX_WAIT_SECONDS && !*waited) else {
+            return Ok(false);
+        };
+        *waited = true;
+        match host.pause(std::time::Duration::from_secs(u64::from(seconds))) {
+            None => Ok(false),
+            Some(true) => Ok(true),
+            Some(false) => Err(Cancelled),
+        }
+    }
+}
+
 // ---- Asking the site ----
 
 /// Whether the site takes uploads straight to storage: for parts of images and clips (`media`)
@@ -508,18 +690,11 @@ pub struct DirectUploads {
     pub steps: bool,
 }
 
-/// Asks the site `GET /api/v1/uploads/direct` with its sign-in. Anything but a 200 with a JSON
-/// object (an older site's 404, a refused token, a redirect, no answer, a bad address or token)
-/// is "no" for both, never an error: the upload then goes through the site as always.
-pub fn direct_uploads(server: &str, token: &str) -> DirectUploads {
-    match Client::new(server, token, Timeouts::default()) {
-        Ok(client) => direct_uploads_on(&client),
-        Err(_) => DirectUploads::default(),
-    }
-}
-
-/// [`direct_uploads`] on a client the upload already has. One request, never retried, and it
-/// leaves the "token refused" record alone (a refusal shows up on the upload's own requests).
+/// Asks the site `GET /api/v1/uploads/direct` with the upload's client and its sign-in.
+/// Anything but a 200 with a JSON object (an older site's 404, a refused token, a redirect, no
+/// answer) is "no" for both, never an error: the upload then goes through the site as always.
+/// One request, never retried, and it leaves the "token refused" record alone (a refusal shows
+/// up on the upload's own requests).
 pub(super) fn direct_uploads_on(client: &Client) -> DirectUploads {
     let Ok(reply) = client.send(Method::Get, DIRECT_UPLOADS_PATH, None) else {
         return DirectUploads::default();

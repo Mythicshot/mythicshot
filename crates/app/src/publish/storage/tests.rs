@@ -166,7 +166,6 @@ fn the_sites_answer_is_read_strictly() {
     let url = "https://storage.example/b/k?X-Amz-Signature=abc";
     let good = PartAddress::from_answer_for(&answer_for(url, BODY), SiteScheme::Https).unwrap();
     assert_eq!(good.address_id, "put_0123456789abcdef01234567");
-    assert_eq!(good.expires_at_ms, 1_790_000_000_000);
     assert_eq!(good.headers.get("content-type"), Some("image/png"));
 
     for (key, value) in [("address_id", json!("put_xyz")), ("address_id", json!(5)), ("expires_at", json!("soon")), ("headers", json!([])), ("url", json!(7))] {
@@ -244,12 +243,6 @@ fn the_sites_own_address_says_which_rule_applies() {
     ] {
         assert_eq!(SiteScheme::of_base(base), want, "{base}");
     }
-}
-
-#[test]
-fn the_public_parse_takes_https_only() {
-    assert!(StorageAddress::parse("https://storage.example/b").is_ok());
-    assert_eq!(StorageAddress::parse("http://127.0.0.1:9/b").unwrap_err(), StorageError::BadAddress);
 }
 
 #[test]
@@ -570,6 +563,14 @@ mod not_implemented {
 }
 
 // ---- Whether the site takes uploads straight to storage ----
+
+/// The site's answer through a client of its own, as an upload would ask it.
+fn direct_uploads(server: &str, token: &str) -> DirectUploads {
+    match Client::new(server, token, Timeouts::default()) {
+        Ok(client) => direct_uploads_on(&client),
+        Err(_) => DirectUploads::default(),
+    }
+}
 
 fn site(code: u16, body: &str) -> Standin {
     storage(Storage::Status(code, vec![("Content-Type", "application/json".into())], body.to_string()))

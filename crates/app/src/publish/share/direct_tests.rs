@@ -127,10 +127,14 @@ fn short() -> Timeouts {
     Timeouts { connect: Duration::from_secs(5), request: Duration::from_secs(2) }
 }
 
-fn run(w: &World, item: &Item, mut go: impl FnMut(usize, u64, u64) -> bool) -> Run {
+fn run(w: &World, item: &Item, go: impl FnMut(usize, u64, u64) -> bool) -> Run {
+    run_with(w, item, short(), go)
+}
+
+fn run_with(w: &World, item: &Item, timeouts: Timeouts, mut go: impl FnMut(usize, u64, u64) -> bool) -> Run {
     let slept = Cell::new(Duration::ZERO);
     let reports = RefCell::new(Vec::new());
-    let client = Client::new(&w.site.base(), TOKEN, short()).unwrap();
+    let client = Client::new(&w.site.base(), TOKEN, timeouts).unwrap();
     let result = share_with(
         &client,
         item,
@@ -221,7 +225,8 @@ fn storage_down_from_the_first_part_sends_the_rest_through_the_site() {
         Some(json_answer(200, &answer.to_string()))
     });
     let item = clip(10);
-    let r = run(&w, &item, |_, _, _| true);
+    // Time enough for a refused connection to be said as one (Windows takes about two seconds).
+    let r = run_with(&w, &item, Timeouts { connect: Duration::from_secs(10), request: Duration::from_secs(10) }, |_, _, _| true);
     ok(&r);
     assert_eq!(w.lines(), s(&[CREATE, CAPS, &address(0), &part(0), &part(1), &part(2), COMMIT]));
     assert_eq!(w.assembled(), item.data);

@@ -6,6 +6,8 @@ use std::cell::{Cell, RefCell};
 
 const MED: &str = "med_0123456789abcdef01234567";
 const CREATE: &str = "POST /api/v1/media";
+/// The one question before the parts (an older site answers 404, and the parts go as always).
+const CAPS: &str = "GET /api/v1/uploads/direct";
 const COMMIT: &str = "POST /api/v1/media/med_0123456789abcdef01234567/commit";
 const PREVIEW: &str = "PUT /api/v1/media/med_0123456789abcdef01234567/preview";
 const DELETE: &str = "DELETE /api/v1/media/med_0123456789abcdef01234567";
@@ -103,13 +105,13 @@ fn an_image_is_created_sent_previewed_and_committed_and_answers_the_link() {
     let item = image(1000);
     let r = run(&s, &item, |_, _| true);
     assert_eq!(r.result, Ok(Shared { id: MED.into(), link: Some("https://img.example.com/i/abcdefghijklmnopqrst".into()), access: None }));
-    assert_eq!(s.lines(), vec![CREATE.to_string(), part(0), PREVIEW.to_string(), COMMIT.to_string()]);
+    assert_eq!(s.lines(), vec![CREATE.to_string(), CAPS.to_string(), part(0), PREVIEW.to_string(), COMMIT.to_string()]);
     assert_eq!(created_body(&s), json!({ "kind": "image", "content_type": "image/png", "bytes": 1000, "width": 1920, "height": 1080, "title": "Loot window, settings tab" }));
     let reqs = s.requests();
-    assert_eq!(reqs[1].body, item.data, "the part is the file");
-    assert_eq!(reqs[1].content_type.as_deref(), Some("application/octet-stream"));
-    assert_eq!(reqs[2].body, item.preview.clone().unwrap());
-    assert_eq!(reqs[2].content_type.as_deref(), Some("image/png"));
+    assert_eq!(reqs[2].body, item.data, "the part is the file");
+    assert_eq!(reqs[2].content_type.as_deref(), Some("application/octet-stream"));
+    assert_eq!(reqs[3].body, item.preview.clone().unwrap());
+    assert_eq!(reqs[3].content_type.as_deref(), Some("image/png"));
     assert!(reqs.iter().all(|r| r.auth.as_deref() == Some(&format!("Bearer {TOKEN}") as &str)), "every request carries the token");
     assert_eq!(r.reports.first(), Some(&(0, 1000)));
     assert_eq!(r.reports.last(), Some(&(1000, 1000)));
@@ -121,11 +123,11 @@ fn a_clip_goes_in_parts_of_the_length_the_site_names_in_order() {
     let item = clip(10);
     let r = run(&s, &item, |_, _| true);
     assert_eq!(r.result, Ok(Shared { id: MED.into(), link: Some(format!("{}/r/{LINK_ID}", s.base)), access: None }));
-    assert_eq!(s.lines(), vec![CREATE.to_string(), part(0), part(1), part(2), COMMIT.to_string()]);
+    assert_eq!(s.lines(), vec![CREATE.to_string(), CAPS.to_string(), part(0), part(1), part(2), COMMIT.to_string()]);
     // No title is no title key; a clip says how long it runs.
     assert_eq!(created_body(&s), json!({ "kind": "clip", "content_type": "video/mp4", "bytes": 10, "width": 960, "height": 540, "duration_ms": 12_000 }));
     let reqs = s.requests();
-    assert_eq!((reqs[1].body.as_slice(), reqs[2].body.as_slice(), reqs[3].body.as_slice()), (&item.data[0..4], &item.data[4..8], &item.data[8..10]));
+    assert_eq!((reqs[2].body.as_slice(), reqs[3].body.as_slice(), reqs[4].body.as_slice()), (&item.data[0..4], &item.data[4..8], &item.data[8..10]));
     // Bytes sent of the total, climbing to all of it before the commit.
     let sent: Vec<u64> = r.reports.iter().map(|(sent, _)| *sent).collect();
     assert_eq!(sent, vec![0, 0, 4, 8, 10]);
@@ -223,7 +225,7 @@ fn cancel_between_parts_stops_and_deletes_the_item_exactly_once() {
     let s = site(4, "/r/abcdefghijklmnopqrst", |_, _| None);
     let r = run(&s, &clip(10), |sent, _| sent < 4);
     assert_eq!(r.result, Err(ShareError::Cancelled));
-    assert_eq!(s.lines(), vec![CREATE.to_string(), part(0), DELETE.to_string()]);
+    assert_eq!(s.lines(), vec![CREATE.to_string(), CAPS.to_string(), part(0), DELETE.to_string()]);
 }
 
 #[test]
@@ -240,7 +242,7 @@ fn cancel_before_the_create_sends_nothing_and_cancel_before_the_commit_deletes()
         calls.get() < 4
     });
     assert_eq!(r.result, Err(ShareError::Cancelled));
-    assert_eq!(s.lines(), vec![CREATE.to_string(), part(0), PREVIEW.to_string(), DELETE.to_string()]);
+    assert_eq!(s.lines(), vec![CREATE.to_string(), CAPS.to_string(), part(0), PREVIEW.to_string(), DELETE.to_string()]);
 }
 
 #[test]
@@ -656,7 +658,7 @@ fn only_people_i_choose_sends_the_addresses_padded_past_an_older_sites_limit() {
     let s = restricting_site();
     let shared = run_as(&s, &image(1000), &people(&["a@example.com", "b@example.com"])).unwrap();
     assert_eq!(shared.access, Some(Granted::People(2)));
-    assert_eq!(s.lines(), vec![CREATE.to_string(), part(0), PREVIEW.to_string(), COMMIT.to_string()]);
+    assert_eq!(s.lines(), vec![CREATE.to_string(), CAPS.to_string(), part(0), PREVIEW.to_string(), COMMIT.to_string()]);
     let sent = s.requests()[0].body.clone();
     assert!(sent.len() > Route::Media.old_limit() && sent.len() >= Route::Media.old_limit() + access::PAD_ABOVE, "{}", sent.len());
     assert!(sent.len() < Route::Media.new_limit());
