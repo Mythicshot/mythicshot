@@ -46,6 +46,8 @@ pub(crate) mod direct_testkit;
 #[cfg(test)]
 pub(crate) mod standin;
 pub mod storage;
+#[cfg(test)]
+mod tour_direct_tests;
 
 use std::fmt;
 use std::path::{Component, Path};
