@@ -7,22 +7,24 @@
 //!
 //! - It is offered ([`offered`], [`offer_now`]) only when the account answer, asked with the
 //!   profile's own token when the Preferences section is shown, says the uploads are not stamped
-//!   and the list holds at least one image or clip of that site and workspace whose clean file is
-//!   on this computer. Never on a timer.
-//! - The preview ([`plan`]) is all questions: the account, then each image and clip of the
-//!   signed-in site and workspace whose clean original is here is checked on the site (it is still
-//!   there, and still marked stamped). Nothing is asked about an entry of another site or
-//!   workspace: the token never goes with its ids.
+//!   on a site that has the replace route (0.1.106 or newer), and the list holds at least one image
+//!   or clip of that site and workspace whose clean file is on this computer and that no run found
+//!   gone or clean. Never on a timer.
+//! - The preview ([`plan`]) only reads: the account, then each image and clip of the signed-in
+//!   site and workspace whose clean original is here is checked on the site (it is still there,
+//!   and still marked stamped). Nothing on the list or in the folder changes. Nothing is asked
+//!   about an entry of another site or workspace: the token never goes with its ids.
 //! - The run ([`run`]), before EACH upload, asks who is signed in now and asks the account once
 //!   more with that token, and stops when the uploads are stamped again, another site or workspace
 //!   is signed in, or the sign-in is gone. Each upload is checked on the site again right before it
 //!   goes, then sent through the share's own code ([`crate::publish::share::replace`]), clean and
 //!   with no `stamped`. One run at a time in this app.
-//! - What the preview or the run establishes for certain about an entry that can never be
-//!   replaced takes it off the list: gone from the site or clean already, with its kept files (the
-//!   upload no longer needs them); its clean original missing, the entry alone. A replace that
-//!   worked takes the entry and its kept files ([`Originals::finish_replaced`]). Nothing here ever
-//!   touches a tour's recording.
+//! - A kept clean file is deleted in exactly one case: a replace of exactly that item the site
+//!   confirmed (its commit's answer naming the item, or the item's own read showing it online,
+//!   unmarked, with this file's size and type): [`Originals::finish_replaced`]. An upload the run
+//!   cannot replace stays listed with its files; what it found for certain (gone from the site,
+//!   clean there, its original missing) is noted on the entry, and "Delete clean copies" remains
+//!   the user's way to clear them. Nothing here ever touches a tour's recording.
 
 use std::io::Read;
 use std::path::Path;
@@ -335,8 +337,6 @@ fn note(originals: &Originals, e: &Entry, why: Option<&str>) {
 /// The preview: checks every image and clip of the signed-in site and workspace before anything is
 /// sent. An error is the sentence that stops it.
 pub fn plan(place: &Place<'_>) -> Result<Plan, String> {
-    #[allow(unreachable_code)]
-    if true { return Err(String::new()); }
     let entries = place.originals.try_entries().map_err(|_| LIST_UNREADABLE.to_string())?;
     let (server, token, workspace_id) = signed_in_now(place, STILL_STAMPED, NOT_REACHED, CANNOT_REPLACE_HERE)?;
     let mut plan = Plan { server: server.clone(), workspace_id: workspace_id.clone(), replace: Vec::new(), tours: Vec::new(), not: Vec::new() };
@@ -373,7 +373,6 @@ enum Done {
 /// and what the site says of the workspace, the entry still on the list, and the upload still
 /// stamped on the site.
 pub fn run(place: &Place<'_>, plan: &Plan, running: &Running) -> Summary {
-    if true { return Summary::default(); }
     let mut summary = Summary { tours: plan.tours.len(), ..Default::default() };
     let Some(_one_run) = OneRun::take(place.originals.dir()) else {
         summary.stopped = Some(ALREADY_RUNNING.to_string());

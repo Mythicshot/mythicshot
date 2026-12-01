@@ -591,7 +591,11 @@ impl Sharing<'_> {
         // Every refusal of the create by what it means; nothing was created on any of them. A 404
         // here, before the body is read, is the item gone (or another workspace's).
         let stop = match (reply.status, reply.error_code().as_deref()) {
-            (404, _) => Some(ReplaceError::Gone),
+            // Only the site's own "no such item" is the item gone; any other 404 or a 405 is a
+            // site without the route (an older one, or something in front of it).
+            (404, _) if says_no_item(&reply) => Some(ReplaceError::Gone),
+            (404 | 405, _) => Some(ReplaceError::Unavailable),
+            (402, Some("subscription_ended")) => Some(ReplaceError::Ended),
             (409, Some("replace_unavailable")) => Some(ReplaceError::Unavailable),
             (409, Some("too_many_replaces")) => Some(ReplaceError::TooManyOpen),
             (409, Some("too_large_to_restrict")) => Some(ReplaceError::TooLargeToRestrict),
@@ -604,8 +608,13 @@ impl Sharing<'_> {
             return Err(ShareError::Failed(format!("{what}: refused ({}).", reply.status)));
         }
         let reply = self.client.check(what, reply).map_err(ShareError::Failed)?;
-        let answer = reply.json().ok_or_else(|| ShareError::Failed(not_understood(what)))?;
-        let id = answer.get("id").and_then(Value::as_str).filter(|id| is_id(id, "med_") && *id != target).ok_or_else(|| ShareError::Failed(not_understood(what)))?.to_string();
+        // A 2xx that is not the route's answer: not a site that can replace.
+        let not_the_route = |s: &mut Self| {
+            s.stop = Some(ReplaceError::Unavailable);
+            ShareError::Failed(not_understood(what))
+        };
+        let Some(answer) = reply.json() else { return Err(not_the_route(self)) };
+        let Some(id) = answer.get("id").and_then(Value::as_str).filter(|id| is_id(id, "med_") && *id != target).map(str::to_string) else { return Err(not_the_route(self)) };
         // The answer names the item it replaces; one that names another is not this replace.
         if answer.get("replaces").is_some_and(|r| r.as_str() != Some(target)) {
             // Given up at once: it is not the replace that was asked for.
@@ -623,7 +632,7 @@ impl Sharing<'_> {
         self.stop = Some(ReplaceError::Unconfirmed);
         let reply = self.client.send(Method::Get, &format!("/api/v1/media/{target}"), None).ok()?;
         match reply.status {
-            404 => {
+            404 if says_no_item(&reply) => {
                 self.stop = Some(ReplaceError::Gone);
                 return None;
             }
@@ -636,7 +645,7 @@ impl Sharing<'_> {
         let v = reply.json().filter(|_| reply.status == 200)?;
         let s = |k: &str| v.get(k).and_then(Value::as_str);
         let landed = s("id") == Some(target)
-            && s("state").is_none_or(|state| state == "online")
+            && s("state") == Some("online")
             && v.get("stamped").and_then(Value::as_bool) == Some(false)
             && v.get("bytes").and_then(Value::as_u64) == Some(self.total())
             && s("content_type") == Some(self.item.media.content_type());
@@ -721,8 +730,9 @@ impl Sharing<'_> {
         loop {
             let reply = match self.send(what, Method::Post, &path, None, true) {
                 Ok(reply) => reply,
-                // Both sends got no answer: a replace may have landed all the same.
-                Err(ShareError::Failed(e)) => {
+                // Both sends got no answer: a replace may have landed all the same. (A wait not
+                // taken, or a refused token, says so itself.)
+                Err(ShareError::Failed(e)) if self.stop.is_none() => {
                     return match self.replacing {
                         Some(target) => self.confirm_replaced(target).ok_or(ShareError::Failed(e)),
                         None => Err(ShareError::Failed(e)),
@@ -802,6 +812,7 @@ pub enum ReplaceError {
     /// Whether the replace took effect cannot be told: a part or the commit was answered 404, or
     /// the commit's answer was lost, and the item's own read does not show the new file.
     Unconfirmed,
+    /// The workspace can no longer upload (402 `subscription_ended`).
     Ended,
     /// Anything else. The text is for the log only and is never shown.
     Failed(String),
@@ -853,24 +864,29 @@ pub enum ItemNow {
 /// that is not an item's never reaches the network.
 pub fn item_now(server: &str, token: &str, id: &str) -> Result<ItemNow, String> {
     let what = "Could not check the item";
+    // An id that is no item's is not asked about, and is never "gone".
     if !is_id(id, "med_") {
-        return Ok(ItemNow::Gone);
+        return Err(not_understood(what));
     }
     let client = Client::new(server, token, Timeouts::default())?;
     let reply = client.send(Method::Get, &format!("/api/v1/media/{id}"), None).map_err(|t| format!("{what}: {}.", t.0))?;
-    if reply.status == 404 && reply.error_code().as_deref() == Some("not_found") {
+    // Only the site's own "no such item" is gone; any other 404 cannot tell.
+    if says_no_item(&reply) {
         return Ok(ItemNow::Gone);
     }
     let reply = client.check(what, reply)?;
     let v = reply.json().ok_or_else(|| not_understood(what))?;
-    if v.get("id").and_then(Value::as_str) != Some(id) {
+    if v.get("id").and_then(Value::as_str) != Some(id) || v.get("state").and_then(Value::as_str).is_some_and(|s| s != "online") {
         return Err(not_understood(what));
-    }
-    if v.get("state").and_then(Value::as_str).is_some_and(|s| s != "online") {
-        return Ok(ItemNow::Gone);
     }
     let stamped = v.get("stamped").and_then(Value::as_bool).ok_or_else(|| not_understood(what))?;
     Ok(ItemNow::Online { stamped })
+}
+
+/// Whether the answer is the site's own 404 for an item it does not have (`src/media.ts`
+/// `noItem`: `not_found`, "no such item"), as opposed to any other 404.
+fn says_no_item(reply: &Reply) -> bool {
+    Client::says_not_found(reply, "no such item")
 }
 
 #[cfg(test)]
