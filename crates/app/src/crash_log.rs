@@ -147,6 +147,16 @@ pub fn warning_wanted(target: &str) -> bool {
     ["eframe", "egui", "winit"].iter().any(|t| target == *t || target.starts_with(&format!("{t}::")) || target.starts_with(&format!("{t}_")))
 }
 
+/// Whether a line is from a network library (`ureq`, its `ureq_proto`, `rustls`, the platform
+/// certificate check `rustls_platform_verifier`) and below an
+/// error. Such lines are never written, whatever the max level or the other rules say: their debug
+/// and trace lines can hold a request's address, a signed storage address included, which must
+/// never reach the log (see `publish::storage`). Their errors are written, as from any library.
+pub fn network_library_refuses(level: log::Level, target: &str) -> bool {
+    let network = ["ureq", "ureq_proto", "rustls", "rustls_platform_verifier"].iter().any(|t| target == *t || target.starts_with(&format!("{t}::")));
+    network && level > log::Level::Error
+}
+
 /// What a line from the `log` crate is written as: when, how bad, from where.
 pub fn log_line(time: &str, level: log::Level, target: &str, message: &str) -> String {
     let what = if level == log::Level::Error { "error" } else { "warning" };
@@ -278,6 +288,9 @@ impl Logger {
 
 impl log::Log for Logger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
+        if network_library_refuses(metadata.level(), metadata.target()) {
+            return false;
+        }
         metadata.level() <= log::Level::Error || (metadata.level() == log::Level::Warn && warning_wanted(metadata.target()))
     }
 
@@ -405,5 +418,34 @@ mod tests {
         let logger = Logger::new();
         logger.write_to(&dir.path().join("crash.log"), &log::Record::builder().level(log::Level::Error).target("test_target").args(format_args!("kept for the exit line")).build());
         assert_eq!(logger.last_error().as_deref(), Some("test_target: kept for the exit line"));
+    }
+
+    /// The network libraries may put a request's address (a signed storage address included) in
+    /// their debug and trace lines; only their errors are ever written, whatever the max level.
+    #[test]
+    fn the_network_libraries_lines_below_error_are_never_written() {
+        for level in [log::Level::Warn, log::Level::Info, log::Level::Debug, log::Level::Trace] {
+            for target in ["ureq", "ureq::unversioned", "ureq::unversioned::transport::tcp", "ureq_proto::client", "rustls", "rustls::client::hs", "rustls_platform_verifier", "rustls_platform_verifier::windows"] {
+                assert!(network_library_refuses(level, target), "{level} {target}");
+            }
+        }
+        for target in ["ureq::unversioned", "rustls::conn"] {
+            assert!(!network_library_refuses(log::Level::Error, target), "errors are written as today");
+        }
+        for target in ["eframe", "winit::window", "mythicshot", "ureqish", "rustlsx"] {
+            assert!(!network_library_refuses(log::Level::Debug, target), "{target} is not a network library");
+        }
+
+        let dir = tempfile::Builder::new().prefix("mythicshot-test-").tempdir().unwrap();
+        let path = dir.path().join("crash.log");
+        let logger = Logger::new();
+        let address = "https://storage.example/b/k?X-Amz-Signature=secret";
+        logger.write_to(&path, &log::Record::builder().level(log::Level::Debug).target("ureq::unversioned").args(format_args!("PUT {address}")).build());
+        logger.write_to(&path, &log::Record::builder().level(log::Level::Warn).target("ureq::unversioned").args(format_args!("PUT {address}")).build());
+        logger.write_to(&path, &log::Record::builder().level(log::Level::Debug).target("rustls::client").args(format_args!("{address}")).build());
+        assert!(!path.exists(), "{:?}", std::fs::read_to_string(&path));
+        // An error from them is written, as it is today.
+        logger.write_to(&path, &log::Record::builder().level(log::Level::Error).target("ureq::unversioned").args(format_args!("failed")).build());
+        assert!(std::fs::read_to_string(&path).unwrap().contains("error from ureq::unversioned: failed"));
     }
 }

@@ -41,6 +41,13 @@ pub mod access;
 pub mod connect;
 pub mod ending;
 pub mod share;
+#[cfg(test)]
+pub(crate) mod direct_testkit;
+#[cfg(test)]
+pub(crate) mod standin;
+pub mod storage;
+#[cfg(test)]
+mod tour_direct_tests;
 
 use std::fmt;
 use std::path::{Component, Path};
@@ -942,11 +949,16 @@ impl Client {
 
     /// One request to `path` on the configured server, with the token. Never retried here.
     fn send(&self, method: Method, path: &str, body: Option<(&str, &[u8])>) -> Result<Reply, Transport> {
+        // Sending the body counts against the timeout, so a bigger body gets more time.
+        self.send_within(method, path, body, request_timeout(self.timeouts.request, body.map_or(0, |(_, d)| d.len())))
+    }
+
+    /// [`Client::send`] with the whole request held to `limit`.
+    fn send_within(&self, method: Method, path: &str, body: Option<(&str, &[u8])>, limit: Duration) -> Result<Reply, Transport> {
         debug_assert!(path.starts_with('/'));
         let url = format!("{}{}", self.base, path);
         let a = &self.agent.0;
-        // Sending the body counts against the timeout, so a bigger body gets more time.
-        let limit = Some(request_timeout(self.timeouts.request, body.map_or(0, |(_, d)| d.len())));
+        let limit = Some(limit);
         let result = match (method, body) {
             (Method::Get, _) => a.get(&url).config().timeout_global(limit).build().with_auth(self).call(),
             (Method::Delete, _) => a.delete(&url).config().timeout_global(limit).build().with_auth(self).call(),
@@ -1122,10 +1134,15 @@ impl Client {
         let parts = if replace { Parts::of_replace(&answer, &bundle).ok_or_else(|| not_understood(what))? } else { Parts { have: Vec::new(), logo: bundle.logo.is_some() } };
         let total = (bundle.steps.len() - parts.have.len() + usize::from(parts.logo) + 2) as f32;
         let mut done = 1.0;
-        let published = self.send_parts(&id, dir, &bundle, &parts, target, &mut || {
-            let go = progress(done / total);
-            done += 1.0;
-            go
+        let published = self.send_parts(&id, dir, &bundle, &parts, target, &mut |advance| {
+            if advance {
+                let go = progress(done / total);
+                done += 1.0;
+                go
+            } else {
+                // Within a step sent straight to storage: where that step began.
+                progress((done - 1.0) / total)
+            }
         })?;
         guard.disarm();
         progress(1.0);
@@ -1133,14 +1150,21 @@ impl Client {
     }
 
     /// Every image the site does not have yet, the logo when it is wanted, then commit.
-    /// `next` reports progress and says whether to go on.
-    fn send_parts(&self, id: &str, dir: &Path, bundle: &Bundle, parts: &Parts, target: &Target, next: &mut dyn FnMut() -> bool) -> Result<Published, String> {
+    /// `next(true)` reports progress and moves it on by one request; `next(false)` reports it as
+    /// it stands (while a step goes to storage). Both say whether to go on.
+    ///
+    /// Before the first step that is sent, the site is asked once whether it takes step pictures
+    /// straight to storage ([`storage::Direct`]); where it does, each step goes there and is
+    /// reported, and any step that does not make it goes through the site as always. The logo
+    /// always goes through the site.
+    fn send_parts(&self, id: &str, dir: &Path, bundle: &Bundle, parts: &Parts, target: &Target, next: &mut dyn FnMut(bool) -> bool) -> Result<Published, String> {
+        let mut direct: Option<Option<storage::Direct>> = None;
         for (i, step) in bundle.steps.iter().enumerate() {
             let n = i + 1;
             if parts.have.contains(&n) {
                 continue;
             }
-            if !next() {
+            if !next(true) {
                 return Err(CANCELLED.into());
             }
             let what = format!("Could not send step {n}");
@@ -1149,17 +1173,29 @@ impl Client {
             if sha256_hex(&data) != step.sha256 {
                 return Err(format!("{what}: {} changed since it was checked.", step.file));
             }
-            self.send_image(&what, &format!("/api/v1/uploads/{id}/steps/{n}"), step.content_type, &data)?;
+            let path = format!("/api/v1/uploads/{id}/steps/{n}");
+            let sent = match direct.get_or_insert_with(|| storage::Direct::start(self, storage::Owner::Steps)) {
+                // The step's hash, taken at the check and matched against these bytes above.
+                Some(d) => {
+                    let sum = storage::PartChecksum::from_hex(&step.sha256).ok_or_else(|| format!("{what}: {} changed since it was checked.", step.file))?;
+                    d.send(&path, &data, &sum, &mut TourSteps { next: &mut *next }).map_err(|_| CANCELLED.to_string())?
+                }
+                None => storage::Sent::ThroughSite { maybe_held: false },
+            };
+            match sent {
+                storage::Sent::Held => {}
+                storage::Sent::ThroughSite { maybe_held } => self.send_image_as(&what, &path, step.content_type, &data, maybe_held)?,
+            }
         }
         if let Some(logo) = bundle.logo.as_ref().filter(|_| parts.logo) {
-            if !next() {
+            if !next(true) {
                 return Err(CANCELLED.into());
             }
             let what = "Could not send the logo";
             let data = read_bundle_file(dir, logo).map_err(|e| format!("{what}: {e}"))?;
             self.send_image(what, &format!("/api/v1/uploads/{id}/logo"), logo.content_type, &data)?;
         }
-        if !next() {
+        if !next(true) {
             return Err(CANCELLED.into());
         }
         self.commit(id, target)
@@ -1173,7 +1209,14 @@ impl Client {
     /// PUTs an image. Sent a second time only when the first got no answer at all; a 409
     /// `already_sent` then means the first copy arrived.
     fn send_image(&self, what: &str, path: &str, content_type: &str, data: &[u8]) -> Result<(), String> {
+        self.send_image_as(what, path, content_type, data, false)
+    }
+
+    /// [`Client::send_image`]; with `maybe_held` (a step sent straight to storage whose report
+    /// may have been taken) a first answer of 409 `already_sent` means it is done too.
+    fn send_image_as(&self, what: &str, path: &str, content_type: &str, data: &[u8], maybe_held: bool) -> Result<(), String> {
         match self.send(Method::Put, path, Some((content_type, data))) {
+            Ok(reply) if maybe_held && reply.status == 409 && reply.error_code().as_deref() == Some("already_sent") => Ok(()),
             Ok(reply) => self.check(what, reply).map(drop),
             Err(_) => match self.send(Method::Put, path, Some((content_type, data))) {
                 Ok(reply) if reply.status == 409 && reply.error_code().as_deref() == Some("already_sent") => Ok(()),
@@ -1587,6 +1630,21 @@ fn request_timeout(base: Duration, body_bytes: usize) -> Duration {
 /// Characters that show nothing but can reorder or hide text: bidi controls, zero-width marks, the BOM.
 fn is_invisible(c: char) -> bool {
     matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}')
+}
+
+/// What a tour upload lends a step sent straight to storage: its progress and cancel. A tour
+/// never waits for the site; a step it would have to wait for goes through the site at once.
+struct TourSteps<'a> {
+    next: &'a mut dyn FnMut(bool) -> bool,
+}
+
+impl storage::Host for TourSteps<'_> {
+    fn go_on(&mut self) -> bool {
+        (self.next)(false)
+    }
+    fn pause(&mut self, _: Duration) -> Option<bool> {
+        None
+    }
 }
 
 /// Sends one DELETE to `path` (an upload's, or a shared item's) when dropped, unless disarmed
@@ -2409,6 +2467,7 @@ pub(crate) mod tests {
             s.lines(),
             [
                 "POST /api/v1/uploads".to_string(),
+                CAPS.to_string(),
                 format!("PUT /api/v1/uploads/{UP}/steps/1"),
                 format!("PUT /api/v1/uploads/{UP}/steps/2"),
                 format!("POST /api/v1/uploads/{UP}/commit"),
@@ -2420,8 +2479,8 @@ pub(crate) mod tests {
         assert_eq!(create["target"], json!({ "kind": "new" }));
         assert_eq!(create["manifest"]["title"], "Demo");
         assert_eq!(create["manifest"]["steps"][1]["image"], "step-002.png");
-        assert_eq!(reqs[1].body, PNG);
-        assert_eq!(reqs[1].content_type.as_deref(), Some("image/png"));
+        assert_eq!(reqs[2].body, PNG);
+        assert_eq!(reqs[2].content_type.as_deref(), Some("image/png"));
     }
 
     // ---- Update: replace a chapter ----
@@ -2486,19 +2545,21 @@ pub(crate) mod tests {
     }
 
     const CREATE: &str = "POST /api/v1/uploads";
+    /// The one question before the first step sent (an older site answers 404, and the steps go as always).
+    const CAPS: &str = "GET /api/v1/uploads/direct";
 
     #[test]
     fn an_update_sends_one_hash_per_step_and_only_the_pictures_the_site_lacks() {
         let s = replace_stub("[1,3]", false, "draft", |_| reply(200, LIVE));
         let dir = distinct_bundle(3, false);
         update(&s, dir.path()).unwrap();
-        assert_eq!(s.lines(), [CREATE.to_string(), format!("PUT /api/v1/uploads/{UP}/steps/2"), format!("POST /api/v1/uploads/{UP}/commit")]);
+        assert_eq!(s.lines(), [CREATE.to_string(), CAPS.to_string(), format!("PUT /api/v1/uploads/{UP}/steps/2"), format!("POST /api/v1/uploads/{UP}/commit")]);
         let reqs = s.requests();
         let create: Value = serde_json::from_slice(&reqs[0].body).unwrap();
         assert_eq!(create["target"], json!({ "kind": "replace", "tour_id": TOUR, "chapter_id": CH }));
         assert_eq!(create["sha256"], json!([sha256_hex(&picture(1)), sha256_hex(&picture(2)), sha256_hex(&picture(3))]));
         assert_eq!(create["manifest"]["steps"].as_array().unwrap().len(), 3);
-        assert_eq!(reqs[1].body, picture(2));
+        assert_eq!(reqs[2].body, picture(2));
         assert!(reqs.iter().all(|r| r.auth.as_deref() == Some(&format!("Bearer {TOKEN}")[..])));
 
         // Two steps with the same bytes get the same hash, one entry each.
@@ -2551,7 +2612,7 @@ pub(crate) mod tests {
         let s = replace_stub("[1]", true, "draft", |_| reply(200, LIVE));
         let dir = distinct_bundle(2, true);
         update(&s, dir.path()).unwrap();
-        assert_eq!(s.lines(), [CREATE.to_string(), format!("PUT /api/v1/uploads/{UP}/steps/2"), format!("PUT /api/v1/uploads/{UP}/logo"), format!("POST /api/v1/uploads/{UP}/commit")]);
+        assert_eq!(s.lines(), [CREATE.to_string(), CAPS.to_string(), format!("PUT /api/v1/uploads/{UP}/steps/2"), format!("PUT /api/v1/uploads/{UP}/logo"), format!("POST /api/v1/uploads/{UP}/commit")]);
 
         // Any other chapter: the tour keeps its logo, and the site would refuse one.
         let s = replace_stub("[1]", false, "draft", |_| reply(200, LIVE));
@@ -2621,7 +2682,7 @@ pub(crate) mod tests {
             |_| true,
         );
         assert_eq!(r.unwrap_err(), CANCELLED);
-        assert_eq!(s.lines(), [CREATE.to_string(), format!("PUT /api/v1/uploads/{UP}/steps/2"), format!("DELETE /api/v1/uploads/{UP}")]);
+        assert_eq!(s.lines(), [CREATE.to_string(), CAPS.to_string(), format!("PUT /api/v1/uploads/{UP}/steps/2"), format!("DELETE /api/v1/uploads/{UP}")]);
 
         // Cancelled when nothing is left to send but the commit itself.
         let s = replace_stub("[1,2,3]", false, "ready", |_| reply(200, LIVE));
@@ -3181,7 +3242,7 @@ pub(crate) mod tests {
         // A step named twice is that step, once.
         let s = replace_stub("[2,2]", false, "draft", |_| reply(200, LIVE));
         update(&s, dir.path()).unwrap();
-        assert_eq!(s.lines(), [CREATE.to_string(), format!("PUT /api/v1/uploads/{UP}/steps/1"), format!("POST /api/v1/uploads/{UP}/commit")]);
+        assert_eq!(s.lines(), [CREATE.to_string(), CAPS.to_string(), format!("PUT /api/v1/uploads/{UP}/steps/1"), format!("POST /api/v1/uploads/{UP}/commit")]);
     }
 
     #[test]
@@ -3313,8 +3374,8 @@ pub(crate) mod tests {
         upload(&s, 2, true, &Target::New).unwrap();
         let lines = s.lines();
         assert_eq!(lines.iter().filter(|l| l.ends_with("/logo")).count(), 1);
-        assert_eq!(lines[3], format!("PUT /api/v1/uploads/{UP}/logo"));
-        assert_eq!(lines[4], format!("POST /api/v1/uploads/{UP}/commit"));
+        assert_eq!(lines[4], format!("PUT /api/v1/uploads/{UP}/logo"));
+        assert_eq!(lines[5], format!("POST /api/v1/uploads/{UP}/commit"));
 
         let s = stub(platform);
         upload(&s, 2, false, &Target::New).unwrap();
@@ -3356,7 +3417,7 @@ pub(crate) mod tests {
         .unwrap_err();
         assert_eq!(err, "cancelled");
         let lines = s.lines();
-        assert_eq!(lines, ["POST /api/v1/uploads".to_string(), format!("PUT /api/v1/uploads/{UP}/steps/1"), format!("DELETE /api/v1/uploads/{UP}")]);
+        assert_eq!(lines, ["POST /api/v1/uploads".to_string(), CAPS.to_string(), format!("PUT /api/v1/uploads/{UP}/steps/1"), format!("DELETE /api/v1/uploads/{UP}")]);
     }
 
     #[test]

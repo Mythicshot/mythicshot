@@ -1,7 +1,10 @@
 //! "Publish to": one image or one clip shared with a link (the site's "Items").
 //!
 //! A share is: create (what the item is), its parts in order, the preview when there is one,
-//! then commit, which answers with the link. Progress is reported as bytes sent of the total,
+//! then commit, which answers with the link. Before the first part the site is asked once
+//! whether it takes parts straight to storage ([`storage::Direct`]); where it does, each part
+//! goes there and is reported, and any part that does not make it goes through the site as it
+//! always did. Progress is reported as bytes sent of the total,
 //! and cancel is checked before every request. Once the item exists, any failure or cancel
 //! sends exactly one DELETE for it ([`AbortGuard`]), a panic included; a commit the site
 //! answered with the item's id never does.
@@ -29,6 +32,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::access::{self, Access, Granted, Refused, Route};
+use super::storage::{self, Direct, Sent};
 use super::{AbortGuard, Client, Method, Reply, Timeouts, check_server, is_id, is_invisible, not_understood, safe_link, size_rounded};
 
 /// The largest image or clip any site can be set to take: 38 parts of 2,000,000 bytes. A
@@ -382,11 +386,21 @@ impl Sharing<'_> {
         }
         let granted = if self.access.is_public() { None } else { access::granted(&answer) };
         let part_bytes = parts_of(&answer, total).ok_or_else(|| ShareError::Failed(not_understood("Could not start the upload")))?;
+        // Straight to storage when the site takes it; else, and for any part it does not take,
+        // the parts go through the site exactly as before.
+        let mut direct = Direct::start(self.client, storage::Owner::Media);
         for (n, part) in item.data.chunks(part_bytes).enumerate() {
             if !self.go_on() {
                 return Err(ShareError::Cancelled);
             }
-            self.send_part(&id, n, part)?;
+            let sent = match direct.as_mut() {
+                Some(d) => d.send(&format!("/api/v1/media/{id}/parts/{n}"), part, &storage::PartChecksum::of(part), &mut self).map_err(|_| ShareError::Cancelled)?,
+                None => Sent::ThroughSite { maybe_held: false },
+            };
+            // A classic send replaces whatever the site holds for the part.
+            if sent != Sent::Held {
+                self.send_part(&id, n, part)?;
+            }
             self.sent += part.len() as u64;
         }
         if let Some(preview) = &item.preview {
@@ -578,6 +592,15 @@ impl Sharing<'_> {
     }
 }
 
+impl storage::Host for Sharing<'_> {
+    fn go_on(&mut self) -> bool {
+        Sharing::go_on(self)
+    }
+    fn pause(&mut self, d: Duration) -> Option<bool> {
+        Some(Sharing::pause(self, d))
+    }
+}
+
 /// The length of every part but the last, from the create's answer: it must name at least one
 /// part, at most [`MAX_PARTS`], and as many as `total` bytes in parts of that length make.
 fn parts_of(answer: &Value, total: u64) -> Option<usize> {
@@ -595,5 +618,7 @@ fn busy(what: &str, retry_after: Option<u32>, waited: bool) -> String {
     }
 }
 
+#[cfg(test)]
+mod direct_tests;
 #[cfg(test)]
 mod tests;

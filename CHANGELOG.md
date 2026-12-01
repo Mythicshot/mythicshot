@@ -2,6 +2,13 @@
 
 Every merged fix or update gets the next version number (0.2.1, 0.2.2, and so on) and one entry here, newest first. The version shows in Mythicshot under Preferences.
 
+## 0.2.49 (2026-11-30)
+
+- Images, clips and a tour's step pictures can go straight to storage on a site that takes them, which is faster for large uploads. Nothing changes on a site that does not.
+- Any part that does not make it there is sent through the site as before, so an upload ends up the same either way.
+- The connection to storage never carries your sign-in, and its address is never shown, saved or written to crash.log.
+- Progress and Cancel work as before.
+
 ## 0.2.48 (2026-11-29)
 
 - "Send feedback" in the Help menu now opens a new message to support@mythicshot.com.
