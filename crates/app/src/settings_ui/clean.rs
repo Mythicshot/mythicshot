@@ -60,28 +60,39 @@ pub const CANCELLING: &str = "Cancelling…";
 /// The heading over what was not replaced, in the summary. Proposed, for approval.
 pub const NOT_REPLACED: &str = "Not replaced:";
 
-/// What the preview says will happen. Proposed, for approval.
+/// What the preview says will happen: how many images, clips and tours. Proposed, for approval.
 pub fn preview_line(counts: crate::originals::replace::Counts) -> String {
-    let _ = counts;
-    String::new()
+    let count = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
+    let parts: Vec<String> = [(counts.images, "image", "images"), (counts.clips, "clip", "clips"), (counts.tours, "tour", "tours")].into_iter().filter(|(n, _, _)| *n > 0).map(|(n, one, many)| count(n, one, many)).collect();
+    let what = match parts.as_slice() {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    };
+    if counts.images + counts.clips + counts.tours == 1 {
+        format!("This replaces {what} online with its clean copy. Its link stays the same.")
+    } else {
+        format!("This replaces {what} online with their clean copies. Their links stay the same.")
+    }
 }
 
-/// The progress line of a run. Proposed, for approval.
+/// The progress line of a run: which upload of how many, and which. Proposed, for approval.
 pub fn running_line(n: usize, of: usize, label: &str) -> String {
-    let _ = (n, of, label);
-    String::new()
+    format!("Replacing {n} of {of}: {label}")
 }
 
 /// The first line of a run's summary. Proposed, for approval.
 pub fn replaced_line(n: usize) -> String {
-    let _ = n;
-    String::new()
+    match n {
+        0 => "Nothing was replaced.".to_string(),
+        1 => "1 upload was replaced with its clean copy.".to_string(),
+        n => format!("{n} uploads were replaced with their clean copies."),
+    }
 }
 
 /// One upload that cannot be or was not replaced, and why.
 pub fn why_line(label: &str, why: &str) -> String {
-    let _ = (label, why);
-    String::new()
+    format!("{label}: {why}")
 }
 
 /// Where "Replace stamped uploads with clean copies" stands.
@@ -183,7 +194,7 @@ impl CleanCopies {
 
     /// The button: its question shows. Nothing is deleted yet; nothing to delete asks nothing.
     pub fn ask(&mut self) {
-        if self.deleting.is_none() && self.usage.is_some_and(|u| u.count > 0) {
+        if self.deleting.is_none() && !self.replacing_now() && self.usage.is_some_and(|u| u.count > 0) {
             self.asking = true;
             self.note = None;
         }
@@ -209,30 +220,89 @@ impl CleanCopies {
         self.deleting.is_some()
     }
 
-    /// Ask the site whether to offer the action when the tab was just `opened`, and take finished answers.
+    /// Ask the site whether to offer the action when the tab was just `opened` (never otherwise,
+    /// and never on a timer), and take the answers that are back. Drawing never asks anything.
     pub fn refresh_replace(&mut self, opened: bool, hooks: &mut ReplaceHooks<'_>) {
-        let _ = (opened, hooks);
+        if self.dir().is_none() {
+            self.replacing = Replacing::Idle;
+            return;
+        }
+        let settled = matches!(self.replacing, Replacing::Idle | Replacing::Offered | Replacing::Done(_) | Replacing::Refused(_) | Replacing::Asking(_));
+        if opened && settled {
+            self.replacing = Replacing::Asking((hooks.offer)());
+        }
+        let next = match &self.replacing {
+            Replacing::Asking(rx) => match rx.try_recv() {
+                Ok(true) => Some(Replacing::Offered),
+                Ok(false) | Err(TryRecvError::Disconnected) => Some(Replacing::Idle),
+                Err(TryRecvError::Empty) => None,
+            },
+            Replacing::Checking(rx) => match rx.try_recv() {
+                Ok(Ok(plan)) => Some(Replacing::Preview(plan)),
+                Ok(Err(why)) => Some(Replacing::Refused(why)),
+                Err(TryRecvError::Disconnected) => Some(Replacing::Refused(crate::originals::replace::BUSY.to_string())),
+                Err(TryRecvError::Empty) => None,
+            },
+            Replacing::Running { done, .. } => match done.try_recv() {
+                Ok(summary) => Some(Replacing::Done(summary)),
+                Err(TryRecvError::Disconnected) => Some(Replacing::Done(Summary { stopped: Some(crate::originals::replace::STOPPED.to_string()), ..Default::default() })),
+                Err(TryRecvError::Empty) => None,
+            },
+            _ => None,
+        };
+        if let Some(next) = next {
+            // A run changed the list and the folder: what the clean copies take is read again.
+            if matches!(next, Replacing::Done(_)) {
+                self.read_at = None;
+            }
+            self.replacing = next;
+        }
     }
 
-    /// The action was pressed: the preview is asked of the site.
+    /// The action was pressed: the preview is asked of the site. Nothing is sent but questions.
     pub fn press_replace(&mut self, hooks: &mut ReplaceHooks<'_>) {
-        let _ = hooks;
+        if self.deleting.is_none() && matches!(self.replacing, Replacing::Offered | Replacing::Done(_) | Replacing::Refused(_)) {
+            self.asking = false;
+            self.replacing = Replacing::Checking((hooks.plan)());
+        }
     }
 
-    /// The preview's yes: the run starts.
+    /// The preview's yes: the run starts, with the plan the preview showed.
     pub fn confirm_replace(&mut self, hooks: &mut ReplaceHooks<'_>) {
-        let _ = hooks;
+        if self.deleting.is_some() {
+            return;
+        }
+        if let Replacing::Preview(plan) = &self.replacing
+            && !plan.replace.is_empty()
+        {
+            let running = Arc::new(Running::default());
+            let done = (hooks.run)(plan.clone(), running.clone());
+            self.replacing = Replacing::Running { running, done };
+        }
     }
 
-    /// The preview's no, or Close.
-    pub fn not_now(&mut self) {}
+    /// The preview's no, or Close: nothing was sent, and the action is offered again.
+    pub fn not_now(&mut self) {
+        if matches!(self.replacing, Replacing::Preview(_)) {
+            self.replacing = Replacing::Offered;
+        }
+    }
 
-    /// Cancel: the run stops after the upload in flight is given up.
-    pub fn cancel_replace(&mut self) {}
+    /// Cancel: the upload in flight is given up, and nothing after it starts.
+    pub fn cancel_replace(&mut self) {
+        if let Replacing::Running { running, .. } = &self.replacing {
+            running.cancel();
+        }
+    }
 
     /// Whether a run is under way.
     pub fn replacing_now(&self) -> bool {
-        false
+        matches!(self.replacing, Replacing::Running { .. })
+    }
+
+    /// Whether the section has anything of the action to show.
+    fn replace_shown(&self) -> bool {
+        !matches!(self.replacing, Replacing::Idle | Replacing::Asking(_))
     }
 }
 
@@ -260,35 +330,188 @@ pub fn delete_in_background(dir: &Path, ctx: egui::Context) -> Receiver<Deleted>
     rx
 }
 
-/// Ask, on a thread of its own with the active profile's token, whether to offer the action.
+/// Ask, on a thread of its own with the active profile's token, whether to offer the action: the
+/// account answer, only when the list holds something. Draws again when done.
 pub fn offer_in_background(ctx: egui::Context) -> Receiver<bool> {
-    let _ = ctx;
-    std::sync::mpsc::channel().1
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Pinned to the active profile on the page's thread: a switch meanwhile changes nothing for it.
+    let pin = crate::publish_ui::pin();
+    std::thread::spawn(move || {
+        let offered = Originals::here().is_some_and(|o| {
+            !o.entries().is_empty() && crate::publish_ui::token_for_pin(&pin).ok().is_some_and(|token| crate::originals::replace::offer_now(&o, &pin.server, &token).unwrap_or(false))
+        });
+        let _ = tx.send(offered);
+        ctx.request_repaint();
+    });
+    rx
 }
 
-/// The preview, on a thread of its own with the active profile's token.
+/// The preview, on a thread of its own with the active profile's token. Draws again when done.
 pub fn plan_in_background(ctx: egui::Context) -> Receiver<Result<Plan, String>> {
-    let _ = ctx;
-    std::sync::mpsc::channel().1
+    let (tx, rx) = std::sync::mpsc::channel();
+    let pin = crate::publish_ui::pin();
+    std::thread::spawn(move || {
+        let planned = (|| {
+            let token = crate::publish_ui::token_for_pin(&pin)?;
+            let originals = Originals::here().ok_or_else(|| crate::originals::replace::LIST_UNREADABLE.to_string())?;
+            let temp = std::env::temp_dir();
+            crate::originals::replace::plan(&crate::originals::replace::Place { originals: &originals, server: &pin.server, token: &token, temp: &temp, codec: None })
+        })();
+        let _ = tx.send(planned);
+        ctx.request_repaint();
+    });
+    rx
 }
 
-/// The run, on a thread of its own with the active profile's token.
+/// The run of `plan`, on a thread of its own with the active profile's token, which `running`
+/// follows and cancels. Draws again while it goes, and when done.
 pub fn run_in_background(plan: Plan, running: Arc<Running>, ctx: egui::Context) -> Receiver<Summary> {
-    let _ = (plan, running, ctx);
-    std::sync::mpsc::channel().1
+    let (tx, rx) = std::sync::mpsc::channel();
+    let pin = crate::publish_ui::pin();
+    std::thread::spawn(move || {
+        // The page shows which upload is in flight: drawn again while the run goes.
+        let (stop, ticker) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), ctx.clone());
+        let stopped = stop.clone();
+        let tick = std::thread::spawn(move || {
+            while !stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                ticker.request_repaint();
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        });
+        let summary = match (crate::publish_ui::token_for_pin(&pin), Originals::here()) {
+            (Ok(token), Some(originals)) => {
+                let temp = std::env::temp_dir();
+                let codec = mythicshot_recording::ffmpeg::find_now().filter(|f| f.can_archive()).map(|f| f as &dyn mythicshot_recording::VideoCodec);
+                crate::originals::replace::run(&crate::originals::replace::Place { originals: &originals, server: &pin.server, token: &token, temp: &temp, codec }, &plan, &running)
+            }
+            (Err(why), _) => Summary { stopped: Some(why), ..Default::default() },
+            (_, None) => Summary { stopped: Some(crate::originals::replace::LIST_UNREADABLE.to_string()), ..Default::default() },
+        };
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = tick.join();
+        let _ = tx.send(summary);
+        ctx.request_repaint();
+    });
+    rx
+}
+
+/// What a click in the action's part of the section asks for.
+enum ReplaceClick {
+    Press,
+    Yes,
+    NotNow,
+    Cancel,
+}
+
+/// The action's part of the section: the button, the preview, the progress or the summary.
+fn replace_part(ui: &mut egui::Ui, clean: &CleanCopies) -> Option<ReplaceClick> {
+    use crate::originals::replace::{self, label};
+    let mut click = None;
+    let muted = |ui: &mut egui::Ui, text: &str| {
+        ui.add(egui::Label::new(RichText::new(text).color(theme::MUTED)).wrap());
+    };
+    match &clean.replacing {
+        Replacing::Idle | Replacing::Asking(_) => return None,
+        Replacing::Offered | Replacing::Done(_) | Replacing::Refused(_) => {
+            if let Replacing::Done(summary) = &clean.replacing {
+                ui.add(egui::Label::new(replaced_line(summary.replaced)).wrap());
+                if !summary.not.is_empty() {
+                    muted(ui, NOT_REPLACED);
+                    for (what, why) in &summary.not {
+                        muted(ui, &why_line(what, why));
+                    }
+                }
+                if let Some(stopped) = &summary.stopped {
+                    theme::caution_line(ui, stopped, theme::BODY_SIZE, theme::Fit::Wrap);
+                }
+                if summary.unpublished > 0 {
+                    muted(ui, replace::PUBLISH_TOURS);
+                }
+                ui.add_space(theme::SPACE_1);
+            }
+            if let Replacing::Refused(why) = &clean.replacing {
+                theme::caution_line(ui, why, theme::BODY_SIZE, theme::Fit::Wrap);
+            }
+            if ui.add_enabled(!clean.busy(), egui::Button::new(replace::ACTION)).clicked() {
+                click = Some(ReplaceClick::Press);
+            }
+        }
+        Replacing::Checking(_) => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                muted(ui, CHECKING);
+            });
+        }
+        Replacing::Preview(plan) => {
+            theme::caution_box(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let some = !plan.replace.is_empty();
+                ui.add(egui::Label::new(if some { preview_line(plan.counts()) } else { NOTHING_TO_REPLACE.to_string() }).wrap());
+                if !plan.not.is_empty() {
+                    ui.add_space(theme::SPACE_1);
+                    muted(ui, CANNOT);
+                    for (e, why) in &plan.not {
+                        muted(ui, &why_line(&label(e), why));
+                    }
+                }
+                ui.add_space(theme::SPACE_1);
+                ui.horizontal(|ui| {
+                    if some && ui.button(REPLACE_YES).clicked() {
+                        click = Some(ReplaceClick::Yes);
+                    }
+                    if ui.button(if some { NOT_NOW } else { CLOSE }).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        click = Some(ReplaceClick::NotNow);
+                    }
+                });
+            });
+        }
+        Replacing::Running { running, .. } => {
+            match running.now() {
+                Some((n, of, what)) => {
+                    ui.add(egui::Label::new(running_line(n, of, &what)).wrap());
+                    ui.add(egui::ProgressBar::new((n.saturating_sub(1)) as f32 / of.max(1) as f32));
+                }
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        muted(ui, CHECKING);
+                    });
+                }
+            }
+            if running.cancelled() {
+                muted(ui, CANCELLING);
+            } else if ui.button(CANCEL).clicked() {
+                click = Some(ReplaceClick::Cancel);
+            }
+        }
+    }
+    ui.add_space(theme::SPACE_1);
+    click
 }
 
 /// Draw the section; `delete` starts a confirmed delete, `replace` the action's steps.
 pub fn section(ui: &mut egui::Ui, clean: &mut CleanCopies, delete: &mut dyn FnMut(&Path) -> Receiver<Deleted>, replace: &mut ReplaceHooks<'_>) {
-    let _ = &replace;
     let Some(usage) = clean.usage() else { return };
     // Only someone who has some: a workspace that never uploaded on its trial sees nothing new.
-    if usage.count == 0 && clean.note.is_none() && !clean.busy() {
+    if usage.count == 0 && clean.note.is_none() && !clean.busy() && !clean.replace_shown() {
         return;
     }
     theme::section_heading(ui, HEADING);
-    ui.add(egui::Label::new(RichText::new(size_line(usage)).color(theme::MUTED)).wrap()).on_hover_text(ABOUT);
-    ui.add_space(theme::SPACE_1);
+    if usage.count > 0 || clean.note.is_some() || clean.busy() {
+        ui.add(egui::Label::new(RichText::new(size_line(usage)).color(theme::MUTED)).wrap()).on_hover_text(ABOUT);
+        ui.add_space(theme::SPACE_1);
+    }
+    match replace_part(ui, clean) {
+        Some(ReplaceClick::Press) => clean.press_replace(replace),
+        Some(ReplaceClick::Yes) => clean.confirm_replace(replace),
+        Some(ReplaceClick::NotNow) => clean.not_now(),
+        Some(ReplaceClick::Cancel) => clean.cancel_replace(),
+        None => {}
+    }
+    if usage.count == 0 && !clean.asking && clean.note.is_none() && !clean.busy() {
+        theme::block_gap(ui);
+        return;
+    }
     enum Click {
         Ask,
         Delete,
@@ -311,7 +534,7 @@ pub fn section(ui: &mut egui::Ui, clean: &mut CleanCopies, delete: &mut dyn FnMu
         });
     } else {
         let some = usage.count > 0;
-        if ui.add_enabled(some && !clean.busy(), egui::Button::new(DELETE)).clicked() {
+        if ui.add_enabled(some && !clean.busy() && !clean.replacing_now(), egui::Button::new(DELETE)).clicked() {
             click = Some(Click::Ask);
         }
     }

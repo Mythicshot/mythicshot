@@ -121,6 +121,11 @@ pub struct Entry {
 struct List {
     version: u32,
     entries: Vec<Entry>,
+    /// The sites and workspaces whose windows have pointed to "Replace stamped uploads with clean
+    /// copies" once already: `<site> <workspace id>`. Left out while empty, so a list without it
+    /// is the list of before; an older version reads past it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    nudged: Vec<String>,
 }
 
 /// Why the list could not be used. It is never written over in any of these.
@@ -299,7 +304,7 @@ impl Originals {
                     bytes = Some(b);
                     break;
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(List { version: VERSION, entries: Vec::new() }),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(List { version: VERSION, ..Default::default() }),
                 Err(_) => std::thread::sleep(Duration::from_millis(50)),
             }
         }
@@ -354,7 +359,7 @@ impl Originals {
         let _between = self.lock()?;
         let mut list = match self.read_list(true) {
             Ok(list) => list,
-            Err(ListError::Damaged(Some(_))) if on_damage == OnDamage::StartAfresh => List { version: VERSION, entries: Vec::new() },
+            Err(ListError::Damaged(Some(_))) if on_damage == OnDamage::StartAfresh => List { version: VERSION, ..Default::default() },
             Err(e) => return Err(e),
         };
         let (out, write) = change(&mut list);
@@ -452,22 +457,95 @@ impl Originals {
         })?)
     }
 
-    /// [`Originals::commit`] for a clip whose clean preview picture is kept beside it, as its second file.
+    /// [`Originals::commit`] for a clip whose clean preview picture is kept beside it, as its
+    /// second file (named `<entry id>-preview.<ext>`): what a later replace sends as the item's
+    /// preview. A preview that cannot be named is left out, and the entry is kept all the same.
     pub fn commit_with(&self, pending: Pending, preview: Option<Pending>, draft: Draft) -> io::Result<Entry> {
-        let _ = preview;
-        self.commit(pending, draft)
+        let Some(mut preview) = preview else { return self.commit(pending, draft) };
+        let mut pending = pending;
+        let out = self.change(OnDamage::StartAfresh, |list| {
+            let id = fresh_id();
+            let name = format!("{id}.{}", pending.ext);
+            let target = self.dir.join(&name);
+            if std::fs::rename(&pending.path, &target).is_err() {
+                return (None, false);
+            }
+            pending.path = target;
+            let mut files = vec![name];
+            let preview_name = format!("{id}-preview.{}", preview.ext);
+            if std::fs::rename(&preview.path, self.dir.join(&preview_name)).is_ok() {
+                preview.path = self.dir.join(&preview_name);
+                preview.kept = true;
+                files.push(preview_name);
+            }
+            let bytes = pending.bytes + if preview.kept { preview.bytes } else { 0 };
+            let entry = Self::entry_of(id, draft, files, None, bytes);
+            list.entries.push(entry.clone());
+            (Some(entry), true)
+        });
+        let entry = match out {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return Err(io::Error::other("the clean copy could not be named")),
+            Err(e) => {
+                // The preview may have been named, but the list was not written: it goes with the clip.
+                preview.kept = false;
+                return Err(e.into());
+            }
+        };
+        pending.kept = true;
+        Ok(entry)
     }
 
-    /// The stamped upload of entry `id` was replaced online by its clean original.
+    /// The stamped upload of entry `id` was replaced online by its clean original, as the site
+    /// confirmed: the entry leaves the list and, for an image or a clip, the files it names in this
+    /// folder are deleted (only names the app gives, `o-…`, with no folder in them). A tour's
+    /// recording is a saved recording and is never deleted here. A file that cannot be deleted is
+    /// left as a stray copy, which "Delete clean copies" removes; the entry goes either way, since
+    /// what is online is clean now. Nothing about the entry is logged beyond a count.
     pub fn finish_replaced(&self, id: &str) -> io::Result<()> {
-        let _ = id;
+        if !self.list_path().exists() {
+            return Ok(());
+        }
+        let left = self.change(OnDamage::GiveUp, |list| {
+            let Some(at) = list.entries.iter().position(|e| e.id == id) else { return (false, false) };
+            let e = list.entries.remove(at);
+            let mut left = false;
+            if e.kind != Kind::Tour {
+                for f in e.files.iter().filter(|f| f.starts_with(ORIGINAL) && !f.contains(['/', '\\']) && !f.contains("..")) {
+                    let path = self.dir.join(f);
+                    if std::fs::remove_file(&path).is_err() && !surely_gone(&path) {
+                        left = true;
+                    }
+                }
+            }
+            (left, true)
+        })?;
+        if left {
+            eprintln!("Clean originals: a replaced copy could not be deleted (1 item).");
+        }
         Ok(())
     }
 
-    /// Whether to show the nudge now, once per site and workspace.
+    /// Whether a share or publish window that just heard `ws` from `server` points, this once, to
+    /// "Replace stamped uploads with clean copies": the site says the workspace's uploads are not
+    /// stamped, and the list holds a stamped upload of this site and workspace that it has not
+    /// pointed to before. A yes is noted in the list, so it is said once per site and workspace.
+    /// No list, or one that cannot be changed, is a no.
     pub fn nudge_once(&self, server: &str, ws: &crate::publish::Workspace) -> bool {
-        let _ = (server, ws);
-        false
+        let (Some(id), false) = (ws.id.as_deref(), ws.stamp_uploads) else { return false };
+        let Ok(server) = crate::publish::check_server(server) else { return false };
+        if !self.list_path().exists() || !self.entries().iter().any(|e| e.server == server && e.workspace_id.as_deref() == Some(id)) {
+            return false;
+        }
+        let key = format!("{server} {id}");
+        self.change(OnDamage::GiveUp, |list| {
+            let fresh = !list.nudged.contains(&key) && list.entries.iter().any(|e| e.server == server && e.workspace_id.as_deref() == Some(id));
+            if fresh {
+                list.nudged.push(key.clone());
+            }
+            (fresh, fresh)
+        })
+        .unwrap_or(false)
     }
 
     fn entry_of(id: String, d: Draft, files: Vec<String>, project: Option<PathBuf>, bytes: u64) -> Entry {

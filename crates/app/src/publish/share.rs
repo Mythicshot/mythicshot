@@ -355,7 +355,7 @@ fn share_with(client: &Client, item: &Item, access: &Access, progress: &mut dyn 
 
 /// [`share_as`] on a client, with the pause used for `retry-after` given.
 fn share_stamped_with(client: &Client, item: &Item, access: &Access, stamped: bool, progress: &mut dyn FnMut(u64, u64) -> bool, sleep: &dyn Fn(Duration)) -> Result<Shared, ShareError> {
-    Sharing { client, item, access, stamped, progress, sleep, sent: 0 }.run()
+    Sharing { client, item, access, stamped, progress, sleep, sent: 0, replacing: None, waited: false, stop: None }.run()
 }
 
 /// One share in progress.
@@ -368,6 +368,12 @@ struct Sharing<'a> {
     progress: &'a mut dyn FnMut(u64, u64) -> bool,
     sleep: &'a dyn Fn(Duration),
     sent: u64,
+    /// The online item whose file this replaces ([`replace`]); None for a new item.
+    replacing: Option<&'a str>,
+    /// A replace waited for a `retry-after` already: it waits once for the whole item.
+    waited: bool,
+    /// Why a replace stopped, where the sentence alone cannot say it.
+    stop: Option<ReplaceError>,
 }
 
 impl Sharing<'_> {
@@ -385,7 +391,7 @@ impl Sharing<'_> {
         (self.progress)(sent, total)
     }
 
-    fn run(mut self) -> Result<Shared, ShareError> {
+    fn run(&mut self) -> Result<Shared, ShareError> {
         let item = self.item;
         let total = self.total();
         if total == 0 {
@@ -417,7 +423,7 @@ impl Sharing<'_> {
                 return Err(ShareError::Cancelled);
             }
             let sent = match direct.as_mut() {
-                Some(d) => d.send(&format!("/api/v1/media/{id}/parts/{n}"), part, &storage::PartChecksum::of(part), &mut self).map_err(|_| ShareError::Cancelled)?,
+                Some(d) => d.send(&format!("/api/v1/media/{id}/parts/{n}"), part, &storage::PartChecksum::of(part), &mut *self).map_err(|_| ShareError::Cancelled)?,
                 None => Sent::ThroughSite { maybe_held: false },
             };
             // A classic send replaces whatever the site holds for the part.
@@ -441,27 +447,46 @@ impl Sharing<'_> {
         // path on the configured server, which serves the item's page too.
         let usable = |key: &str| answer.get(key).and_then(Value::as_str).and_then(|l| item_link(&self.client.base, l));
         let link = usable("link").or_else(|| usable("path"));
+        // A replace's item keeps its own id; the replace's id is gone with its commit.
+        let id = self.replacing.map_or(id, str::to_string);
         Ok(Shared { id, link, access: granted, stamped: stored_mark, kept_clean: None })
     }
 
     /// One request, sent again at most once after a transport failure when `resend` allows it,
-    /// and at most once after a 429 whose `retry-after` is at most a minute, after that wait.
+    /// and at most once after a 429 whose `retry-after` is at most a minute, after that wait. A
+    /// replace waits that way once for the whole item, and notes why it stops on a refused token,
+    /// an item that is gone (404) or a wait it does not take.
     fn send(&mut self, what: &str, method: Method, path: &str, body: Option<(&str, &[u8])>, resend: bool) -> Result<Reply, ShareError> {
         let mut resend = resend;
-        let mut waited = false;
+        let mut waited = self.replacing.is_some() && self.waited;
         loop {
             match self.client.send(method, path, body) {
                 Err(_) if resend => resend = false,
                 Err(t) => return Err(ShareError::Failed(format!("{what}: {}.", t.0))),
                 Ok(reply) if reply.status == 429 => {
                     let wait = reply.retry_after.filter(|s| *s <= MAX_WAIT_SECONDS && !waited);
-                    let Some(seconds) = wait else { return Err(ShareError::Failed(busy(what, reply.retry_after, waited))) };
+                    let Some(seconds) = wait else {
+                        if self.replacing.is_some() {
+                            self.stop = Some(ReplaceError::Wait(reply.retry_after));
+                        }
+                        return Err(ShareError::Failed(busy(what, reply.retry_after, waited)));
+                    };
                     waited = true;
+                    self.waited = true;
                     if !self.pause(Duration::from_secs(u64::from(seconds))) {
                         return Err(ShareError::Cancelled);
                     }
                 }
-                Ok(reply) => return Ok(reply),
+                Ok(reply) => {
+                    if self.replacing.is_some() {
+                        match reply.status {
+                            401 => self.stop = Some(ReplaceError::SignedOut),
+                            404 => self.stop = Some(ReplaceError::Gone),
+                            _ => {}
+                        }
+                    }
+                    return Ok(reply);
+                }
             }
         }
     }
@@ -484,6 +509,9 @@ impl Sharing<'_> {
 
     /// The create: what the item is. Answers the item's id and the site's answer.
     fn create(&mut self) -> Result<(String, Value), ShareError> {
+        if let Some(target) = self.replacing {
+            return self.create_replace(target);
+        }
         let what = "Could not start the upload";
         let item = self.item;
         let kind = self.kind();
@@ -541,6 +569,79 @@ impl Sharing<'_> {
         let answer = reply.json().ok_or_else(|| ShareError::Failed(not_understood(what)))?;
         let id = answer.get("id").and_then(Value::as_str).filter(|id| is_id(id, "med_")).ok_or_else(|| ShareError::Failed(not_understood(what)))?.to_string();
         Ok((id, answer))
+    }
+
+    /// The create of a replace of the online item `target`'s file: the file's fields alone (the
+    /// item keeps its title and who may view it, and the clean file carries no stamp, so neither
+    /// `kind`, `title`, `access` nor `stamped` is sent). Answers the replace's own id.
+    fn create_replace(&mut self, target: &str) -> Result<(String, Value), ShareError> {
+        let what = "Could not start the upload";
+        let item = self.item;
+        if !is_id(target, "med_") {
+            self.stop = Some(ReplaceError::Gone);
+            return Err(ShareError::Failed(format!("{what}: the item is no longer on the site.")));
+        }
+        let mut body = json!({
+            "content_type": item.media.content_type(),
+            "bytes": self.total(),
+            "width": item.width,
+            "height": item.height,
+        });
+        if self.kind() == Kind::Clip {
+            body["duration_ms"] = json!(item.duration_ms.unwrap_or(1).max(1));
+        }
+        let body = serde_json::to_vec(&body).map_err(|_| ShareError::Failed(not_understood(what)))?;
+        let reply = self.send(what, Method::Post, &format!("/api/v1/media/{target}/replace"), Some(("application/json", &body)), false)?;
+        if reply.status == 413 {
+            match reply.error_code().as_deref() {
+                Some("media_too_large") => {
+                    if let Some(t) = self.over_the_sites_limit(&reply) {
+                        return Err(ShareError::TooLarge(t));
+                    }
+                }
+                Some("storage_full") => {
+                    if let Some((needed, left, allowance)) = Client::room(&reply) {
+                        self.stop = Some(ReplaceError::Full { needed, left, allowance });
+                        return Err(ShareError::Full { needed, left, allowance });
+                    }
+                }
+                _ => {}
+            }
+        }
+        let reply = self.client.check(what, reply).map_err(ShareError::Failed)?;
+        let answer = reply.json().ok_or_else(|| ShareError::Failed(not_understood(what)))?;
+        let id = answer.get("id").and_then(Value::as_str).filter(|id| is_id(id, "med_") && *id != target).ok_or_else(|| ShareError::Failed(not_understood(what)))?.to_string();
+        // The answer names the item it replaces; one that names another is not this replace.
+        if answer.get("replaces").is_some_and(|r| r.as_str() != Some(target)) {
+            // Given up at once: it is not the replace that was asked for.
+            let _guard = AbortGuard::new(self.client, format!("/api/v1/media/{id}"));
+            return Err(ShareError::Failed(not_understood(what)));
+        }
+        Ok((id, answer))
+    }
+
+    /// Whether a replace's commit took effect although its answer was lost or was 404 (the
+    /// replace is gone once committed): the item online, unmarked, with this file's type and size.
+    /// Its details stand in for the commit's answer then. A 404 says the item is gone.
+    fn confirm_replaced(&mut self, target: &str) -> Option<Value> {
+        let reply = self.client.send(Method::Get, &format!("/api/v1/media/{target}"), None).ok()?;
+        if reply.status == 404 {
+            self.stop = Some(ReplaceError::Gone);
+            return None;
+        }
+        let v = reply.json().filter(|_| reply.status == 200)?;
+        let s = |k: &str| v.get(k).and_then(Value::as_str);
+        let landed = s("id") == Some(target)
+            && s("state").is_none_or(|state| state == "online")
+            && v.get("stamped").and_then(Value::as_bool) == Some(false)
+            && v.get("bytes").and_then(Value::as_u64) == Some(self.total())
+            && s("content_type") == Some(self.item.media.content_type());
+        if landed {
+            self.stop = None;
+            Some(v)
+        } else {
+            None
+        }
     }
 
     /// Which of the site's limits a `media_too_large` answer means, from its numbers; None when
@@ -605,15 +706,32 @@ impl Sharing<'_> {
     fn commit(&mut self, id: &str) -> Result<Value, ShareError> {
         let what = "Could not finish the upload";
         let path = format!("/api/v1/media/{id}/commit");
+        // A replace's commit answers with the item's id: the replace's own is gone with it.
+        let expected = self.replacing.unwrap_or(id);
         let mut again = true;
         loop {
-            let reply = self.send(what, Method::Post, &path, None, true)?;
+            let reply = match self.send(what, Method::Post, &path, None, true) {
+                Ok(reply) => reply,
+                // Both sends got no answer: a replace may have landed all the same.
+                Err(ShareError::Failed(e)) => {
+                    return match self.replacing {
+                        Some(target) => self.confirm_replaced(target).ok_or(ShareError::Failed(e)),
+                        None => Err(ShareError::Failed(e)),
+                    };
+                }
+                Err(e) => return Err(e),
+            };
             if again && reply.status == 409 && reply.error_code().as_deref() == Some("incomplete") {
                 again = false;
                 continue;
             }
+            // A replace's commit repeated after a lost answer, or about an item deleted meanwhile,
+            // is 404: the item's details tell the two apart.
+            if let (Some(target), 404) = (self.replacing, reply.status) {
+                return self.confirm_replaced(target).ok_or_else(|| ShareError::Failed(format!("{what}: the item is no longer on the site.")));
+            }
             let reply = self.client.check(what, reply).map_err(ShareError::Failed)?;
-            let answer = reply.json().filter(|v| v.get("id").and_then(Value::as_str) == Some(id)).ok_or_else(|| ShareError::Failed(not_understood(what)))?;
+            let answer = reply.json().filter(|v| v.get("id").and_then(Value::as_str) == Some(expected)).ok_or_else(|| ShareError::Failed(not_understood(what)))?;
             return Ok(answer);
         }
     }
@@ -669,7 +787,14 @@ pub struct Replaced {
     pub link: Option<String>,
 }
 
-/// Replaces the file of the online item `item_id` with `item`.
+/// Replaces the file of the online item `item_id` with `item`, keeping the item's id, link, title
+/// and who may view it (`POST /api/v1/media/{id}/replace`, then the replace's parts, preview and
+/// commit through the same code as a share: straight to storage where the site takes it, with the
+/// fall back). Nothing says `stamped`: what goes is the clean original. Once the replace exists,
+/// any failure or cancel gives it up with exactly one DELETE of the replace (never of the item);
+/// a 429 is waited for once for the whole item when the wait is at most a minute. A commit whose
+/// answer was lost, or that answers 404, is confirmed against the item's details. `progress` is
+/// as for [`share`]. Blocks for as long as the upload takes: run it off the UI thread.
 pub fn replace(server: &str, token: &str, item_id: &str, item: &Item, mut progress: impl FnMut(u64, u64) -> bool) -> Result<Replaced, ReplaceError> {
     let client = Client::new(server, token, Timeouts::default()).map_err(ReplaceError::Failed)?;
     replace_with(&client, item_id, item, &mut progress, &std::thread::sleep)
@@ -677,8 +802,15 @@ pub fn replace(server: &str, token: &str, item_id: &str, item: &Item, mut progre
 
 /// [`replace`] on a client, with the pause used for `retry-after` given.
 fn replace_with(client: &Client, item_id: &str, item: &Item, progress: &mut dyn FnMut(u64, u64) -> bool, sleep: &dyn Fn(Duration)) -> Result<Replaced, ReplaceError> {
-    let _ = (client, item_id, item, progress, sleep);
-    Err(ReplaceError::Failed(String::new()))
+    let mut sharing = Sharing { client, item, access: &Access::Public, stamped: false, progress, sleep, sent: 0, replacing: Some(item_id), waited: false, stop: None };
+    let result = sharing.run();
+    match (result, sharing.stop.take()) {
+        (Ok(shared), _) => Ok(Replaced { link: shared.link }),
+        (Err(ShareError::Cancelled), _) => Err(ReplaceError::Cancelled),
+        (Err(_), Some(stop)) => Err(stop),
+        (Err(ShareError::Full { needed, left, allowance }), None) => Err(ReplaceError::Full { needed, left, allowance }),
+        (Err(e), None) => Err(ReplaceError::Failed(e.refusal(item.media.kind()).map_or_else(String::new, |r| r.text))),
+    }
 }
 
 /// An item as the site has it now.
@@ -689,10 +821,29 @@ pub enum ItemNow {
     Online { stamped: bool },
 }
 
-/// Asks the site about the item `id`.
+/// Asks the site about the item `id` (`GET /api/v1/media/{id}`): gone (404, which is also how
+/// another workspace's item answers), or online and whether its file carries the stamp. An id
+/// that is not an item's never reaches the network.
 pub fn item_now(server: &str, token: &str, id: &str) -> Result<ItemNow, String> {
-    let _ = (server, token, id);
-    Err(String::new())
+    let what = "Could not check the item";
+    if !is_id(id, "med_") {
+        return Ok(ItemNow::Gone);
+    }
+    let client = Client::new(server, token, Timeouts::default())?;
+    let reply = client.send(Method::Get, &format!("/api/v1/media/{id}"), None).map_err(|t| format!("{what}: {}.", t.0))?;
+    if reply.status == 404 && reply.error_code().as_deref() == Some("not_found") {
+        return Ok(ItemNow::Gone);
+    }
+    let reply = client.check(what, reply)?;
+    let v = reply.json().ok_or_else(|| not_understood(what))?;
+    if v.get("id").and_then(Value::as_str) != Some(id) {
+        return Err(not_understood(what));
+    }
+    if v.get("state").and_then(Value::as_str).is_some_and(|s| s != "online") {
+        return Ok(ItemNow::Gone);
+    }
+    let stamped = v.get("stamped").and_then(Value::as_bool).ok_or_else(|| not_understood(what))?;
+    Ok(ItemNow::Online { stamped })
 }
 
 #[cfg(test)]

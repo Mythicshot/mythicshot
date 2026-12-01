@@ -3,6 +3,7 @@
 //! upload at a time, and the list and the folder after success, failure and cancel. A tour's run
 //! with a real saved recording is in `video_editor/tests/replace_tour.rs`.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -11,7 +12,7 @@ use super::*;
 use crate::originals::{Draft, Kind, Originals};
 use crate::publish::direct_testkit::Put;
 use crate::publish::replace_testkit::{Site, WS, plain_site, site};
-use crate::publish::standin::{Answer, json_answer, retry_answer};
+use crate::publish::standin::{json_answer, retry_answer};
 use crate::publish::tests::TOKEN;
 
 const IMG: &str = "med_aaaaaaaaaaaaaaaaaaaaaaaa";
@@ -121,6 +122,7 @@ fn it_is_offered_only_once_the_site_says_unstamped_and_the_list_holds_this_works
     assert!(!offered(&o, &w.s.base(), &ws(false, None)), "a workspace that cannot be told");
     assert!(!offered(&o, "https://other.example.com", &ws(false, Some(WS))), "another site");
     // Asked of the site with the profile's token: one request.
+    w.s.set_stamp_uploads(true);
     assert!(!offer_now(&o, &w.s.base(), TOKEN).unwrap());
     w.s.set_stamp_uploads(false);
     assert!(offer_now(&o, &w.s.base(), TOKEN).unwrap());
@@ -316,7 +318,8 @@ fn a_cancel_gives_up_the_upload_in_flight_and_stops_before_the_next() {
     assert_eq!(summary.stopped.as_deref(), Some(STOPPED));
     let lines = w.s.lines();
     assert!(lines.contains(&format!("DELETE /api/v1/media/{RID1}")), "{lines:?}");
-    assert!(!lines.iter().any(|l| l.contains(CLIP)), "the next was never started: {lines:?}");
+    let first_post = lines.iter().position(|l| l.starts_with("POST")).unwrap();
+    assert!(!lines[first_post..].iter().any(|l| l.contains(CLIP)), "the next was never started: {lines:?}");
     assert!(!lines.contains(&format!("DELETE /api/v1/media/{IMG}")));
     assert!(w.s.item(IMG).unwrap().stamped);
     assert_eq!(w.ids(), vec![IMG.to_string(), CLIP.to_string()]);
@@ -327,24 +330,16 @@ fn a_cancel_gives_up_the_upload_in_flight_and_stops_before_the_next() {
 
 #[test]
 fn a_lost_commit_answer_confirmed_on_the_site_counts_as_replaced() {
-    let w = World::new(site(64, false, |_, _| Put::Store, |req, same, book| {
-        if req.line == format!("POST /api/v1/media/{RID1}/commit") && same == 0 {
-            let mut b = book.lock().unwrap();
-            let size = b.items[IMG].file.len();
-            let item = b.items.get_mut(IMG).unwrap();
-            item.stamped = false;
-            let _ = size;
-            return Some(Answer::Drop);
-        }
-        None
-    }));
+    let w = World::new(plain_site());
     let image = png(1);
     w.keep(Kind::Image, IMG, &image, true);
-    // The stand-in's swap is only half done by the hook: give the item the clean size it would have.
-    w.s.book.lock().unwrap().items.get_mut(IMG).unwrap().bytes = image.len();
+    // The commit takes effect and its answer is lost; the one sent again is 404.
+    w.s.book.lock().unwrap().lose_commit_answers = 1;
     let summary = w.run(&w.plan().unwrap(), &Running::default());
     assert_eq!(summary.replaced, 1, "{summary:?}");
     assert!(w.ids().is_empty() && w.files().is_empty());
+    assert_eq!(w.s.lines().iter().filter(|l| **l == format!("POST /api/v1/media/{RID1}/commit")).count(), 2);
+    assert_eq!(w.s.item(IMG).unwrap().file, image);
 }
 
 #[test]

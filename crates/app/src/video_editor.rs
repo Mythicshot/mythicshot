@@ -824,11 +824,51 @@ fn update_job_with(
 /// "Replace stamped uploads with clean copies" for a tour: the existing "Update tour" of the
 /// chapter `chapter_id` of `tour_id` on `server`, from the saved recording at `project`, with clean
 /// pictures and no `stamped`.
+///
+/// The recording is opened as an editor opens it (a video is read back with `codec` into a folder
+/// in `temp`), its bundle written into a new folder in `temp` and sent; both folders go afterwards.
+/// The recording itself is only read: nothing in it is changed, saved over or removed. `go_on`
+/// is asked while the frames are read, the bundle is written and the upload is sent; a no gives the
+/// upload up as "Update tour" does (one abort). Once the commit has answered, a publish the site
+/// says is safe runs to its end, so the live page shows the clean pictures.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn replace_tour(project: &Path, server: &str, token: &str, tour_id: &str, chapter_id: &str, temp: &Path, codec: Option<&dyn mythicshot_recording::VideoCodec>, go_on: &dyn Fn() -> bool) -> Result<crate::publish::Finished, String> {
-    let _ = (project, server, token, tour_id, chapter_id, temp, codec, go_on);
-    Err(String::new())
+    use crate::project::{Expand, LoadError};
+    let key = ProjectKey { server: crate::publish::check_server(server)?, tour_id: tour_id.to_string(), chapter_id: chapter_id.to_string() };
+    // The store the recording is in: `<root>/<site>/<tour>/<chapter>`, and it must be the chapter's own.
+    let store = project.ancestors().nth(3).map(|root| Store::at(root.to_path_buf())).filter(|s| s.dir_for(&key).as_deref() == Some(project)).ok_or_else(|| REPLACE_NOT_ITS_OWN.to_string())?;
+    let work = tempfile::Builder::new().prefix(publish_ui::TEMP_PREFIX).tempdir_in(temp).map_err(|e| format!("Could not create a temporary folder: {e}"))?;
+    let result = (|| {
+        let loaded = store.load_with(&key, &Expand { codec, temp: &work.path().join("frames"), keep_going: &|_, _| go_on() }).map_err(|e| match e {
+            LoadError::Cancelled => crate::publish::CANCELLED.to_string(),
+            LoadError::NotSaved => crate::originals::replace::MISSING.to_string(),
+            LoadError::AlreadyOpen => REPLACE_OPEN_IN_EDITOR.to_string(),
+            LoadError::NeedsFfmpeg => REPLACE_NEEDS_FFMPEG.to_string(),
+            _ => REPLACE_NOT_OPENED.to_string(),
+        })?;
+        let dir = work.path().join("tour");
+        let r = &loaded.restored;
+        {
+            let mut reader = FrameReader::new(loaded.rec.clone())?;
+            tour::write_bundle(&loaded.rec, &r.items, &r.events, &r.edit, &r.title, &dir, |i| reader.get(i), |_| go_on())?;
+        }
+        if !go_on() {
+            return Err(crate::publish::CANCELLED.to_string());
+        }
+        crate::publish::update_tour(server, token, &dir, tour_id, chapter_id, false, |_| go_on(), |_| {}, |_| true)
+    })();
+    let shown = work.path().display().to_string();
+    if let Err(e) = work.close() {
+        eprintln!("Replace stamped uploads: could not remove the temporary folder {shown}: {e}");
+    }
+    result
 }
+
+/// Why a tour's recording could not be used by "Replace stamped uploads with clean copies". Proposed, for approval.
+const REPLACE_NOT_ITS_OWN: &str = "The saved recording is not where Mythicshot keeps this tour's recording.";
+const REPLACE_OPEN_IN_EDITOR: &str = "The saved recording is open in an editor. Close it, and try again.";
+const REPLACE_NEEDS_FFMPEG: &str = "The saved recording is kept as a video, and opening it needs ffmpeg.";
+const REPLACE_NOT_OPENED: &str = "The saved recording could not be opened.";
 
 /// What a shared clip is prepared from: the recording as the editor has it, and the export
 /// menu's choices.

@@ -1874,6 +1874,9 @@ pub struct Picker {
     /// Whether the workspace's uploads carry the stamp, from the same account answer; None until
     /// it says yes, so a site that cannot be asked, or an older one, gets no stamp.
     stamping: Arc<Mutex<Option<Stamping>>>,
+    /// The same answer said the uploads are no longer stamped while stamped ones are kept: the
+    /// dialog points, this once, to "Replace stamped uploads with clean copies".
+    nudge: Arc<Mutex<bool>>,
     /// Who can view: never remembered, and the addresses are overwritten when the dialog goes.
     who: who::Form,
 }
@@ -1892,6 +1895,7 @@ impl Picker {
             edit: None,
             site: Arc::new(Mutex::new(who::Site::Unknown)),
             stamping: Arc::new(Mutex::new(None)),
+            nudge: Arc::new(Mutex::new(false)),
             who: who::Form::default(),
         }
     }
@@ -2020,12 +2024,17 @@ impl Picker {
         if let Ok(mut v) = edit.version.lock() {
             *v = None;
         }
-        let (list, version, server, stamping) = (self.list.clone(), edit.version.clone(), self.server.clone(), self.stamping.clone());
+        let (list, version, server, stamping, nudge) = (self.list.clone(), edit.version.clone(), self.server.clone(), self.stamping.clone(), self.nudge.clone());
         std::thread::spawn(move || {
             let result = token_for(&server).and_then(|token| {
                 let ws = publish::workspace(&server, &token)?;
                 if let Ok(mut s) = stamping.lock() {
                     *s = Stamping::of(&ws);
+                }
+                if crate::originals::replace::nudge_after(&server, &ws)
+                    && let Ok(mut n) = nudge.lock()
+                {
+                    *n = true;
                 }
                 let told = ws.version;
                 if let Ok(mut v) = version.lock() {
@@ -2289,7 +2298,7 @@ impl Picker {
         if let Ok(mut l) = self.list.lock() {
             *l = ListState::Loading;
         }
-        let (list, server, site, stamping) = (self.list.clone(), self.server.clone(), self.site.clone(), self.stamping.clone());
+        let (list, server, site, stamping, nudge) = (self.list.clone(), self.server.clone(), self.site.clone(), self.stamping.clone(), self.nudge.clone());
         std::thread::spawn(move || {
             let token = token_for(&server);
             let state = match token.as_ref().map_err(String::clone).and_then(|token| publish::list_tours(&server, token)) {
@@ -2305,6 +2314,13 @@ impl Picker {
             let answer = token.and_then(|token| publish::workspace(&server, &token));
             if let (Ok(ws), Ok(mut s)) = (&answer, stamping.lock()) {
                 *s = Stamping::of(ws);
+            }
+            // The answer this dialog asks for anyway: no request of its own.
+            if let Ok(ws) = &answer
+                && crate::originals::replace::nudge_after(&server, ws)
+                && let Ok(mut n) = nudge.lock()
+            {
+                *n = true;
             }
             let told = answer.map(|ws| who::Site::of(ws.version.as_deref())).unwrap_or(who::Site::Failed);
             if let Ok(mut s) = site.lock() {
@@ -2329,12 +2345,18 @@ impl Picker {
     /// Whether to point to "Replace stamped uploads with clean copies".
     #[cfg(test)]
     pub(crate) fn set_nudge(&self, on: bool) {
-        let _ = on;
+        if let Ok(mut n) = self.nudge.lock() {
+            *n = on;
+        }
     }
 
-    /// The line that says a trial's uploads carry the stamp; nothing while they do not.
+    /// The line that says a trial's uploads carry the stamp; else, once, the line that points to
+    /// "Replace stamped uploads with clean copies"; nothing otherwise.
     fn trial_line(&self) -> Option<&'static str> {
-        self.stamping_now().map(|_| TRIAL_STAMP)
+        match self.stamping_now() {
+            Some(_) => Some(TRIAL_STAMP),
+            None => self.nudge.lock().is_ok_and(|n| *n).then_some(crate::originals::replace::NUDGE),
+        }
     }
 
     fn show_trial_line(&self, ui: &mut egui::Ui) {

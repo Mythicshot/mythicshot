@@ -78,6 +78,8 @@ pub(crate) struct Book {
     upload: Option<(String, String, bool, BTreeMap<usize, Vec<u8>>)>,
     /// What is used of the allowance, and the allowance; None for no limit.
     pub(crate) allowance: Option<(u64, u64)>,
+    /// So many replace commits take effect and then lose their answer (the connection drops).
+    pub(crate) lose_commit_answers: usize,
 }
 
 pub(crate) struct Site {
@@ -231,6 +233,10 @@ fn answer(req: &Seen, part_bytes: usize, direct: bool, kit: &Kit, book: &Mutex<B
             item.preview = open.preview.clone();
             let out = json!({ "id": open.item, "link_id": "x", "kind": item.kind, "path": item.path, "link": item.link });
             b.open.remove(*rid);
+            if b.lose_commit_answers > 0 {
+                b.lose_commit_answers -= 1;
+                return Answer::Drop;
+            }
             json_answer(200, &out.to_string())
         }
         ("DELETE", ["api", "v1", "media", id]) => {

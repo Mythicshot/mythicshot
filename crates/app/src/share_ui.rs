@@ -413,6 +413,9 @@ pub struct ShareDialog {
     /// Whether the workspace's uploads carry the stamp, from the same answer; None until it says
     /// yes, so a site that cannot be asked, or an older one, gets no stamp.
     stamping: Arc<Mutex<Option<Stamping>>>,
+    /// The site said the workspace's uploads are no longer stamped while stamped ones are kept:
+    /// the window points, this once, to "Replace stamped uploads with clean copies".
+    nudge: Arc<Mutex<bool>>,
     /// The upload was stamped and its clean copy could not be kept on this computer.
     clean_not_kept: bool,
     /// The upload carries the stamp, but the site stored no mark (the workspace stopped being on
@@ -473,6 +476,7 @@ impl ShareDialog {
             asked: false,
             site: Arc::new(Mutex::new(who::Site::Unknown)),
             stamping: Arc::new(Mutex::new(None)),
+            nudge: Arc::new(Mutex::new(false)),
             clean_not_kept: false,
             stamped_unmarked: false,
             stamped_measure: None,
@@ -507,6 +511,7 @@ impl ShareDialog {
         self.workspace = Arc::new(Mutex::new(None));
         self.site = Arc::new(Mutex::new(who::Site::Unknown));
         self.stamping = Arc::new(Mutex::new(None));
+        self.nudge = Arc::new(Mutex::new(false));
         self.asked = false;
         self.ask_site();
     }
@@ -583,7 +588,7 @@ impl ShareDialog {
             return;
         }
         self.asked = true;
-        let (server, name, site, stamping) = (self.server.clone(), self.workspace.clone(), self.site.clone(), self.stamping.clone());
+        let (server, name, site, stamping, nudge) = (self.server.clone(), self.workspace.clone(), self.site.clone(), self.stamping.clone(), self.nudge.clone());
         // Pinned to the window's profile, on this thread.
         let pin = crate::profiles::Pin { profile: self.profile.clone(), server: server.clone() };
         // One request tells both the workspace's name and the site's version.
@@ -595,6 +600,12 @@ impl ShareDialog {
                     }
                     if let Ok(mut s) = stamping.lock() {
                         *s = Stamping::of(&ws);
+                    }
+                    // The answer this window asks for anyway: no request of its own.
+                    if crate::originals::replace::nudge_after(&server, &ws)
+                        && let Ok(mut n) = nudge.lock()
+                    {
+                        *n = true;
                     }
                     if let Ok(mut n) = name.lock() {
                         *n = Some(ws.name);
@@ -639,7 +650,9 @@ impl ShareDialog {
     /// Whether to point to "Replace stamped uploads with clean copies".
     #[cfg(test)]
     pub fn set_nudge(&mut self, on: bool) {
-        let _ = on;
+        if let Ok(mut n) = self.nudge.lock() {
+            *n = on;
+        }
     }
 
     /// The workspace's name, as the site said it.
@@ -825,6 +838,8 @@ impl ShareDialog {
                 }
                 if self.stamping.lock().is_ok_and(|s| s.is_some()) {
                     v.lines.push(Line::Muted(crate::publish_ui::TRIAL_STAMP.to_string()));
+                } else if self.nudge.lock().is_ok_and(|n| *n) {
+                    v.lines.push(Line::Muted(crate::originals::replace::NUDGE.to_string()));
                 }
                 v.buttons = vec![Button::Cancel, Button::Publish];
                 if self.measuring_now() || self.who.problem().is_some() {

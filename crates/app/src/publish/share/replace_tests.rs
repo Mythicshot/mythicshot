@@ -257,25 +257,21 @@ fn a_cancel_mid_way_gives_the_replace_up_and_leaves_the_item_stamped() {
 
 #[test]
 fn a_lost_commit_answer_whose_swap_happened_is_confirmed_from_the_items_details() {
-    // The first commit swaps the files but its answer never arrives; the second is 404.
-    let s = site(64, false, |_, _| Put::Store, |req, same, book| {
-        if req.line == format!("POST /api/v1/media/{RID}/commit") && same == 0 {
-            let mut b = book.lock().unwrap();
-            let item = b.items.get_mut(ITEM).unwrap();
-            item.stamped = false;
-            item.bytes = 150;
-            item.content_type = "image/png".into();
-            return Some(Answer::Drop);
-        }
-        None
-    });
+    // The first commit swaps the files but its answer never arrives; the second is 404, as the
+    // replace is gone with its commit.
+    let s = plain_site();
     s.hold(ITEM, "image", "image/png", b"stamped");
-    let r = run(&s, &image(150), yes);
+    s.book.lock().unwrap().lose_commit_answers = 1;
+    let item = image(150);
+    let r = run(&s, &item, yes);
     let done = r.result.expect("confirmed");
     assert_eq!(done.link.as_deref(), Some(s.item(ITEM).unwrap().link.as_str()));
     let lines = s.lines();
-    assert!(lines.contains(&format!("GET /api/v1/media/{ITEM}")), "{lines:?}");
+    let commit = format!("POST /api/v1/media/{RID}/commit");
+    assert_eq!(lines.iter().filter(|l| **l == commit).count(), 2, "{lines:?}");
+    assert_eq!(lines.last(), Some(&format!("GET /api/v1/media/{ITEM}")), "{lines:?}");
     assert!(!lines.iter().any(|l| l.starts_with("DELETE")), "{lines:?}");
+    assert_eq!(s.item(ITEM).unwrap().file, item.data);
 }
 
 #[test]
