@@ -133,6 +133,7 @@ pub struct View<'a> {
 /// Draw the page: the three tabs in a row, and the selected one under them.
 pub fn ui(ui: &mut egui::Ui, state: &mut SettingsState, view: View<'_>) -> Vec<UiAction> {
     let (lister, remover, reader, deleter) = (ui.ctx().clone(), ui.ctx().clone(), ui.ctx().clone(), ui.ctx().clone());
+    let (offerer, planner, runner) = (ui.ctx().clone(), ui.ctx().clone(), ui.ctx().clone());
     let hooks = Hooks {
         open_folder: &mut |folder| crate::platform::open_folder(folder),
         ffmpeg: project::ffmpeg_state(),
@@ -141,6 +142,11 @@ pub fn ui(ui: &mut egui::Ui, state: &mut SettingsState, view: View<'_>) -> Vec<U
         remove: &mut |root, dir| remove_in_background(root, dir, remover.clone()),
         read_clean: &mut |dir| clean::read_in_background(dir, reader.clone()),
         delete_clean: &mut |dir| clean::delete_in_background(dir, deleter.clone()),
+        replace: clean::ReplaceHooks {
+            offer: &mut || clean::offer_in_background(offerer.clone()),
+            plan: &mut || clean::plan_in_background(planner.clone()),
+            run: &mut |plan, running| clean::run_in_background(plan, running, runner.clone()),
+        },
     };
     ui_with(ui, state, view, hooks)
 }
@@ -162,6 +168,8 @@ struct Hooks<'a> {
     read_clean: &'a mut dyn FnMut(&Path) -> Receiver<crate::originals::Usage>,
     /// Delete every clean copy in a folder, off the UI thread.
     delete_clean: &'a mut dyn FnMut(&Path) -> Receiver<clean::Deleted>,
+    /// "Replace stamped uploads with clean copies": ask whether to offer it, the preview, the run.
+    replace: clean::ReplaceHooks<'a>,
 }
 
 /// What a removal answers: what the store did, or its reason for not doing it.
@@ -274,6 +282,7 @@ fn output_tab(ui: &mut egui::Ui, view: View<'_>, saved: &mut SavedRecordings, cl
     saved.refresh(hooks.epoch, opened, hooks.list);
     // A project saved or removed, or an original kept or taken off the list, reads them again.
     clean.refresh(hooks.epoch.wrapping_add(crate::originals::epoch()), opened, hooks.read_clean);
+    clean.refresh_replace(opened, &mut hooks.replace);
     saved.build(view.settings.store_recordings_as_video, hooks.ffmpeg, &chrono::Local::now());
     // The search for ffmpeg ends on another thread, which does not know this page: look again
     // shortly, so the line and the rows settle without the mouse being moved.
@@ -438,7 +447,7 @@ fn output_page(ui: &mut egui::Ui, view: View<'_>, saved: &mut SavedRecordings, c
     under.min.x += ui.spacing().icon_width + ui.spacing().icon_spacing;
     ui.scope_builder(egui::UiBuilder::new().max_rect(under), |ui| changed |= saved_section(ui, s, saved, hooks));
     theme::block_gap(ui);
-    clean::section(ui, clean, hooks.delete_clean);
+    clean::section(ui, clean, hooks.delete_clean, &mut hooks.replace);
     if changed {
         out.push(UiAction::SettingsChanged);
     }
@@ -1426,6 +1435,7 @@ mod tests {
                     },
                     read_clean: &mut |_| unreachable!("this page has no clean copies"),
                     delete_clean: &mut |_| unreachable!("this page has no clean copies"),
+                    replace: clean::ReplaceHooks { offer: &mut || unreachable!("this page has no clean copies"), plan: &mut || unreachable!(), run: &mut |_, _| unreachable!() },
                 };
                 actions.extend(ui_with(ui, &mut *state, view, hooks));
             });

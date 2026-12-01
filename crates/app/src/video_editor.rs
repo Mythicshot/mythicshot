@@ -821,6 +821,15 @@ fn update_job_with(
     })
 }
 
+/// "Replace stamped uploads with clean copies" for a tour: the existing "Update tour" of the
+/// chapter `chapter_id` of `tour_id` on `server`, from the saved recording at `project`, with clean
+/// pictures and no `stamped`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn replace_tour(project: &Path, server: &str, token: &str, tour_id: &str, chapter_id: &str, temp: &Path, codec: Option<&dyn mythicshot_recording::VideoCodec>, go_on: &dyn Fn() -> bool) -> Result<crate::publish::Finished, String> {
+    let _ = (project, server, token, tour_id, chapter_id, temp, codec, go_on);
+    Err(String::new())
+}
+
 /// What a shared clip is prepared from: the recording as the editor has it, and the export
 /// menu's choices.
 pub(crate) struct ClipSpec {
@@ -5563,6 +5572,9 @@ mod tests {
 
     /// A stamped tour: published, kept as the clean original, and updated with its pictures held.
     mod stamp_tour;
+
+    /// "Replace stamped uploads with clean copies" with a real saved recording.
+    mod replace_tour;
 
     /// One real pass against a platform server running on this computer; ignored unless asked for.
     mod e2e_platform;

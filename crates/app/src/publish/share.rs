@@ -645,7 +645,59 @@ fn busy(what: &str, retry_after: Option<u32>, waited: bool) -> String {
     }
 }
 
+// ---- Replacing an item's file with its clean original (Plan 7d, card P8) ----
+
+/// Why the replace of an item's file did not happen.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReplaceError {
+    /// The item is not on the site any more (or not in this workspace).
+    Gone,
+    /// The workspace has no room for both files: needed, left, allowance, in bytes.
+    Full { needed: u64, left: u64, allowance: u64 },
+    /// The site asks to wait longer than is waited, or again after a wait: the seconds when it said.
+    Wait(Option<u32>),
+    /// The site refused the token.
+    SignedOut,
+    Cancelled,
+    /// Anything else, as a sentence of Mythicshot's.
+    Failed(String),
+}
+
+/// A replace that worked: the item's link as the site gave it back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Replaced {
+    pub link: Option<String>,
+}
+
+/// Replaces the file of the online item `item_id` with `item`.
+pub fn replace(server: &str, token: &str, item_id: &str, item: &Item, mut progress: impl FnMut(u64, u64) -> bool) -> Result<Replaced, ReplaceError> {
+    let client = Client::new(server, token, Timeouts::default()).map_err(ReplaceError::Failed)?;
+    replace_with(&client, item_id, item, &mut progress, &std::thread::sleep)
+}
+
+/// [`replace`] on a client, with the pause used for `retry-after` given.
+fn replace_with(client: &Client, item_id: &str, item: &Item, progress: &mut dyn FnMut(u64, u64) -> bool, sleep: &dyn Fn(Duration)) -> Result<Replaced, ReplaceError> {
+    let _ = (client, item_id, item, progress, sleep);
+    Err(ReplaceError::Failed(String::new()))
+}
+
+/// An item as the site has it now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemNow {
+    /// Not there (or not this workspace's).
+    Gone,
+    Online { stamped: bool },
+}
+
+/// Asks the site about the item `id`.
+pub fn item_now(server: &str, token: &str, id: &str) -> Result<ItemNow, String> {
+    let _ = (server, token, id);
+    Err(String::new())
+}
+
 #[cfg(test)]
 mod direct_tests;
+#[cfg(test)]
+mod replace_tests;
 #[cfg(test)]
 mod tests;

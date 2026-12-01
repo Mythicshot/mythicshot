@@ -44,6 +44,8 @@ pub mod share;
 #[cfg(test)]
 pub(crate) mod direct_testkit;
 #[cfg(test)]
+pub(crate) mod replace_testkit;
+#[cfg(test)]
 pub(crate) mod standin;
 pub mod storage;
 #[cfg(test)]
@@ -518,6 +520,20 @@ pub fn update_tour(
     publish_progress: impl FnMut(Option<Images>) -> bool,
 ) -> Result<Finished, String> {
     Client::new(server, token, Timeouts::default())?.stamping(stamped).update_tour(dir, tour_id, chapter_id, PUBLISH_PAUSE, upload_progress, uploaded, publish_progress)
+}
+
+/// A tour's chapter as the site has it now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChapterNow {
+    /// The tour or the chapter is not there (or not this workspace's).
+    Gone,
+    Here { stamped: bool },
+}
+
+/// Asks the site about the chapter `chapter_id` of `tour_id` (`GET /api/v1/tours/{id}/chapters`).
+pub fn chapter_now(server: &str, token: &str, tour_id: &str, chapter_id: &str) -> Result<ChapterNow, String> {
+    let _ = (server, token, tour_id, chapter_id);
+    Err(String::new())
 }
 
 /// Whether `error` (from [`update_tour`]) says the chapter is no longer part of its tour.

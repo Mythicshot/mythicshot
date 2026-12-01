@@ -636,6 +636,12 @@ impl ShareDialog {
         }
     }
 
+    /// Whether to point to "Replace stamped uploads with clean copies".
+    #[cfg(test)]
+    pub fn set_nudge(&mut self, on: bool) {
+        let _ = on;
+    }
+
     /// The workspace's name, as the site said it.
     #[cfg(test)]
     pub fn set_workspace(&self, name: &str) {

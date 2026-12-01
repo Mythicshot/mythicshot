@@ -257,6 +257,17 @@ fn the_window_shows_the_notice_only_when_the_site_says_so_and_hands_the_answer_t
 }
 
 #[test]
+fn the_window_points_to_the_replace_once_the_site_says_its_uploads_are_no_longer_stamped() {
+    let mut d = image_form();
+    assert!(!d.view().lines.contains(&Line::Muted(crate::originals::replace::NUDGE.into())));
+    d.set_nudge(true);
+    assert!(d.view().lines.contains(&Line::Muted(crate::originals::replace::NUDGE.into())));
+    assert!(!d.view().lines.contains(&Line::Muted(crate::publish_ui::TRIAL_STAMP.into())), "never both");
+    d.follow_profile(&crate::profiles::Pin { profile: Some("another".into()), server: "https://other.example.com".into() });
+    assert!(!d.view().lines.contains(&Line::Muted(crate::originals::replace::NUDGE.into())), "the other workspace has not answered");
+}
+
+#[test]
 fn switching_the_profile_clears_the_notice() {
     let mut d = image_form();
     d.set_stamping(Some(window()));

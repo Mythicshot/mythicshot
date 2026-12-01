@@ -452,6 +452,24 @@ impl Originals {
         })?)
     }
 
+    /// [`Originals::commit`] for a clip whose clean preview picture is kept beside it, as its second file.
+    pub fn commit_with(&self, pending: Pending, preview: Option<Pending>, draft: Draft) -> io::Result<Entry> {
+        let _ = preview;
+        self.commit(pending, draft)
+    }
+
+    /// The stamped upload of entry `id` was replaced online by its clean original.
+    pub fn finish_replaced(&self, id: &str) -> io::Result<()> {
+        let _ = id;
+        Ok(())
+    }
+
+    /// Whether to show the nudge now, once per site and workspace.
+    pub fn nudge_once(&self, server: &str, ws: &crate::publish::Workspace) -> bool {
+        let _ = (server, ws);
+        false
+    }
+
     fn entry_of(id: String, d: Draft, files: Vec<String>, project: Option<PathBuf>, bytes: u64) -> Entry {
         Entry {
             id,
@@ -627,6 +645,8 @@ pub const LIST_UNREADABLE: &str = "Mythicshot could not read its list of clean c
 pub const LIST_UNCHANGEABLE: &str = "Mythicshot could not change its list of clean copies, so nothing was deleted.";
 /// Said when the list was written by a newer version of the app, so nothing was deleted. Proposed, for approval.
 pub const LIST_NEWER: &str = "This list of clean copies was written by a newer Mythicshot, so nothing was deleted.";
+
+pub mod replace;
 
 #[cfg(test)]
 mod tests;

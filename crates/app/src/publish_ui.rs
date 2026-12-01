@@ -2326,6 +2326,12 @@ impl Picker {
         }
     }
 
+    /// Whether to point to "Replace stamped uploads with clean copies".
+    #[cfg(test)]
+    pub(crate) fn set_nudge(&self, on: bool) {
+        let _ = on;
+    }
+
     /// The line that says a trial's uploads carry the stamp; nothing while they do not.
     fn trial_line(&self) -> Option<&'static str> {
         self.stamping_now().map(|_| TRIAL_STAMP)
@@ -2989,6 +2995,17 @@ pub(crate) mod tests {
         assert!(drawn.iter().any(|t| t.replace('\n', " ").contains("what you upload carries the Mythicshot stamp")), "the line is drawn: {drawn:?}");
         p.set_stamping(None);
         assert_eq!(p.trial_line(), None);
+    }
+
+    #[test]
+    fn the_dialog_points_to_the_replace_once_the_site_says_its_uploads_are_no_longer_stamped() {
+        let p = Picker::new(String::new(), "Demo");
+        assert_eq!(p.trial_line(), None);
+        p.set_nudge(true);
+        assert_eq!(p.trial_line(), Some(crate::originals::replace::NUDGE));
+        // A trial's line wins: the two never show together.
+        p.set_stamping(Some(Stamping { workspace_id: Some("ws_1".into()) }));
+        assert_eq!(p.trial_line(), Some(TRIAL_STAMP));
     }
 
     #[test]
