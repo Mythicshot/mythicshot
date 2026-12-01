@@ -115,6 +115,30 @@ pub struct Entry {
     pub height: Option<u32>,
     #[serde(default)]
     pub duration_ms: Option<u64>,
+    /// What "Replace stamped uploads with clean copies" last found for certain about this upload,
+    /// when it could not be replaced: it stays listed, with its files, until the user deletes the
+    /// clean copies. Left out when there is nothing, so a list without it is the list of before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<Seen>,
+}
+
+/// What a replace run found for certain about an upload it could not replace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SeenWhy {
+    /// The site answered that it has no such item.
+    Gone,
+    /// The site stored the mark for it once, and its item reads unmarked now.
+    Clean,
+    /// Its clean file is surely not in the folder.
+    Missing,
+}
+
+/// [`SeenWhy`], and when it was found, in milliseconds since 1970.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Seen {
+    pub why: SeenWhy,
+    pub at_ms: u64,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -502,14 +526,6 @@ impl Originals {
     /// left as a stray copy, which "Delete clean copies" removes; the entry goes either way, since
     /// what is online is clean now. Nothing about the entry is logged beyond a count.
     pub fn finish_replaced(&self, id: &str) -> io::Result<()> {
-        self.drop_entry(id, true)
-    }
-
-    /// Entry `id` can never be replaced, as the site or this computer established for certain: it
-    /// leaves the list, and with `files` (the site no longer has the upload, or it is clean there)
-    /// the files it names in this folder are deleted as [`Originals::finish_replaced`] deletes them.
-    /// Without `files` (its clean original is missing) only the entry goes. Never a tour's recording.
-    pub fn drop_entry(&self, id: &str, files: bool) -> io::Result<()> {
         if !self.list_path().exists() {
             return Ok(());
         }
@@ -517,7 +533,7 @@ impl Originals {
             let Some(at) = list.entries.iter().position(|e| e.id == id) else { return (false, false) };
             let e = list.entries.remove(at);
             let mut left = false;
-            if files && e.kind != Kind::Tour {
+            if e.kind != Kind::Tour {
                 for f in e.files.iter().filter(|f| f.starts_with(ORIGINAL) && !f.contains(['/', '\\']) && !f.contains("..")) {
                     let path = self.dir.join(f);
                     if std::fs::remove_file(&path).is_err() && !surely_gone(&path) {
@@ -530,6 +546,22 @@ impl Originals {
         if left {
             eprintln!("Clean originals: a replaced copy could not be deleted (1 item).");
         }
+        Ok(())
+    }
+
+    /// Notes on entry `id` what a replace run found for certain (None takes the note off). Only
+    /// the list changes: no file is touched.
+    pub fn mark_seen(&self, id: &str, why: Option<SeenWhy>) -> io::Result<()> {
+        if !self.list_path().exists() {
+            return Ok(());
+        }
+        self.change(OnDamage::GiveUp, |list| match list.entries.iter_mut().find(|e| e.id == id) {
+            Some(e) if e.seen.map(|s| s.why) != why => {
+                e.seen = why.map(|why| Seen { why, at_ms: now_ms() });
+                ((), true)
+            }
+            _ => ((), false),
+        })?;
         Ok(())
     }
 
@@ -573,6 +605,7 @@ impl Originals {
             width: d.width,
             height: d.height,
             duration_ms: d.duration_ms,
+            seen: None,
         }
     }
 

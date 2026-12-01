@@ -383,7 +383,65 @@ fn the_item_now_says_gone_stamped_or_clean() {
     assert_eq!(item_now(&s.base(), TOKEN, ITEM).unwrap(), ItemNow::Online { stamped: true });
     s.book.lock().unwrap().items.get_mut(ITEM).unwrap().stamped = false;
     assert_eq!(item_now(&s.base(), TOKEN, ITEM).unwrap(), ItemNow::Online { stamped: false });
-    assert_eq!(item_now(&s.base(), TOKEN, "med_../x").unwrap(), ItemNow::Gone);
+    // An id that is no item's, an unexpected state and any 404 but the site's own "no such item"
+    // cannot be told: never "gone".
+    assert!(item_now(&s.base(), TOKEN, "med_../x").is_err());
+    for code in ["no_route", "bare_404", "method"] {
+        let other = site(64, false, |_, _| Put::Store, move |_, _, _| Some(refusal(code)));
+        assert!(item_now(&other.base(), TOKEN, ITEM).is_err(), "{code}");
+    }
+    let uploading = site(64, false, |_, _| Put::Store, |_, _, _| Some(json_answer(200, &format!(r#"{{"id":"{ITEM}","state":"uploading","stamped":true}}"#))));
+    assert!(item_now(&uploading.base(), TOKEN, ITEM).is_err());
     let refused = site(64, false, |_, _| Put::Store, |_, _, _| Some(json_answer(401, r#"{"error":"unauthorized"}"#)));
     assert_eq!(item_now(&refused.base(), TOKEN, ITEM).unwrap_err(), crate::publish::REJECTED_TOKEN);
+}
+
+#[test]
+fn a_create_not_answered_by_the_route_says_the_site_cannot_replace() {
+    for code in ["no_route", "bare_404", "method"] {
+        let s = site(64, false, |_, _| Put::Store, move |req, _, _| req.line.ends_with("/replace").then(|| refusal(code)));
+        s.hold(ITEM, "image", "image/png", b"stamped");
+        assert_eq!(run(&s, &image(150), yes).result.unwrap_err(), ReplaceError::Unavailable, "{code}");
+    }
+    let s = site(64, false, |_, _| Put::Store, |req, _, _| req.line.ends_with("/replace").then(|| json_answer(201, "not json")));
+    s.hold(ITEM, "image", "image/png", b"stamped");
+    assert_eq!(run(&s, &image(150), yes).result.unwrap_err(), ReplaceError::Unavailable, "a body that is not the route's");
+    let s = site(64, false, |_, _| Put::Store, |req, _, _| req.line.ends_with("/replace").then(|| refusal("subscription_ended")));
+    s.hold(ITEM, "image", "image/png", b"stamped");
+    assert_eq!(run(&s, &image(150), yes).result.unwrap_err(), ReplaceError::Ended);
+}
+
+#[test]
+fn a_commit_404_whose_read_is_not_the_sites_own_answer_cannot_be_told() {
+    let s = site(64, false, |_, _| Put::Store, |req, _, _| {
+        if req.line.ends_with("/commit") {
+            return Some(json_answer(404, GONE));
+        }
+        req.line.starts_with("GET /api/v1/media/").then(|| refusal("no_route"))
+    });
+    s.hold(ITEM, "image", "image/png", b"stamped");
+    assert_eq!(run(&s, &image(150), yes).result.unwrap_err(), ReplaceError::Unconfirmed);
+}
+
+#[test]
+fn a_read_without_stamped_or_with_another_state_is_not_a_confirmed_replace() {
+    for body in [r#"{"id":"ITEM","state":"online","bytes":150,"content_type":"image/png"}"#, r#"{"id":"ITEM","state":"closing","stamped":false,"bytes":150,"content_type":"image/png"}"#, r#"{"id":"ITEM","stamped":false,"bytes":150,"content_type":"image/png"}"#] {
+        let body = body.replace("ITEM", ITEM);
+        let s = site(64, false, |_, _| Put::Store, move |req, _, _| {
+            if req.line.ends_with("/commit") {
+                return Some(json_answer(404, GONE));
+            }
+            req.line.starts_with("GET /api/v1/media/").then(|| json_answer(200, &body))
+        });
+        s.hold(ITEM, "image", "image/png", b"stamped");
+        assert_eq!(run(&s, &image(150), yes).result.unwrap_err(), ReplaceError::Unconfirmed);
+    }
+}
+
+#[test]
+fn a_long_wait_on_the_commit_is_a_wait_not_an_unconfirmed_replace() {
+    let s = site(64, false, |_, _| Put::Store, |req, _, _| req.line.ends_with("/commit").then(|| retry_answer(429, r#"{"error":"too_many_items"}"#, 900)));
+    s.hold(ITEM, "image", "image/png", b"stamped");
+    assert_eq!(run(&s, &image(150), yes).result.unwrap_err(), ReplaceError::Wait(Some(900)));
+    assert!(!s.lines().contains(&format!("GET /api/v1/media/{ITEM}")));
 }

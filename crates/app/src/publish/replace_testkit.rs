@@ -39,6 +39,11 @@ pub(crate) fn refusal(code: &str) -> Answer {
         "too_large_to_restrict" => json_answer(409, r#"{"error":"too_large_to_restrict","detail":"a restricted item may have at most 8000000 bytes on this site; send a smaller file, or make the item public before replacing its file"}"#),
         "media_too_large" => json_answer(413, r#"{"error":"media_too_large","detail":"the file is too large","max_bytes":10,"max_side":8192}"#),
         "unauthorized" => json_answer(401, r#"{"error":"unauthorized"}"#),
+        "subscription_ended" => json_answer(402, r#"{"error":"subscription_ended","detail":"the workspace's subscription has ended or its trial is over: it can view, download and delete, but not upload, publish or share"}"#),
+        // An older site without the route: its own 404 with another detail, a bare 404, a 405.
+        "no_route" => json_answer(404, r#"{"error":"not_found","detail":"no such route"}"#),
+        "bare_404" => json_answer(404, ""),
+        "method" => json_answer(405, ""),
         other => panic!("no such refusal in the kit: {other}"),
     }
 }
@@ -78,6 +83,8 @@ pub(crate) struct Book {
     pub(crate) workspace_id: Option<String>,
     /// `GET /api/v1/me` answers 401.
     pub(crate) refuse_token: bool,
+    /// The version `GET /api/v1/me` says (the replace route came with 0.1.106); None leaves it out.
+    pub(crate) version: Option<String>,
     pub(crate) items: HashMap<String, Held>,
     open: HashMap<String, Open>,
     next: usize,
@@ -98,7 +105,7 @@ pub(crate) struct Site {
 /// how many earlier requests had the same line.
 pub(crate) fn site(part_bytes: usize, direct: bool, put: impl Fn(usize, usize) -> Put + Send + Sync + 'static, over: impl Fn(&Seen, usize, &Mutex<Book>) -> Option<Answer> + Send + Sync + 'static) -> Site {
     let kit = Arc::new(Kit::new(put));
-    let book = Arc::new(Mutex::new(Book { workspace_id: Some(WS.to_string()), ..Default::default() }));
+    let book = Arc::new(Mutex::new(Book { workspace_id: Some(WS.to_string()), version: Some("0.1.106".into()), ..Default::default() }));
     let (kit2, book2) = (kit.clone(), book.clone());
     let site = standin(move |req, same| {
         if let Some(answer) = over(req, same, &book2) {
@@ -121,7 +128,10 @@ fn answer(req: &Seen, part_bytes: usize, direct: bool, kit: &Kit, book: &Mutex<B
         if b.refuse_token {
             return json_answer(401, r#"{"error":"unauthorized"}"#);
         }
-        let mut me = json!({ "workspace": "W", "version": "0.1.105", "stamp_uploads": b.stamp_uploads });
+        let mut me = json!({ "workspace": "W", "stamp_uploads": b.stamp_uploads });
+        if let Some(v) = &b.version {
+            me["version"] = json!(v);
+        }
         if let Some(ws) = &b.workspace_id {
             me["workspace_id"] = json!(ws);
         }

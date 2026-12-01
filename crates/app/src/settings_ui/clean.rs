@@ -699,7 +699,7 @@ mod tests {
     use std::cell::RefCell;
 
     fn entry(kind: Kind, item: &str) -> Entry {
-        Entry { id: format!("o-{item}"), server: "https://demo.example.com".into(), workspace_id: Some("ws_1".into()), kind, item_id: item.into(), chapter_id: None, link: None, files: vec![], project: None, bytes: 1, created_at_ms: 1_795_000_000_000, stored_stamped: true, content_type: None, width: None, height: None, duration_ms: None }
+        Entry { id: format!("o-{item}"), server: "https://demo.example.com".into(), workspace_id: Some("ws_1".into()), kind, item_id: item.into(), chapter_id: None, link: None, files: vec![], project: None, bytes: 1, created_at_ms: 1_795_000_000_000, stored_stamped: true, content_type: None, width: None, height: None, duration_ms: None, seen: None }
     }
 
     fn a_plan() -> Plan {

@@ -802,6 +802,7 @@ pub enum ReplaceError {
     /// Whether the replace took effect cannot be told: a part or the commit was answered 404, or
     /// the commit's answer was lost, and the item's own read does not show the new file.
     Unconfirmed,
+    Ended,
     /// Anything else. The text is for the log only and is never shown.
     Failed(String),
 }

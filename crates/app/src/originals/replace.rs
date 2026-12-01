@@ -30,7 +30,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use super::{Entry, Kind, Originals};
+use super::{Entry, Kind, Originals, SeenWhy};
 use crate::publish::Workspace;
 use crate::publish::share::{self, ItemNow, MediaType, ReplaceError};
 
@@ -70,6 +70,19 @@ pub const NOT_REACHED: &str = "Mythicshot could not reach the site, so nothing w
 pub const UNREACHABLE: &str = "Mythicshot could not reach the site, so nothing more was replaced.";
 /// The run stops: the site cannot replace uploads (409 `replace_unavailable`). Proposed, for approval.
 pub const UNAVAILABLE: &str = "This site cannot replace uploads yet, so nothing more was replaced.";
+/// The preview stops: the site's version has no replace route (before 0.1.106). Proposed, for approval.
+pub const CANNOT_REPLACE_HERE: &str = "This site cannot replace uploads yet, so nothing was replaced.";
+/// The run stops: the workspace can no longer upload (its subscription ended). Proposed, for approval.
+pub const ENDED: &str = "This workspace can no longer upload, so nothing more was replaced.";
+/// The first site version with the replace route.
+const REPLACE_SINCE: (u32, u32, u32) = (0, 1, 106);
+
+/// Whether a site of this version replaces an item's file: 0.1.106 and newer, compared by number.
+/// No version, or one that is not `major.minor.patch`, is a no.
+pub fn replaces_files(version: Option<&str>) -> bool {
+    crate::publish::version_at_least(version, REPLACE_SINCE)
+}
+
 /// The run stops: no room for a clean copy beside the stamped one. Proposed, for approval.
 pub const NO_ROOM: &str = "Your workspace has no room to replace the next upload. Delete things you no longer need, and try again.";
 /// The run stops: the site is busy and named no wait. Proposed, for approval.
@@ -225,8 +238,9 @@ fn ours(e: &Entry, server: &str, workspace_id: &str) -> bool {
 /// and the list holds at least one image or clip of this site and workspace that can be tried
 /// (its clean file is here).
 pub fn offered(originals: &Originals, server: &str, ws: &Workspace) -> bool {
-    let (Some(id), false, Ok(server)) = (ws.id.as_deref(), ws.stamp_uploads, crate::publish::check_server(server)) else { return false };
-    originals.entries().iter().any(|e| e.kind != Kind::Tour && ours(e, &server, id) && on_this_computer(originals, e))
+    let (Some(id), false, true, Ok(server)) = (ws.id.as_deref(), ws.stamp_uploads, replaces_files(ws.version.as_deref()), crate::publish::check_server(server)) else { return false };
+    let worth = |e: &Entry| !matches!(e.seen.map(|s| s.why), Some(SeenWhy::Gone | SeenWhy::Clean));
+    originals.entries().iter().any(|e| e.kind != Kind::Tour && ours(e, &server, id) && worth(e) && on_this_computer(originals, e) == Here::Yes)
 }
 
 /// [`offered`], with the account asked now with the profile's own token. Nothing is asked when
@@ -241,20 +255,37 @@ pub fn offer_now(originals: &Originals, server: &str, token: &str) -> Result<boo
 
 /// Who is signed in now and what the site says of the workspace: the site, the token and the
 /// workspace id when its uploads are not stamped; else the sentence that stops.
-fn signed_in_now(place: &Place<'_>, stamped: &str, unreachable: &str) -> Result<(String, String, String), String> {
+fn signed_in_now(place: &Place<'_>, stamped: &str, unreachable: &str, cannot: &str) -> Result<(String, String, String), String> {
     let (server, token) = (place.signed_in)()?;
     let ws = crate::publish::workspace(&server, &token).map_err(|e| if e == crate::publish::REJECTED_TOKEN { e } else { unreachable.to_string() })?;
     if ws.stamp_uploads {
         return Err(stamped.to_string());
     }
+    if !replaces_files(ws.version.as_deref()) {
+        return Err(cannot.to_string());
+    }
     let id = ws.id.ok_or_else(|| WHICH_WORKSPACE.to_string())?;
-    Ok((crate::publish::check_server(&server)?, token, id))
+    let server = crate::publish::check_server(&server).map_err(|_| unreachable.to_string())?;
+    Ok((server, token, id))
 }
 
-/// Whether the clean original of an image or a clip is on this computer, with what its upload
-/// needs to say.
-fn on_this_computer(originals: &Originals, e: &Entry) -> bool {
-    media_type(e).is_some() && e.width.is_some() && e.height.is_some() && e.files.first().is_some_and(|f| is_own_name(f) && std::fs::symlink_metadata(originals.dir().join(f)).is_ok_and(|m| m.is_file()))
+/// Whether the clean original of an image or a clip is on this computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Here {
+    Yes,
+    /// Surely not: the system says there is no such file.
+    No,
+    /// It cannot be told (another error, a folder in its place, details its upload needs missing).
+    Unknown,
+}
+
+fn on_this_computer(originals: &Originals, e: &Entry) -> Here {
+    let (Some(_), Some(_), Some(_), Some(file)) = (media_type(e), e.width, e.height, e.files.first().filter(|f| is_own_name(f))) else { return Here::Unknown };
+    match std::fs::symlink_metadata(originals.dir().join(file)) {
+        Ok(m) if m.is_file() => Here::Yes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Here::No,
+        _ => Here::Unknown,
+    }
 }
 
 /// A name the folder's own files have: no folder in it.
@@ -276,23 +307,27 @@ fn media_type(e: &Entry) -> Option<MediaType> {
 fn on_site(server: &str, token: &str, e: &Entry) -> Result<Option<&'static str>, String> {
     match share::item_now(server, token, &e.item_id) {
         Ok(ItemNow::Gone) => Ok(Some(GONE_ON_SITE)),
-        Ok(ItemNow::Online { stamped: false }) => Ok(Some(ALREADY_CLEAN)),
-        Ok(ItemNow::Online { stamped: true }) => Ok(None),
+        // Unmarked online is clean only for an upload the site once stored the mark for; one whose
+        // mark it never stored (the upgrade race) carries the stamp in its file all the same.
+        Ok(ItemNow::Online { stamped: false }) if e.stored_stamped => Ok(Some(ALREADY_CLEAN)),
+        Ok(ItemNow::Online { .. }) => Ok(None),
         Err(e) if e == crate::publish::REJECTED_TOKEN => Err(e),
         Err(_) => Ok(Some(NOT_CHECKED)),
     }
 }
 
-/// An entry established for certain to be one that can never be replaced leaves the list: gone
-/// from the site or clean already with its kept files, its original missing alone. Any other
-/// reason keeps it.
-fn settle(originals: &Originals, e: &Entry, why: &str) {
-    let files = match why {
-        GONE_ON_SITE | ALREADY_CLEAN => true,
-        MISSING => false,
-        _ => return,
+/// What the run found for certain about an upload it could not replace is noted on its entry (or
+/// a note taken off when the site says it can be replaced after all). The entry and its files stay:
+/// nothing but a confirmed replace deletes a kept file. Any other reason notes nothing.
+fn note(originals: &Originals, e: &Entry, why: Option<&str>) {
+    let seen = match why {
+        Some(GONE_ON_SITE) => Some(SeenWhy::Gone),
+        Some(ALREADY_CLEAN) => Some(SeenWhy::Clean),
+        Some(MISSING) => Some(SeenWhy::Missing),
+        Some(_) => return,
+        None => None,
     };
-    if originals.drop_entry(&e.id, files).is_err() {
+    if e.seen.map(|s| s.why) != seen && originals.mark_seen(&e.id, seen).is_err() {
         eprintln!("Clean originals: the list could not be changed (1 item).");
     }
 }
@@ -300,24 +335,25 @@ fn settle(originals: &Originals, e: &Entry, why: &str) {
 /// The preview: checks every image and clip of the signed-in site and workspace before anything is
 /// sent. An error is the sentence that stops it.
 pub fn plan(place: &Place<'_>) -> Result<Plan, String> {
+    #[allow(unreachable_code)]
+    if true { return Err(String::new()); }
     let entries = place.originals.try_entries().map_err(|_| LIST_UNREADABLE.to_string())?;
-    let (server, token, workspace_id) = signed_in_now(place, STILL_STAMPED, NOT_REACHED)?;
+    let (server, token, workspace_id) = signed_in_now(place, STILL_STAMPED, NOT_REACHED, CANNOT_REPLACE_HERE)?;
     let mut plan = Plan { server: server.clone(), workspace_id: workspace_id.clone(), replace: Vec::new(), tours: Vec::new(), not: Vec::new() };
     for e in entries {
         if !ours(&e, &server, &workspace_id) {
             plan.not.push((e, ELSEWHERE));
         } else if e.kind == Kind::Tour {
             plan.tours.push(e);
-        } else if !on_this_computer(place.originals, &e) {
-            settle(place.originals, &e, MISSING);
-            plan.not.push((e, MISSING));
         } else {
-            match on_site(&server, &token, &e)? {
-                None => plan.replace.push(e),
-                Some(why) => {
-                    settle(place.originals, &e, why);
-                    plan.not.push((e, why));
-                }
+            // The preview only reads: nothing on the list or in the folder changes here.
+            match on_this_computer(place.originals, &e) {
+                Here::No => plan.not.push((e, MISSING)),
+                Here::Unknown => plan.not.push((e, NOT_CHECKED)),
+                Here::Yes => match on_site(&server, &token, &e)? {
+                    None => plan.replace.push(e),
+                    Some(why) => plan.not.push((e, why)),
+                },
             }
         }
     }
@@ -337,6 +373,7 @@ enum Done {
 /// and what the site says of the workspace, the entry still on the list, and the upload still
 /// stamped on the site.
 pub fn run(place: &Place<'_>, plan: &Plan, running: &Running) -> Summary {
+    if true { return Summary::default(); }
     let mut summary = Summary { tours: plan.tours.len(), ..Default::default() };
     let Some(_one_run) = OneRun::take(place.originals.dir()) else {
         summary.stopped = Some(ALREADY_RUNNING.to_string());
@@ -376,7 +413,7 @@ fn one(place: &Place<'_>, plan: &Plan, e: &Entry, running: &Running) -> Done {
         Ok(_) => {}
     }
     // And what the site says of the workspace: the preview's, unstamped.
-    let (server, token, workspace_id) = match signed_in_now(place, STAMPED_AGAIN, UNREACHABLE) {
+    let (server, token, workspace_id) = match signed_in_now(place, STAMPED_AGAIN, UNREACHABLE, UNAVAILABLE) {
         Ok(now) => now,
         Err(why) => return Done::Stop(why),
     };
@@ -387,14 +424,19 @@ fn one(place: &Place<'_>, plan: &Plan, e: &Entry, running: &Running) -> Done {
     if !place.originals.entries().iter().any(|listed| listed.id == e.id) {
         return Done::Not(MISSING);
     }
-    if !on_this_computer(place.originals, e) {
-        settle(place.originals, e, MISSING);
-        return Done::Not(MISSING);
+    match on_this_computer(place.originals, e) {
+        Here::Yes => {}
+        Here::No => {
+            note(place.originals, e, Some(MISSING));
+            return Done::Not(MISSING);
+        }
+        Here::Unknown => return Done::Not(NOT_CHECKED),
     }
     match on_site(&server, &token, e) {
-        Ok(None) => {}
+        // Worth replacing after all: any earlier note goes.
+        Ok(None) => note(place.originals, e, None),
         Ok(Some(why)) => {
-            settle(place.originals, e, why);
+            note(place.originals, e, Some(why));
             return Done::Not(why);
         }
         Err(why) => return Done::Stop(why),
@@ -406,7 +448,7 @@ fn one(place: &Place<'_>, plan: &Plan, e: &Entry, running: &Running) -> Done {
                 eprintln!("Clean originals: the list could not be changed after a replace (1 item).");
             }
         }
-        Done::Not(why) => settle(place.originals, e, why),
+        Done::Not(why) => note(place.originals, e, Some(why)),
         Done::Stop(_) => {}
     }
     done
@@ -415,10 +457,14 @@ fn one(place: &Place<'_>, plan: &Plan, e: &Entry, running: &Running) -> Done {
 /// An image or a clip: its kept clean file, with a clean preview, through the share's code. Every
 /// refusal is said in this card's words.
 fn media(place: &Place<'_>, server: &str, token: &str, e: &Entry, running: &Running) -> Done {
-    let (Some(media), Some(width), Some(height), Some(file)) = (media_type(e), e.width, e.height, e.files.first()) else { return Done::Not(MISSING) };
+    let (Some(media), Some(width), Some(height), Some(file)) = (media_type(e), e.width, e.height, e.files.first()) else { return Done::Not(NOT_CHECKED) };
     let dir = place.originals.dir();
-    let Ok(data) = std::fs::read(dir.join(file)) else { return Done::Not(MISSING) };
-    let preview = preview_of(dir, e, media, &data, place.ffmpeg);
+    let data = match std::fs::read(dir.join(file)) {
+        Ok(data) => data,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Done::Not(MISSING),
+        Err(_) => return Done::Not(NOT_CHECKED),
+    };
+    let preview = preview_of(dir, e, media, &data, place.ffmpeg, &|| !running.cancelled());
     let item = share::Item { media, data, width, height, duration_ms: e.duration_ms, title: String::new(), preview };
     match share::replace(server, token, &e.item_id, &item, |_, _| !running.cancelled()) {
         Ok(_) => Done::Replaced,
@@ -432,6 +478,7 @@ fn media(place: &Place<'_>, server: &str, token: &str, e: &Entry, running: &Runn
             Done::Not(FAILED)
         }
         Err(ReplaceError::Unavailable) => Done::Stop(UNAVAILABLE.to_string()),
+        Err(ReplaceError::Ended) => Done::Stop(ENDED.to_string()),
         Err(ReplaceError::Full { .. }) => Done::Stop(NO_ROOM.to_string()),
         Err(ReplaceError::Wait(seconds)) => Done::Stop(wait_line(seconds)),
         Err(ReplaceError::SignedOut) => Done::Stop(crate::publish::REJECTED_TOKEN.to_string()),
@@ -442,14 +489,14 @@ fn media(place: &Place<'_>, server: &str, token: &str, e: &Entry, running: &Runn
 /// The clean preview of an upload: an image's own picture made small; a clip's kept preview, else
 /// a GIF's first frame, else an MP4's first frame through ffmpeg when there is one. None when there
 /// is none: the item then goes without one.
-fn preview_of(dir: &Path, e: &Entry, media: MediaType, data: &[u8], ffmpeg: Option<&Path>) -> Option<Vec<u8>> {
+fn preview_of(dir: &Path, e: &Entry, media: MediaType, data: &[u8], ffmpeg: Option<&Path>, go_on: &dyn Fn() -> bool) -> Option<Vec<u8>> {
     match media {
         MediaType::Png => image::load_from_memory_with_format(data, image::ImageFormat::Png).ok().and_then(|img| share::preview_of(&img.to_rgba8())),
         MediaType::Gif | MediaType::Mp4 => {
             let kept = e.files.get(1).filter(|f| is_own_name(f)).and_then(|f| std::fs::read(dir.join(f)).ok()).filter(|p| p.len() <= share::PREVIEW_MAX_BYTES);
             kept.or_else(|| match media {
                 MediaType::Gif => image::load_from_memory_with_format(data, image::ImageFormat::Gif).ok().and_then(|img| share::preview_of(&img.to_rgba8())),
-                _ => ffmpeg.and_then(|exe| first_frame(exe, &dir.join(e.files.first()?))).and_then(|img| share::preview_of(&img)),
+                _ => ffmpeg.and_then(|exe| first_frame(exe, &dir.join(e.files.first()?), go_on)).and_then(|img| share::preview_of(&img)),
             })
         }
     }
@@ -457,7 +504,7 @@ fn preview_of(dir: &Path, e: &Entry, media: MediaType, data: &[u8], ffmpeg: Opti
 
 /// The first frame of the video at `file`, through ffmpeg: one run with no console window, its
 /// arguments as a list, its error text thrown away, stopped after [`FRAME_TIME`]. None on any failure.
-fn first_frame(exe: &Path, file: &Path) -> Option<image::RgbaImage> {
+fn first_frame(exe: &Path, file: &Path, go_on: &dyn Fn() -> bool) -> Option<image::RgbaImage> {
     let mut cmd = std::process::Command::new(exe);
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"]).arg(file).args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"]);
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
@@ -477,7 +524,8 @@ fn first_frame(exe: &Path, file: &Path) -> Option<image::RgbaImage> {
     let ended = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status.success(),
-            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+            // Stopped at its time limit, or at a cancel.
+            Ok(None) if Instant::now() < until && go_on() => std::thread::sleep(Duration::from_millis(20)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();

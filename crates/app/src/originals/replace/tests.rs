@@ -46,6 +46,12 @@ impl World {
         self.keep_in(kind, item, bytes, on_site, Some(WS), &self.server())
     }
     fn keep_in(&self, kind: Kind, item: &str, bytes: &[u8], on_site: bool, ws: Option<&str>, server: &str) -> Entry {
+        self.keep_as(kind, item, bytes, on_site, ws, server, true)
+    }
+    /// A kept original whose create's answer said the site stored no mark (`stored_stamped`
+    /// false): the upgrade race, where the file carries the stamp all the same.
+    #[allow(clippy::too_many_arguments)]
+    fn keep_as(&self, kind: Kind, item: &str, bytes: &[u8], on_site: bool, ws: Option<&str>, server: &str, stored_stamped: bool) -> Entry {
         let (ext, content_type, site_kind) = match kind {
             Kind::Image => ("png", "image/png", "image"),
             _ => ("mp4", "video/mp4", "clip"),
@@ -60,7 +66,7 @@ impl World {
             item_id: item.into(),
             chapter_id: None,
             link: Some(link),
-            stored_stamped: true,
+            stored_stamped,
             content_type: Some(content_type.into()),
             width: Some(64),
             height: Some(48),
@@ -94,6 +100,15 @@ impl World {
     }
     fn ids(&self) -> Vec<String> {
         self.originals().entries().into_iter().map(|e| e.item_id).collect()
+    }
+    /// The list file and every file of the folder, byte for byte.
+    fn snapshot(&self) -> Vec<(String, Vec<u8>)> {
+        let mut all: Vec<(String, Vec<u8>)> = std::fs::read_dir(self.originals().dir()).unwrap().flatten().filter(|f| f.path().is_file()).map(|f| (f.file_name().to_string_lossy().into_owned(), std::fs::read(f.path()).unwrap())).collect();
+        all.sort();
+        all
+    }
+    fn seen_of(&self, item: &str) -> Option<SeenWhy> {
+        self.originals().entries().into_iter().find(|e| e.item_id == item).and_then(|e| e.seen).map(|s| s.why)
     }
     fn me_asked(&self) -> usize {
         self.s.lines().iter().filter(|l| *l == "GET /api/v1/me").count()
@@ -133,7 +148,8 @@ fn assert_own_words(summary: &Summary) {
 #[test]
 fn it_is_offered_only_when_an_image_or_clip_of_this_workspace_can_be_tried() {
     let w = World::new(plain_site());
-    let ws = |stamp: bool, id: Option<&str>| crate::publish::Workspace { name: "W".into(), version: None, id: id.map(str::to_string), account: None, stamp_uploads: stamp };
+    let ws = |stamp: bool, id: Option<&str>| crate::publish::Workspace { name: "W".into(), version: Some("0.1.106".into()), id: id.map(str::to_string), account: None, stamp_uploads: stamp };
+    let older = |id: Option<&str>, v: Option<&str>| crate::publish::Workspace { name: "W".into(), version: v.map(str::to_string), id: id.map(str::to_string), account: None, stamp_uploads: false };
     let o = w.originals();
     assert!(!offered(&o, &w.s.base(), &ws(false, Some(WS))), "nothing kept");
     // A tour alone is never offered: tours are not replaced here.
@@ -145,6 +161,7 @@ fn it_is_offered_only_when_an_image_or_clip_of_this_workspace_can_be_tried() {
     assert!(!offered(&o, &w.s.base(), &ws(false, Some(WS))));
     w.keep(Kind::Image, IMG, &png(1), true);
     assert!(offered(&o, &w.s.base(), &ws(false, Some(WS))));
+    assert!(!offered(&o, &w.s.base(), &older(Some(WS), Some("0.1.105"))) && !offered(&o, &w.s.base(), &older(Some(WS), None)), "a site without the replace route");
     assert!(!offered(&o, &w.s.base(), &ws(true, Some(WS))), "still on a trial");
     assert!(!offered(&o, &w.s.base(), &ws(false, Some(OTHER_WS))), "another workspace");
     assert!(!offered(&o, &w.s.base(), &ws(false, None)), "a workspace that cannot be told");
@@ -161,27 +178,32 @@ fn it_is_offered_only_when_an_image_or_clip_of_this_workspace_can_be_tried() {
 // ---- The preview ----
 
 #[test]
-fn the_preview_checks_every_image_and_clip_lists_tours_apart_and_says_why_some_cannot_be_replaced() {
+fn the_preview_checks_every_image_and_clip_lists_tours_apart_and_changes_nothing() {
     let w = World::new(plain_site());
     let server = w.server();
     let ok_image = w.keep(Kind::Image, IMG, &png(1), true);
     let ok_clip = w.keep(Kind::Clip, CLIP, &mp4(1), true);
     let missing = w.keep(Kind::Image, "med_dddddddddddddddddddddddd", &png(2), true);
     std::fs::remove_file(w.originals().dir().join(&missing.files[0])).unwrap();
-    let gone = w.keep(Kind::Image, "med_eeeeeeeeeeeeeeeeeeeeeeee", &png(3), false);
+    w.keep(Kind::Image, "med_eeeeeeeeeeeeeeeeeeeeeeee", &png(3), false);
     let clean = w.keep(Kind::Clip, "med_ffffffffffffffffffffffff", &mp4(2), true);
     w.s.book.lock().unwrap().items.get_mut(&clean.item_id).unwrap().stamped = false;
-    let other_ws = w.keep_in(Kind::Image, "med_111111111111111111111111", &png(4), true, Some(OTHER_WS), &server);
-    let other_site = w.keep_in(Kind::Image, "med_222222222222222222222222", &png(5), true, Some(WS), "https://other.example.com");
-    let no_ws = w.keep_in(Kind::Image, "med_333333333333333333333333", &png(6), true, None, &server);
+    // The upgrade race: the file carries the stamp, the site stored no mark, and its item reads
+    // unmarked. That is no proof of a clean file online: it is replaced.
+    let raced = w.keep_as(Kind::Image, "med_444444444444444444444444", &png(7), true, Some(WS), &server, false);
+    w.s.book.lock().unwrap().items.get_mut(&raced.item_id).unwrap().stamped = false;
+    w.keep_in(Kind::Image, "med_111111111111111111111111", &png(4), true, Some(OTHER_WS), &server);
+    w.keep_in(Kind::Image, "med_222222222222222222222222", &png(5), true, Some(WS), "https://other.example.com");
+    w.keep_in(Kind::Image, "med_333333333333333333333333", &png(6), true, None, &server);
     let project = w.tmp.path().join("projects").join("s").join("t").join("c");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(project.join("project.json"), b"{}").unwrap();
     let tour = w.tour("tour_aaaaaaaaaaaaaaaaaaaaaaaa", project.clone());
+    let before = w.snapshot();
     let plan = w.plan().unwrap();
-    assert_eq!(ids(&plan.replace), vec![ok_image.item_id.as_str(), ok_clip.item_id.as_str()]);
+    assert_eq!(ids(&plan.replace), vec![ok_image.item_id.as_str(), ok_clip.item_id.as_str(), raced.item_id.as_str()]);
     assert_eq!(ids(&plan.tours), vec![tour.item_id.as_str()]);
-    assert_eq!(plan.counts(), Counts { images: 1, clips: 1 });
+    assert_eq!(plan.counts(), Counts { images: 2, clips: 1 });
     assert_eq!((plan.server.as_str(), plan.workspace_id.as_str()), (server.as_str(), WS));
     assert_eq!(
         reasons(&plan),
@@ -201,20 +223,9 @@ fn the_preview_checks_every_image_and_clip_lists_tours_apart_and_says_why_some_c
     for not_asked in ["med_dddddddddddddddddddddddd", "med_111111111111111111111111", "med_222222222222222222222222", "med_333333333333333333333333", "tour_"] {
         assert!(!lines.iter().any(|l| l.contains(not_asked)), "{not_asked} was asked about: {lines:?}");
     }
-    // What was established for certain left the list: gone from the site and clean already with
-    // their kept files, the missing original's entry alone. The rest is untouched.
-    let mut left = w.ids();
-    left.sort();
-    let mut want = vec![ok_image.item_id.clone(), ok_clip.item_id.clone(), other_ws.item_id.clone(), other_site.item_id.clone(), no_ws.item_id.clone(), tour.item_id.clone()];
-    want.sort();
-    assert_eq!(left, want);
-    for e in [&gone, &clean] {
-        assert!(!w.originals().dir().join(&e.files[0]).exists(), "{}: its kept file goes with it", e.item_id);
-    }
-    for e in [&ok_image, &ok_clip, &other_ws, &other_site, &no_ws] {
-        assert!(w.originals().dir().join(&e.files[0]).is_file(), "{}", e.item_id);
-    }
-    assert!(project.join("project.json").is_file(), "a tour's recording is never touched");
+    // The preview changes nothing on the disk: the list and every file byte for byte.
+    assert_eq!(w.snapshot(), before);
+    assert!(project.join("project.json").is_file());
 }
 
 #[test]
@@ -352,7 +363,7 @@ fn a_sign_in_gone_before_an_upload_stops_the_run() {
 }
 
 #[test]
-fn an_upload_gone_from_the_site_leaves_the_list_with_its_file_and_the_run_goes_on() {
+fn an_upload_gone_from_the_site_keeps_its_entry_and_file_marked_and_the_run_goes_on() {
     let w = World::new(plain_site());
     let a = w.keep(Kind::Image, IMG, &png(1), true);
     w.keep(Kind::Clip, CLIP, &mp4(1), true);
@@ -363,12 +374,18 @@ fn an_upload_gone_from_the_site_leaves_the_list_with_its_file_and_the_run_goes_o
     assert_eq!(summary.replaced, 1);
     assert_eq!(summary.not, vec![(label(&a), GONE_ON_SITE.to_string())]);
     assert_eq!(summary.stopped, None);
-    assert!(w.ids().is_empty() && w.files().is_empty(), "the upload no longer needs its clean copy");
+    assert_eq!(w.ids(), vec![IMG.to_string()], "it stays on the list");
+    assert_eq!(w.files(), a.files, "and its clean copy stays on this computer");
+    assert_eq!(w.seen_of(IMG), Some(SeenWhy::Gone));
+    assert_eq!(w.originals().usage().count, 1, "still counted, and still removed by Delete clean copies");
+    // Not offered for it any more.
+    let ws = crate::publish::Workspace { name: "W".into(), version: Some("0.1.106".into()), id: Some(WS.into()), account: None, stamp_uploads: false };
+    assert!(!offered(&w.originals(), &w.s.base(), &ws));
     assert!(!w.s.item(CLIP).unwrap().stamped);
 }
 
 #[test]
-fn an_upload_made_clean_meanwhile_is_not_replaced_twice_and_leaves_the_list() {
+fn an_upload_made_clean_meanwhile_is_not_replaced_twice_and_stays_marked_with_its_file() {
     let w = World::new(plain_site());
     let a = w.keep(Kind::Image, IMG, &png(1), true);
     let plan = w.plan().unwrap();
@@ -376,7 +393,57 @@ fn an_upload_made_clean_meanwhile_is_not_replaced_twice_and_leaves_the_list() {
     let summary = w.run(&plan, &Running::default());
     assert_eq!(summary.not, vec![(label(&a), ALREADY_CLEAN.to_string())]);
     assert!(!w.s.lines().iter().any(|l| l.ends_with("/replace")));
+    assert_eq!(w.files(), a.files);
+    assert_eq!(w.seen_of(IMG), Some(SeenWhy::Clean));
+    // Stamped again on the site later: the next preview offers it, and the run takes the mark off
+    // and replaces it.
+    w.s.book.lock().unwrap().items.get_mut(IMG).unwrap().stamped = true;
+    let plan = w.plan().unwrap();
+    assert_eq!(ids(&plan.replace), vec![IMG]);
+    assert_eq!(w.run(&plan, &Running::default()).replaced, 1);
     assert!(w.ids().is_empty() && w.files().is_empty());
+}
+
+#[test]
+fn an_upload_whose_site_stored_no_mark_is_replaced_even_when_its_item_reads_unmarked() {
+    let w = World::new(plain_site());
+    let image = png(1);
+    w.keep_as(Kind::Image, IMG, &image, true, Some(WS), &w.server(), false);
+    w.s.book.lock().unwrap().items.get_mut(IMG).unwrap().stamped = false;
+    let summary = w.run(&w.plan().unwrap(), &Running::default());
+    assert_eq!((summary.replaced, summary.not.len()), (1, 0), "{summary:?}");
+    assert_eq!(w.s.item(IMG).unwrap().file, image);
+    assert!(w.ids().is_empty() && w.files().is_empty());
+}
+
+#[test]
+fn a_missing_original_is_marked_and_only_a_definite_not_found_is_missing() {
+    let w = World::new(plain_site());
+    let a = w.keep(Kind::Image, IMG, &png(1), true);
+    let b = w.keep(Kind::Image, CLIP, &png(2), true);
+    let plan = w.plan().unwrap();
+    // Gone for certain: missing. A folder in the file's place: not a definite not-found.
+    std::fs::remove_file(w.originals().dir().join(&a.files[0])).unwrap();
+    std::fs::remove_file(w.originals().dir().join(&b.files[0])).unwrap();
+    std::fs::create_dir(w.originals().dir().join(&b.files[0])).unwrap();
+    let summary = w.run(&plan, &Running::default());
+    assert_eq!(summary.not, vec![(label(&a), MISSING.to_string()), (label(&b), NOT_CHECKED.to_string())]);
+    assert_eq!(w.ids(), vec![IMG.to_string(), CLIP.to_string()], "both stay on the list");
+    assert_eq!(w.seen_of(IMG), Some(SeenWhy::Missing));
+    assert_eq!(w.seen_of(CLIP), None);
+    assert!(w.originals().dir().join(&b.files[0]).is_dir(), "nothing in the folder is touched");
+}
+
+#[test]
+fn details_that_are_missing_from_an_entry_cannot_be_checked_and_are_not_missing() {
+    let w = World::new(plain_site());
+    let a = w.keep(Kind::Image, IMG, &png(1), true);
+    let list = w.originals().dir().join(crate::originals::LIST_FILE);
+    let text = std::fs::read_to_string(&list).unwrap().replace("\"width\": 64", "\"width\": null");
+    std::fs::write(&list, text).unwrap();
+    let plan = w.plan().unwrap();
+    assert_eq!(reasons(&plan), vec![(IMG, NOT_CHECKED)]);
+    assert_eq!(w.files(), a.files);
 }
 
 #[test]
@@ -554,7 +621,7 @@ fn two_runs_at_once_never_replace_the_same_upload_twice() {
 }
 
 #[test]
-fn a_busy_list_after_a_replace_keeps_the_entry_and_the_file_for_the_next_check() {
+fn a_busy_list_after_a_replace_keeps_the_entry_and_the_file() {
     let w = World::new(plain_site());
     let a = w.keep(Kind::Image, IMG, &png(1), true);
     let plan = w.plan().unwrap();
@@ -564,11 +631,7 @@ fn a_busy_list_after_a_replace_keeps_the_entry_and_the_file_for_the_next_check()
     held.unlock().unwrap();
     assert_eq!(summary.replaced, 1, "it is replaced online all the same");
     assert_eq!(w.ids(), vec![IMG.to_string()]);
-    assert_eq!(w.files(), a.files);
-    // The next preview finds it clean on the site, and it leaves the list then.
-    let plan = w.plan().unwrap();
-    assert_eq!(reasons(&plan), vec![(IMG, ALREADY_CLEAN)]);
-    assert!(w.ids().is_empty() && w.files().is_empty());
+    assert_eq!(w.files(), a.files, "a file is deleted only together with its entry, after the confirmed replace");
 }
 
 #[test]
@@ -686,15 +749,17 @@ fn finishing_while_the_list_is_busy_fails_and_changes_nothing() {
 }
 
 #[test]
-fn dropping_a_missing_original_keeps_no_file_and_touches_no_other() {
+fn marking_an_entry_changes_no_file() {
     let w = World::new(plain_site());
     let a = w.keep(Kind::Image, IMG, &png(1), false);
     let b = w.keep(Kind::Image, CLIP, &png(2), false);
-    w.originals().drop_entry(&a.id, false).unwrap();
-    assert_eq!(w.ids(), vec![CLIP.to_string()]);
+    w.originals().mark_seen(&a.id, Some(SeenWhy::Gone)).unwrap();
+    assert_eq!(w.seen_of(IMG), Some(SeenWhy::Gone));
     let mut files = [a.files.clone(), b.files.clone()].concat();
     files.sort();
-    assert_eq!(w.files(), files, "without its files: only the entry goes");
+    assert_eq!(w.files(), files);
+    w.originals().mark_seen(&a.id, None).unwrap();
+    assert_eq!(w.seen_of(IMG), None);
 }
 
 // ---- The nudge ----
@@ -718,11 +783,92 @@ fn the_nudge_is_given_once_per_workspace() {
 
 #[test]
 fn the_labels_say_what_and_when_and_the_tour_line_counts() {
-    let mut e = Entry { id: "o-1".into(), server: "https://x".into(), workspace_id: None, kind: Kind::Image, item_id: IMG.into(), chapter_id: None, link: None, files: vec![], project: None, bytes: 1, created_at_ms: 1_795_000_000_000, stored_stamped: true, content_type: None, width: None, height: None, duration_ms: None };
+    let mut e = Entry { id: "o-1".into(), server: "https://x".into(), workspace_id: None, kind: Kind::Image, item_id: IMG.into(), chapter_id: None, link: None, files: vec![], project: None, bytes: 1, created_at_ms: 1_795_000_000_000, stored_stamped: true, content_type: None, width: None, height: None, duration_ms: None, seen: None };
     assert!(label(&e).starts_with("Image of "), "{}", label(&e));
     e.kind = Kind::Clip;
     assert!(label(&e).starts_with("Clip of "));
     assert!(!label(&e).contains(':'), "a label is a name, never a time of day: {}", label(&e));
     assert_eq!(tours_line(1), "1 tour stays stamped here. Tours are updated one at a time: on the Tours page, choose Edit on the tour, then Update tour.");
     assert_eq!(tours_line(3), "3 tours stay stamped here. Tours are updated one at a time: on the Tours page, choose Edit on the tour, then Update tour.");
+}
+
+// ---- What counts as gone, and which sites can replace ----
+
+#[test]
+fn only_the_sites_own_no_such_item_is_gone() {
+    for code in ["no_route", "bare_404", "method"] {
+        let w = World::new(site(64, false, |_, _| Put::Store, move |req, _, _| req.line.starts_with("GET /api/v1/media/").then(|| refusal(code))));
+        let a = w.keep(Kind::Image, IMG, &png(1), true);
+        let plan = w.plan().unwrap();
+        assert_eq!(reasons(&plan), vec![(IMG, NOT_CHECKED)], "{code}");
+        assert_eq!(w.files(), a.files);
+    }
+}
+
+#[test]
+fn a_create_answered_by_anything_but_the_route_stops_the_run_and_deletes_nothing() {
+    for code in ["no_route", "bare_404", "method"] {
+        let w = World::new(site(64, false, |_, _| Put::Store, move |req, _, _| req.line.ends_with("/replace").then(|| refusal(code))));
+        let a = w.keep(Kind::Image, IMG, &png(1), true);
+        w.keep(Kind::Clip, CLIP, &mp4(1), true);
+        let summary = w.run(&w.plan().unwrap(), &Running::default());
+        assert_eq!((summary.replaced, summary.stopped.as_deref()), (0, Some(UNAVAILABLE)), "{code}");
+        assert_eq!(w.seen_of(IMG), None, "{code}: not marked gone");
+        assert!(w.files().contains(&a.files[0]), "{code}");
+    }
+}
+
+#[test]
+fn an_id_that_is_no_items_id_or_a_state_that_is_not_online_cannot_be_checked() {
+    let w = World::new(site(64, false, |_, _| Put::Store, |req, _, _| {
+        (req.line == format!("GET /api/v1/media/{CLIP}")).then(|| crate::publish::standin::json_answer(200, &format!(r#"{{"id":"{CLIP}","state":"uploading","stamped":true}}"#)))
+    }));
+    let a = w.keep(Kind::Image, "med_aaaaaaaaaaaaaaaaaaaaaa..", &png(1), false);
+    w.keep(Kind::Clip, CLIP, &mp4(1), true);
+    let plan = w.plan().unwrap();
+    assert_eq!(reasons(&plan), vec![("med_aaaaaaaaaaaaaaaaaaaaaa..", NOT_CHECKED), (CLIP, NOT_CHECKED)]);
+    assert!(w.files().contains(&a.files[0]));
+}
+
+#[test]
+fn an_older_site_without_the_route_is_not_offered_and_nothing_is_changed() {
+    let w = World::new(plain_site());
+    w.s.book.lock().unwrap().version = Some("0.1.105".into());
+    let a = w.keep(Kind::Image, IMG, &png(1), true);
+    assert!(!offer_now(&w.originals(), &w.s.base(), TOKEN).unwrap());
+    let before = w.snapshot();
+    assert_eq!(w.plan().unwrap_err(), CANNOT_REPLACE_HERE);
+    assert_eq!(w.snapshot(), before);
+    // A plan made while the site was new enough, run against it once it says it is older.
+    w.s.book.lock().unwrap().version = Some("0.1.106".into());
+    let plan = w.plan().unwrap();
+    for older in [Some("0.1.105"), Some("0.1.99x"), None] {
+        w.s.book.lock().unwrap().version = older.map(str::to_string);
+        let summary = w.run(&plan, &Running::default());
+        assert_eq!((summary.replaced, summary.stopped.as_deref()), (0, Some(UNAVAILABLE)), "{older:?}");
+    }
+    assert!(!w.s.lines().iter().any(|l| l.starts_with("POST")));
+    assert_eq!(w.files(), a.files);
+    // Versions compare by number.
+    assert!(replaces_files(Some("0.1.106")) && replaces_files(Some("0.2.0")) && replaces_files(Some("0.1.1000")));
+    assert!(!replaces_files(Some("0.1.105")) && !replaces_files(Some("0.1.99")) && !replaces_files(None) && !replaces_files(Some("abc")));
+}
+
+#[test]
+fn an_ended_subscription_stops_the_run_with_a_plain_line() {
+    let w = World::new(site(64, false, |_, _| Put::Store, |req, _, _| req.line.ends_with("/replace").then(|| refusal("subscription_ended"))));
+    w.keep(Kind::Image, IMG, &png(1), true);
+    w.keep(Kind::Clip, CLIP, &mp4(1), true);
+    let summary = w.run(&w.plan().unwrap(), &Running::default());
+    assert_eq!((summary.replaced, summary.stopped.as_deref()), (0, Some(ENDED)));
+    assert_own_words(&summary);
+}
+
+#[test]
+fn a_long_wait_on_the_commit_stops_the_run_with_the_wait_line() {
+    let w = World::new(site(64, false, |_, _| Put::Store, |req, _, _| req.line.ends_with("/commit").then(|| retry_answer(429, r#"{"error":"too_many_items"}"#, 900))));
+    let a = w.keep(Kind::Image, IMG, &png(1), true);
+    let summary = w.run(&w.plan().unwrap(), &Running::default());
+    assert_eq!(summary.stopped, Some(wait_line(Some(900))));
+    assert_eq!(w.files(), a.files);
 }
