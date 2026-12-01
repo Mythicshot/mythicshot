@@ -367,6 +367,14 @@ fn the_sites_own_address_says_which_rule_applies() {
     }
 }
 
+#[test]
+fn the_rule_comes_from_the_sites_client() {
+    let local = Client::new("http://127.0.0.1:8787", TOKEN, Timeouts::default()).unwrap();
+    assert_eq!(SiteScheme::of_client(&local), SiteScheme::LoopbackHttp);
+    let real = Client::new("https://x.dev", TOKEN, Timeouts::default()).unwrap();
+    assert_eq!(SiteScheme::of_client(&real), SiteScheme::Https);
+}
+
 // ---- What each answer means ----
 
 #[test]

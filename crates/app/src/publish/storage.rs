@@ -6,27 +6,40 @@
 //!
 //! 1. Ask the site for an address: `POST .../parts/:n/address` (or `.../steps/:n/address`) with
 //!    `{bytes, sha256}`, the SHA-256 as 64 hex characters ([`PartChecksum::hex`]), through the
-//!    site's own client with its sign-in. Read the answer with [`PartAddress::from_answer`].
+//!    site's own client with its sign-in. Read the answer with [`PartAddress::from_answer`],
+//!    passing [`SiteScheme::of_client`] for that client.
 //! 2. Send the bytes with [`StorageClient::put_part`]: one PUT, the headers exactly as the site's
 //!    answer gave them, nothing else.
-//! 3. Report it to the site: `POST .../landed` with `{address_id}`, through the site's client.
+//! 3. Act on the [`PutOutcome`]; on `Stored` (or `MaybeLanded`) report it to the site:
+//!    `POST .../landed` with `{address_id}`, through the site's client.
+//!
+//! A rule for the code that drives this: the site's raw answer to the address request (the reply
+//! body and the JSON value parsed from it) holds the address in plain text. Drop it straight after
+//! [`PartAddress::from_answer`], and never format, log, show or save it, nor put it in an error.
+//! No upload state that is saved to disk may hold the address (or the [`PartAddress`]); a resumed
+//! upload asks for a new address.
 //!
 //! What this module guarantees, by its types rather than by care at each call:
 //!
 //! - The storage connection is its own agent ([`StorageClient`]). It has no sign-in to send: it is
 //!   never given the token, it adds no header of its own (no user agent, no accept), the library
-//!   has no cookie store in this build, it uses no proxy, and the headers taken from the site's
-//!   answer may not include `authorization`, `cookie` or any header that steers the connection.
-//!   It never follows a redirect, and speaks HTTPS only (plain HTTP to a loopback address only,
-//!   for tests).
+//!   has no cookie store in this build, and it uses no proxy. The headers taken from the site's
+//!   answer are only the four the protocol signs (`content-length`, `content-type`,
+//!   `if-none-match`, `x-amz-checksum-sha256`). It never follows a redirect, and speaks HTTPS
+//!   only; plain HTTP is taken only from a site that is itself plain HTTP on this computer (a
+//!   test site), and then only to 127.0.0.1 or [::1].
 //! - The signed address ([`StorageAddress`]) cannot be printed: its `Debug` and `Display` give
 //!   [`ADDRESS_PLACEHOLDER`], it has no `Serialize`, `Clone`, `AsRef<str>`, `Deref` or
 //!   `Into<String>`, and its text is read only by the PUT here. So it can never be handed to the
 //!   site's client, whose requests take a `&str` path.
-//! - No error says where it was going: [`StorageError`] is a kind and at most a status code,
-//!   never the library's message (which can hold the address). Nothing here unwraps, expects or
-//!   panics with a message of its own, and no string holding the address is sliced, so a panic
+//! - No error says where it was going: [`StorageError`] is a kind and at most a status code (it is
+//!   `Copy` and at most 4 bytes, checked when the tests compile), never the library's message,
+//!   which can hold the address. Nothing here unwraps, expects or panics with a message of its
+//!   own, and no string holding the address is sliced before it is known to be ASCII, so a panic
 //!   could not carry it into the crash log either.
+//! - The HTTP and TLS libraries can put a request's address in their own debug and trace lines.
+//!   The guarantee depends on `crash_log` never writing a line below an error from them
+//!   (`network_library_refuses` in `crash_log`, applied whatever the max level); keep it that way.
 //!
 //! Nothing calls this yet; the upload flows take it up next.
 
@@ -34,6 +47,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::fmt;
+use std::io::ErrorKind;
 
 use serde_json::Value;
 use ureq::tls::{RootCerts, TlsConfig};
@@ -46,29 +60,46 @@ pub const ADDRESS_PLACEHOLDER: &str = "[storage address]";
 pub const MAX_ADDRESS_CHARS: usize = 4096;
 /// The site's path that says whether it takes uploads straight to storage.
 pub const DIRECT_UPLOADS_PATH: &str = "/api/v1/uploads/direct";
-/// Most headers taken from one answer; the protocol gives four.
-const MAX_HEADERS: usize = 16;
-const MAX_HEADER_NAME: usize = 64;
+/// The only headers taken from the site's answer: exactly the ones the protocol signs.
+pub const SIGNED_HEADERS: [&str; 4] = [LENGTH_HEADER, "content-type", "if-none-match", CHECKSUM_HEADER];
 const MAX_HEADER_VALUE: usize = 1024;
-/// Headers the site's answer may never set: a credential, or what steers the connection itself.
-const FORBIDDEN_HEADERS: &[&str] = &["authorization", "proxy-authorization", "cookie", "set-cookie", "host", "transfer-encoding", "connection", "keep-alive", "proxy-connection", "te", "trailer", "upgrade", "expect"];
-/// The header that holds the byte count; the protocol signs it.
+/// The header that holds the byte count.
 const LENGTH_HEADER: &str = "content-length";
-/// The header that holds the part's SHA-256 in base64; the protocol signs it and the storage checks it.
+/// The header that holds the part's SHA-256 in base64; the storage checks it.
 const CHECKSUM_HEADER: &str = "x-amz-checksum-sha256";
 
 // ---- The address ----
 
-/// Skeleton.
+/// Which storage addresses a site may hand out: what its own address says about it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SiteScheme {
+    /// Every real site: storage addresses must be `https://`.
     Https,
+    /// A site at `http://` on this computer (127.0.0.1, [::1] or localhost), which only tests and
+    /// local development use: `http://` storage addresses to 127.0.0.1 or [::1] are taken too.
     LoopbackHttp,
 }
 
 impl SiteScheme {
-    pub fn of_base(_base: &str) -> SiteScheme {
-        SiteScheme::Https
+    /// The rule for a site at `base` (as the site's client holds it). Anything that is not
+    /// plainly a loopback `http://` address is `Https`.
+    pub fn of_base(base: &str) -> SiteScheme {
+        let Some(rest) = base.get(..7).filter(|s| s.eq_ignore_ascii_case("http://")).and_then(|_| base.get(7..)) else {
+            return SiteScheme::Https;
+        };
+        if !rest.is_ascii() {
+            return SiteScheme::Https;
+        }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default().to_ascii_lowercase();
+        match split_host_port(&authority) {
+            Some(("127.0.0.1" | "[::1]" | "localhost", _)) => SiteScheme::LoopbackHttp,
+            _ => SiteScheme::Https,
+        }
+    }
+
+    /// The rule for the site this client talks to.
+    pub(super) fn of_client(client: &Client) -> SiteScheme {
+        SiteScheme::of_base(&client.base)
     }
 }
 
@@ -77,19 +108,22 @@ impl SiteScheme {
 pub struct StorageAddress(String);
 
 impl StorageAddress {
-    /// Takes `raw` when it is an `https://` address with a host and no user name or `#` (or
-    /// `http://` to 127.0.0.1, `[::1]` or localhost), printable ASCII without spaces, at most
-    /// [`MAX_ADDRESS_CHARS`] long. The error never holds `raw`.
-    pub fn parse(raw: &str, _site: SiteScheme) -> Result<StorageAddress, StorageError> {
+    /// Takes `raw` when it is an `https://` address with a host and no user name or `#`, printable
+    /// ASCII without spaces, at most [`MAX_ADDRESS_CHARS`] long. `http://` is taken only when the
+    /// site is [`SiteScheme::LoopbackHttp`], and then only to the IP literals 127.0.0.1 and [::1]
+    /// (never a name such as localhost). The error never holds `raw`.
+    pub fn parse(raw: &str, site: SiteScheme) -> Result<StorageAddress, StorageError> {
         if raw.is_empty() || raw.len() > MAX_ADDRESS_CHARS || !raw.bytes().all(|b| b.is_ascii_graphic()) || raw.contains(['#', '\\']) {
             return Err(StorageError::BadAddress);
         }
         // All ASCII from here on, so no split below can land inside a character.
         let (scheme, rest) = raw.split_once("://").ok_or(StorageError::BadAddress)?;
         let scheme = scheme.to_ascii_lowercase();
-        if scheme != "https" && scheme != "http" {
-            return Err(StorageError::BadAddress);
-        }
+        let plain = match scheme.as_str() {
+            "https" => false,
+            "http" if site == SiteScheme::LoopbackHttp => true,
+            _ => return Err(StorageError::BadAddress),
+        };
         let authority = rest.split(['/', '?']).next().unwrap_or_default().to_ascii_lowercase();
         if authority.is_empty() || authority.contains('@') {
             return Err(StorageError::BadAddress);
@@ -100,7 +134,7 @@ impl StorageAddress {
         {
             return Err(StorageError::BadAddress);
         }
-        if scheme == "http" && !is_loopback(host) {
+        if plain && !matches!(host, "127.0.0.1" | "[::1]") {
             return Err(StorageError::BadAddress);
         }
         // And the library must read it the same way.
@@ -110,7 +144,7 @@ impl StorageAddress {
         Ok(StorageAddress(raw.to_string()))
     }
 
-    /// Plain HTTP, which [`parse`](Self::parse) takes only to a loopback address.
+    /// Plain HTTP, which [`parse`](Self::parse) takes only to a loopback IP for a loopback site.
     fn is_loopback_http(&self) -> bool {
         self.0.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"))
     }
@@ -119,10 +153,6 @@ impl StorageAddress {
     fn expose_for_put(&self) -> &str {
         &self.0
     }
-}
-
-fn is_loopback(host: &str) -> bool {
-    matches!(host, "127.0.0.1" | "[::1]" | "localhost")
 }
 
 impl fmt::Debug for StorageAddress {
@@ -139,26 +169,22 @@ impl fmt::Display for StorageAddress {
 
 // ---- The site's answer ----
 
-/// The headers the site's answer says the PUT must carry, names in lower case. Only what the
-/// protocol leaves to the site comes from here; what it fixes is checked: the byte count and the
-/// checksum must be there and must match the body before anything is sent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The headers the site's answer says the PUT must carry: only the four the protocol signs
+/// ([`SIGNED_HEADERS`]), names in lower case. The byte count and the checksum must be there and
+/// must match the body before anything is sent. `Debug` prints the names only.
+#[derive(Clone, PartialEq, Eq)]
 pub struct PutHeaders(Vec<(String, String)>);
 
 impl PutHeaders {
-    /// Reads the answer's `headers` object. Refused (`BadHeaders`): not an object, more than
-    /// [`MAX_HEADERS`], a name that is not letters, digits and hyphens or comes twice, a forbidden
-    /// name ([`FORBIDDEN_HEADERS`]), a value that is not printable ASCII on one line, or no
-    /// byte count or checksum.
+    /// Reads the answer's `headers` object. Refused (`BadHeaders`): not an object, a name that is
+    /// not one of [`SIGNED_HEADERS`] (in any case) or comes twice, a value that is not printable
+    /// ASCII on one line, or no byte count or checksum.
     pub fn from_answer(headers: &Value) -> Result<PutHeaders, StorageError> {
         let map = headers.as_object().ok_or(StorageError::BadHeaders)?;
-        if map.is_empty() || map.len() > MAX_HEADERS {
-            return Err(StorageError::BadHeaders);
-        }
         let mut out: Vec<(String, String)> = Vec::with_capacity(map.len());
         for (name, value) in map {
             let name = name.to_ascii_lowercase();
-            if name.is_empty() || name.len() > MAX_HEADER_NAME || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') || FORBIDDEN_HEADERS.contains(&name.as_str()) || out.iter().any(|(n, _)| *n == name) {
+            if !SIGNED_HEADERS.contains(&name.as_str()) || out.iter().any(|(n, _)| *n == name) {
                 return Err(StorageError::BadHeaders);
             }
             let value = value.as_str().ok_or(StorageError::BadHeaders)?;
@@ -186,6 +212,12 @@ impl PutHeaders {
     }
 }
 
+impl fmt::Debug for PutHeaders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.0.iter().map(|(n, _)| n)).finish()
+    }
+}
+
 /// One address for one part, as the site's `.../address` request answers it:
 /// `{address_id, url, headers, expires_at}`. Its `Debug` shows the address as the placeholder.
 #[derive(Debug)]
@@ -200,9 +232,10 @@ pub struct PartAddress {
 }
 
 impl PartAddress {
-    /// Reads the site's answer. An answer that is not exactly this shape is refused: `BadAnswer`
-    /// for the id or the time, `BadAddress` for the address, `BadHeaders` for the headers. The
-    /// error never holds any of it.
+    /// Reads the site's answer; `site` is [`SiteScheme::of_client`] of the client that asked. An
+    /// answer that is not exactly this shape is refused: `BadAnswer` for the id or the time,
+    /// `BadAddress` for the address, `BadHeaders` for the headers. The error never holds any of
+    /// it. Drop the answer straight after this (see the module doc).
     pub fn from_answer(answer: &Value, site: SiteScheme) -> Result<PartAddress, StorageError> {
         let address_id = answer.get("address_id").and_then(Value::as_str).filter(|id| is_id(id, "put_")).ok_or(StorageError::BadAnswer)?;
         let url = answer.get("url").and_then(Value::as_str).ok_or(StorageError::BadAnswer)?;
@@ -258,7 +291,7 @@ fn base64(bytes: &[u8]) -> String {
 // ---- Errors and outcomes ----
 
 /// Why something with storage failed: a kind, and at most a status code. Never the library's
-/// message, never the address or its query.
+/// message, never the address or its query. `Copy` and at most 4 bytes, so no variant can hold text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageError {
     /// The address is not one this connection may use.
@@ -267,9 +300,9 @@ pub enum StorageError {
     BadAnswer,
     /// The site's headers are unusable, or do not match the bytes to send.
     BadHeaders,
-    /// No answer in time (the bytes may or may not have landed).
+    /// No answer in time.
     Timeout,
-    /// No connection: the name was not found, nobody listened, or the connection broke.
+    /// No connection, or it broke.
     Connection,
     /// The secure connection failed (certificate or TLS).
     Tls,
@@ -288,7 +321,7 @@ impl fmt::Display for StorageError {
             StorageError::BadAnswer => f.write_str("the site's answer about storage was not understood"),
             StorageError::BadHeaders => f.write_str("the headers for storage are unusable or do not match the part"),
             StorageError::Timeout => f.write_str("the storage did not answer in time"),
-            StorageError::Connection => f.write_str("could not connect to the storage"),
+            StorageError::Connection => f.write_str("the connection to the storage failed"),
             StorageError::Tls => f.write_str("the secure connection to the storage failed (certificate or TLS problem)"),
             StorageError::Redirect => f.write_str("the storage answered with a redirect, which is not followed"),
             StorageError::Status(s) => write!(f, "the storage answered HTTP {s}"),
@@ -299,7 +332,7 @@ impl fmt::Display for StorageError {
 
 impl std::error::Error for StorageError {}
 
-/// What one PUT came to, as the upload should act on it.
+/// What one PUT came to, and what the upload does next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PutOutcome {
     /// The part is in storage: report it to the site (`.../landed`). Also for 412, an object
@@ -308,14 +341,16 @@ pub enum PutOutcome {
     /// check on the report decides either way.
     Stored,
     /// The storage refused the address (401, 403: expired or not accepted). Ask the site for a new
-    /// address, or send the part through the site.
+    /// address at most once per part; if that one is refused too, send the part through the site.
     AskAgain(StorageError),
-    /// The storage could not be reached or is not working (timeout, no connection, TLS, 408, 429,
-    /// 5xx). Send the part through the site, and stop trying storage for this upload. After a
-    /// timeout the bytes may have landed: a report to the site settles it (`not_landed` if not).
-    Unreachable(StorageError),
-    /// Skeleton.
+    /// The request was under way when it failed (a timeout once connected, the connection broken
+    /// after it began, 408 or 5xx), so the part may be in storage. Report `landed` first: on
+    /// success the part is done; on `not_landed` or `bad_checksum` send it through the site.
     MaybeLanded(StorageError),
+    /// Nothing can have been stored: the name was not found, the connection was refused or timed
+    /// out while connecting, the secure connection failed, or 429. Send the part through the site,
+    /// and stop trying storage for this upload.
+    Unreachable(StorageError),
     /// Anything else: a redirect, another status, headers that do not match the part, an address
     /// this connection will not use. Send the part through the site.
     Failed(StorageError),
@@ -327,17 +362,24 @@ impl PutOutcome {
             200..=299 | 412 => PutOutcome::Stored,
             300..=399 => PutOutcome::Failed(StorageError::Redirect),
             401 | 403 => PutOutcome::AskAgain(StorageError::Status(status)),
-            408 | 429 | 500..=599 => PutOutcome::Unreachable(StorageError::Status(status)),
+            429 => PutOutcome::Unreachable(StorageError::Status(status)),
+            408 | 500..=599 => PutOutcome::MaybeLanded(StorageError::Status(status)),
             _ => PutOutcome::Failed(StorageError::Status(status)),
         }
     }
 
-    /// The library's error by its kind only: its text is never read, since it can hold the address.
+    /// The library's error by its kind only: its text is never read, since it can hold the
+    /// address. Failures while finding or connecting to the storage are `Unreachable`; failures
+    /// once the request may have begun are `MaybeLanded`.
     fn of_error(e: &ureq::Error) -> PutOutcome {
         use ureq::Error as E;
+        use ureq::Timeout as T;
         match e {
-            E::Timeout(_) => PutOutcome::Unreachable(StorageError::Timeout),
-            E::HostNotFound | E::ConnectionFailed | E::Io(_) => PutOutcome::Unreachable(StorageError::Connection),
+            E::Timeout(T::Resolve | T::Connect) => PutOutcome::Unreachable(StorageError::Timeout),
+            E::Timeout(_) => PutOutcome::MaybeLanded(StorageError::Timeout),
+            E::HostNotFound | E::ConnectionFailed => PutOutcome::Unreachable(StorageError::Connection),
+            E::Io(io) if before_sending(io.kind()) => PutOutcome::Unreachable(StorageError::Connection),
+            E::Io(_) => PutOutcome::MaybeLanded(StorageError::Connection),
             E::Tls(_) | E::Rustls(_) => PutOutcome::Unreachable(StorageError::Tls),
             E::TooManyRedirects | E::RedirectFailed => PutOutcome::Failed(StorageError::Redirect),
             E::RequireHttpsOnly(_) | E::BadUri(_) => PutOutcome::Failed(StorageError::BadAddress),
@@ -347,6 +389,11 @@ impl PutOutcome {
     }
 }
 
+/// I/O failures that can only happen while connecting, before a byte of the request was sent.
+fn before_sending(kind: ErrorKind) -> bool {
+    matches!(kind, ErrorKind::ConnectionRefused | ErrorKind::AddrNotAvailable | ErrorKind::AddrInUse | ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable | ErrorKind::NetworkDown)
+}
+
 // ---- The connection ----
 
 /// The connection to storage: separate from the site's client, with no sign-in, no proxy, no
@@ -354,7 +401,7 @@ impl PutOutcome {
 pub struct StorageClient {
     /// For `https://` addresses: refuses anything else.
     https: ureq::Agent,
-    /// For `http://` to a loopback address (tests).
+    /// For `http://` to a loopback IP, from a loopback site only (tests).
     loopback: ureq::Agent,
     timeouts: Timeouts,
 }
@@ -407,7 +454,7 @@ impl StorageClient {
 }
 
 /// An agent for storage. `https_only` for every real address; the loopback agent alone allows
-/// plain HTTP, and [`StorageAddress::parse`] gives it only loopback addresses.
+/// plain HTTP, and [`StorageAddress::parse`] gives it only loopback IP addresses of a loopback site.
 fn agent(https_only: bool, timeouts: Timeouts) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_connect(Some(timeouts.connect))
