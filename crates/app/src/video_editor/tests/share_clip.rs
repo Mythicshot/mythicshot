@@ -318,6 +318,61 @@ fn a_workspace_that_upgraded_before_the_create_gets_the_clean_clip_unmarked() {
     assert!(originals.entries().is_empty());
 }
 
+/// A site whose account answer fails, items as on a trial otherwise.
+fn failing_me_site() -> Stub {
+    let trial = trial_site();
+    let base = trial.base.clone();
+    drop(base);
+    stub(move |req, seen| {
+        if req.line == "GET /api/v1/me" {
+            return reply(500, r#"{"error":"internal"}"#);
+        }
+        let _ = seen;
+        let l = req.line.as_str();
+        if l == "POST /api/v1/media" {
+            let v = serde_json::from_slice::<Value>(&req.body).unwrap_or_default();
+            let bytes = v["bytes"].as_u64().unwrap_or(1);
+            reply(201, &serde_json::json!({ "id": MED, "parts": bytes.div_ceil(2_000_000), "part_bytes": 2_000_000 }).to_string())
+        } else if l.ends_with("/commit") {
+            reply(200, &format!(r#"{{"id":"{MED}","path":"/r/abcdefghijklmnopqrst"}}"#))
+        } else {
+            reply(204, "")
+        }
+    })
+}
+
+#[test]
+fn an_account_answer_that_fails_sends_the_clean_clip_unmarked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let s = failing_me_site();
+    let mut clip = spec(tmp.path(), share::MediaType::Gif);
+    clip.stamp = Some(crate::originals::Stamping { workspace_id: None });
+    clip.originals = Some(crate::originals::Originals::at(tmp.path().join("originals")));
+    let (_d, action) = shared(clip, temp.path(), &s.base, false);
+    assert_eq!(action, Some(ShareAction::Status("The clip is online".into())));
+    assert!(created(&s).get("stamped").is_none());
+    assert!(!tmp.path().join("originals").join(crate::originals::LIST_FILE).exists(), "nothing kept");
+}
+
+#[test]
+fn a_preview_the_stamp_cannot_be_drawn_on_sends_nothing_and_keeps_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    crate::video_editor::BREAK_PREVIEW_UNDER.lock().unwrap().push(temp.path().to_path_buf());
+    let s = trial_site();
+    let mut clip = spec(tmp.path(), share::MediaType::Gif);
+    clip.stamp = Some(crate::originals::Stamping { workspace_id: None });
+    clip.originals = Some(crate::originals::Originals::at(tmp.path().join("originals")));
+    let (_d, action) = shared(clip, temp.path(), &s.base, false);
+    crate::video_editor::BREAK_PREVIEW_UNDER.lock().unwrap().retain(|p| p != temp.path());
+    assert_eq!(action, Some(ShareAction::Status("The clip was not uploaded".into())));
+    assert!(!s.lines().iter().any(|l| l.starts_with("POST /api/v1/media") || l.starts_with("PUT ")), "{:?}", s.lines());
+    assert!(crate::originals::Originals::at(tmp.path().join("originals")).entries().is_empty());
+    assert!(std::fs::read_dir(tmp.path().join("originals")).map(|r| r.count()).unwrap_or(0) == 0, "no original");
+    assert!(empty(temp.path()));
+}
+
 #[test]
 fn an_unstamped_clip_sends_no_mark_asks_nothing_and_keeps_nothing() {
     let tmp = tempfile::tempdir().unwrap();

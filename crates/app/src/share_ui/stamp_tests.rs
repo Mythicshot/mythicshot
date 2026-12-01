@@ -160,6 +160,21 @@ fn the_upgrade_race_is_said_once_and_the_clean_copy_is_still_kept() {
 }
 
 #[test]
+fn the_upgrade_race_with_no_clean_copy_kept_says_only_that() {
+    let s = site_as(true, false);
+    let shared = share(&s, &shot(800, 600), Some(&window()), None).unwrap();
+    assert_eq!((shared.stamped, shared.kept_clean), (Some(false), Some(false)));
+    let mut d = image_form();
+    let (job, tx) = held_job(Kind::Image, Ok(shared));
+    d.start(job);
+    tx.send(()).unwrap();
+    settle(&mut d, &mut |_| true);
+    let lines = d.view().lines;
+    assert!(lines.contains(&Line::Note(crate::publish_ui::CLEAN_NOT_KEPT.into())));
+    assert!(!lines.contains(&Line::Note(crate::publish_ui::STAMPED_UNMARKED.into())), "it says a clean copy was kept only when it was");
+}
+
+#[test]
 fn without_the_windows_yes_every_request_is_as_before() {
     let img = shot(1280, 720);
     let (_t, o) = folder();

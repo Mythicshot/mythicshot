@@ -458,6 +458,11 @@ impl Originals {
         })?)
     }
 
+    /// Not yet: takes off the entry of a tour's chapter.
+    pub fn forget_tour(&self, _server: &str, _tour_id: &str, _chapter_id: &str) -> io::Result<bool> {
+        Ok(false)
+    }
+
     fn entry_of(id: String, d: Draft, files: Vec<String>, project: Option<PathBuf>, only: bool, bytes: u64) -> Entry {
         Entry {
             id,

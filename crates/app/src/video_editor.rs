@@ -874,6 +874,17 @@ pub(crate) fn share_clip_job(clip: &ClipSpec, temp: &Path, server: &str, title: 
     result
 }
 
+/// Folders a test made drawing the stamp on a clip's preview fail under.
+#[cfg(test)]
+pub(crate) static BREAK_PREVIEW_UNDER: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn preview_breaks(_dir: &Path) -> bool {
+    #[cfg(test)]
+    return BREAK_PREVIEW_UNDER.lock().unwrap().iter().any(|p| _dir.starts_with(p));
+    #[cfg(not(test))]
+    false
+}
+
 fn prepare_and_share(clip: &ClipSpec, dir: &Path, server: &str, title: String, access: &crate::publish::access::Access, token: impl FnOnce() -> Result<String, String>, r: &crate::share_ui::Reporter) -> Result<share::Shared, share::ShareError> {
     use mythicshot_recording::export::{self, Job};
     use share::ShareError;
@@ -921,7 +932,8 @@ fn prepare_and_share(clip: &ClipSpec, dir: &Path, server: &str, title: String, a
                 Ok(frame) => {
                     let mut img = video::decorate(rec, src, frame, items, events, edit, true);
                     if let (Some(prepared), Some(_)) = (&prepared, &stamping) {
-                        prepared.apply_in_place(&mut img).map_err(|_| ShareError::Failed("Could not prepare the clip's preview.".to_string()))?;
+                        let drawn = if preview_breaks(dir) { Err(mythicshot_editor::stamp::NotStamped::TooLarge { width, height }) } else { prepared.apply_in_place(&mut img) };
+                        drawn.map_err(|_| ShareError::Failed("Could not prepare the clip's preview.".to_string()))?;
                     }
                     share::preview_of(&img)
                 }

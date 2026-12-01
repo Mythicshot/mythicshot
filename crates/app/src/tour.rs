@@ -420,6 +420,21 @@ pub fn write_tour(
     write_tour_as(rec, items, events, edit, title, dir, frame, progress, page, false)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test makes drawing the stamp fail on this thread for another reason than a picture too small.
+    pub(crate) static STAMP_BREAKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The stamp drawn on a step picture.
+fn stamp_step(img: &RgbaImage) -> Result<RgbaImage, mythicshot_editor::stamp::NotStamped> {
+    #[cfg(test)]
+    if STAMP_BREAKS.with(std::cell::Cell::get) {
+        return Err(mythicshot_editor::stamp::NotStamped::TooLarge { width: img.width(), height: img.height() });
+    }
+    mythicshot_editor::stamp::stamped(img)
+}
+
 /// A step picture too small to carry the stamp: the stamped bundle is given up for a clean one.
 const NOT_STAMPABLE: &str = "a step picture is too small for the stamp";
 
@@ -751,7 +766,7 @@ fn write_into(
         let img = fit_image(img);
         // The stamp goes on the picture as it is sized, before it is encoded, so the file carries
         // it whatever the encoding makes of it afterwards.
-        let img = if stamp { mythicshot_editor::stamp::stamped(&img).map_err(|_| NOT_STAMPABLE.to_string())? } else { img };
+        let img = if stamp { stamp_step(&img).map_err(|_| NOT_STAMPABLE.to_string())? } else { img };
         let (bytes, ext, img, smaller) = encode_within(img, MAX_STEP_BYTES)?;
         squeezed += usize::from(smaller);
         let name = format!("step-{:03}.{ext}", i + 1);

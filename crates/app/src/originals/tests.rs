@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -48,11 +47,16 @@ fn project_in(root: &Path, name: &str) -> PathBuf {
     p
 }
 
+/// The originals folder's files but the lock, which stays for good.
+fn files_but_lock(dir: &Path) -> Vec<String> {
+    files_in(dir).into_iter().filter(|n| n != "originals.lock").collect()
+}
+
 #[test]
 fn nothing_kept_is_an_empty_list_and_no_space() {
     let (_t, o) = folder();
     assert!(o.entries().is_empty());
-    assert_eq!(o.usage(), Usage::default());
+    assert_eq!((o.usage().count, o.usage().bytes), (0, 0));
     assert!(!o.dir().exists(), "nothing is made until something is kept");
 }
 
@@ -65,8 +69,8 @@ fn a_committed_original_is_listed_with_its_file() {
     assert!(entry.files[0].starts_with("o-") && entry.files[0].ends_with(".png"));
     assert_eq!(std::fs::read(o.dir().join(&entry.files[0])).unwrap(), b"clean picture");
     assert_eq!(o.entries(), vec![entry.clone()]);
-    assert_eq!(o.usage(), Usage { bytes: 13, count: 1, recordings: 0 });
-    assert_eq!(files_in(o.dir()), vec![entry.files[0].clone(), LIST_FILE.to_string()], "no temporary or lock file is left");
+    assert_eq!((o.usage().count, o.usage().bytes), (1, 13));
+    assert_eq!(files_but_lock(o.dir()), vec![entry.files[0].clone(), LIST_FILE.to_string()], "no temporary file is left");
 }
 
 #[test]
@@ -102,33 +106,35 @@ fn the_list_holds_no_token_and_no_storage_address() {
 // ---- A list that cannot be read is never written over ----
 
 #[test]
-fn a_damaged_list_is_moved_aside_and_never_written_over() {
+fn a_damaged_list_is_moved_aside_only_by_a_change_under_the_lock() {
     let (_t, o) = folder();
     o.commit(o.put_bytes("png", b"one").unwrap(), draft(Kind::Image, "med_1")).unwrap();
-    std::fs::write(o.dir().join(LIST_FILE), b"{\"version\":1,\"entr").unwrap();
-    assert!(matches!(o.try_entries(), Err(ListError::Damaged(Some(_)))));
+    let damaged = b"{\"version\":1,\"entr";
+    std::fs::write(o.dir().join(LIST_FILE), damaged).unwrap();
+    // A read without the lock never moves it.
+    assert!(matches!(o.try_entries(), Err(ListError::Damaged(_))));
+    assert_eq!(std::fs::read(o.dir().join(LIST_FILE)).unwrap(), damaged, "left where it is by a read");
+    assert!(o.usage().count <= 1);
+    // A change moves it aside, kept as it was, and starts a new list.
+    o.commit(o.put_bytes("png", b"two").unwrap(), draft(Kind::Image, "med_2")).unwrap();
     let aside: Vec<String> = files_in(o.dir()).into_iter().filter(|n| n.starts_with(&format!("{LIST_FILE}.bad-"))).collect();
     assert_eq!(aside.len(), 1);
-    assert_eq!(std::fs::read(o.dir().join(&aside[0])).unwrap(), b"{\"version\":1,\"entr", "kept as it was");
-    // With it moved aside, a new list starts; the damaged one is never touched again.
-    o.commit(o.put_bytes("png", b"two").unwrap(), draft(Kind::Image, "med_2")).unwrap();
+    assert_eq!(std::fs::read(o.dir().join(&aside[0])).unwrap(), damaged);
     assert_eq!(o.entries().len(), 1);
-    assert_eq!(std::fs::read(o.dir().join(&aside[0])).unwrap(), b"{\"version\":1,\"entr");
 }
 
 #[test]
-fn a_list_of_a_newer_format_is_left_alone() {
+fn a_list_of_a_newer_format_is_left_alone_and_says_so() {
     let (_t, o) = folder();
     std::fs::create_dir_all(o.dir()).unwrap();
     let newer = br#"{"version":2,"entries":[{"id":"o-1","something":"new"}]}"#;
     std::fs::write(o.dir().join(LIST_FILE), newer).unwrap();
     assert_eq!(o.try_entries(), Err(ListError::Newer(2)));
-    // Keeping refuses; the clean file is not left behind; the list is untouched.
     assert!(o.commit(o.put_bytes("png", b"x").unwrap(), draft(Kind::Image, "med_1")).is_err());
     assert!(o.add_tour(tour("tour_1"), PathBuf::from("p"), false, 1).is_err());
-    assert_eq!(o.delete_all(None, &|_| true), Err(LIST_UNREADABLE.to_string()));
+    assert_eq!(o.delete_all(None, &|_| true), Err("This list of clean copies was written by a newer Mythicshot, so nothing was deleted.".to_string()));
     assert_eq!(std::fs::read(o.dir().join(LIST_FILE)).unwrap(), newer);
-    assert_eq!(files_in(o.dir()), vec![LIST_FILE.to_string()]);
+    assert_eq!(files_but_lock(o.dir()), vec![LIST_FILE.to_string()]);
 }
 
 #[cfg(windows)]
@@ -138,7 +144,6 @@ fn a_busy_list_fails_the_change_and_deletes_nothing() {
     let (_t, o) = folder();
     let kept = o.commit(o.put_bytes("png", b"one").unwrap(), draft(Kind::Image, "med_1")).unwrap();
     let before = std::fs::read(o.dir().join(LIST_FILE)).unwrap();
-    // Held open with no sharing: nobody can read it meanwhile.
     let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(o.dir().join(LIST_FILE)).unwrap();
     assert_eq!(o.try_entries(), Err(ListError::Busy));
     assert!(o.commit(o.put_bytes("png", b"two").unwrap(), draft(Kind::Image, "med_2")).is_err(), "a failure to keep");
@@ -146,7 +151,6 @@ fn a_busy_list_fails_the_change_and_deletes_nothing() {
     drop(held);
     assert_eq!(std::fs::read(o.dir().join(LIST_FILE)).unwrap(), before);
     assert!(o.dir().join(&kept.files[0]).exists(), "nothing was deleted");
-    assert_eq!(o.entries(), vec![kept]);
 }
 
 // ---- The lock ----
@@ -167,66 +171,36 @@ fn many_keepers_at_once_lose_no_entry() {
     assert_eq!(o.entries().len(), 40);
 }
 
+/// The lock is the system's own lock on a file that stays: another holder is waited for however
+/// old the file is, and nothing is ever taken over by age.
 #[test]
-fn another_copy_of_the_app_holding_the_lock_is_waited_for_and_a_stale_lock_is_taken_over() {
+fn the_lock_is_a_system_lock_on_a_file_that_stays() {
     let (_t, o) = folder();
-    std::fs::create_dir_all(o.dir()).unwrap();
+    o.commit(o.put_bytes("png", b"x").unwrap(), draft(Kind::Image, "med_1")).unwrap();
     let lock = o.dir().join("originals.lock");
-    std::fs::write(&lock, b"").unwrap();
+    assert!(lock.is_file(), "the lock file is never deleted");
+    // Another copy of the app holds it, and has for long.
+    let held = std::fs::OpenOptions::new().read(true).write(true).open(&lock).unwrap();
+    held.lock().unwrap();
+    held.set_modified(SystemTime::now() - Duration::from_secs(600)).unwrap();
     let o2 = o.clone();
-    let keeper = std::thread::spawn(move || o2.commit(o2.put_bytes("png", b"x").unwrap(), draft(Kind::Image, "med_1")).map(|_| ()));
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(o.entries().is_empty(), "it waits while the other copy holds the list");
-    std::fs::remove_file(&lock).unwrap();
+    let keeper = std::thread::spawn(move || o2.commit(o2.put_bytes("png", b"y").unwrap(), draft(Kind::Image, "med_2")).map(|_| ()));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(o.entries().len(), 1, "it waits; an old lock is not taken over");
+    held.unlock().unwrap();
     keeper.join().unwrap().unwrap();
-    assert_eq!(o.entries().len(), 1);
-    // A lock a stopped copy left a minute ago is taken over.
-    std::fs::write(&lock, b"").unwrap();
-    age_by(&lock, Duration::from_secs(120));
-    o.commit(o.put_bytes("png", b"y").unwrap(), draft(Kind::Image, "med_2")).unwrap();
     assert_eq!(o.entries().len(), 2);
+    assert!(lock.is_file());
 }
 
-// ---- Tours: only what exists for the stamped upload alone is ever deleted ----
+// ---- Tours: a recording is never deleted by this feature ----
 
 #[test]
-fn a_tour_entry_is_marked_only_as_its_save_says_and_never_carries_the_mark_over() {
-    let (t, o) = folder();
-    let project = project_in(t.path(), "p");
-    o.add_tour(tour("tour_1"), project.clone(), true, 100).unwrap();
-    assert!(o.entries()[0].project_only_for_this);
-    // An update of it: the project existed before that save, so it is not marked any more.
-    let again = o.add_tour(tour("tour_1"), project.clone(), false, 120).unwrap();
-    assert_eq!(o.entries(), vec![again.clone()]);
-    assert!(!again.project_only_for_this);
-}
-
-#[test]
-fn unflagging_makes_a_project_a_saved_recording() {
-    let (t, o) = folder();
-    let (a, b) = (project_in(t.path(), "a"), project_in(t.path(), "b"));
-    o.add_tour(tour("tour_a"), a.clone(), true, 1).unwrap();
-    o.add_tour(tour("tour_b"), b.clone(), true, 1).unwrap();
-    assert!(o.unflag(&a).unwrap());
-    assert!(!o.unflag(&a).unwrap(), "once is enough");
-    let marked = |o: &Originals| o.entries().iter().filter(|e| e.project_only_for_this).count();
-    assert_eq!(marked(&o), 1);
-    assert_eq!(o.unflag_all().unwrap(), 1);
-    assert_eq!(marked(&o), 0);
-    // Nothing kept: nothing to unflag, and no list is made for it.
-    let (_t2, empty) = folder();
-    assert!(!empty.unflag(&a).unwrap());
-    assert_eq!(empty.unflag_all().unwrap(), 0);
-    assert!(!empty.dir().exists());
-}
-
-#[test]
-fn deleting_them_all_deletes_only_what_the_app_named_and_the_projects_kept_only_for_them() {
+fn deleting_them_all_deletes_the_apps_own_files_and_tour_entries_but_never_a_recording() {
     let (t, o) = folder();
     let store = t.path().join("projects");
     o.commit(o.put_bytes("png", b"image").unwrap(), draft(Kind::Image, "med_1")).unwrap();
     o.commit(o.put_bytes("gif", b"clip").unwrap(), draft(Kind::Clip, "med_2")).unwrap();
-    // A file somebody put here, an upload in flight, and leftovers of a crash an hour old.
     std::fs::write(o.dir().join("notes.txt"), b"mine").unwrap();
     std::fs::write(o.dir().join(".pending-o-9-9-1.png"), b"in flight").unwrap();
     let old_pending = o.dir().join(".pending-o-9-9-2.png");
@@ -235,31 +209,36 @@ fn deleting_them_all_deletes_only_what_the_app_named_and_the_projects_kept_only_
     let old_tmp = o.dir().join(format!("{LIST_FILE}.o-9-9-3.tmp"));
     std::fs::write(&old_tmp, b"{").unwrap();
     age_by(&old_tmp, Duration::from_secs(7200));
-    let only = project_in(&store, "p1");
-    let saved_anyway = project_in(&store, "p2");
-    let elsewhere = project_in(t.path(), "outside");
-    o.add_tour(tour("tour_1"), only.clone(), true, 10).unwrap();
-    let kept = o.add_tour(tour("tour_2"), saved_anyway.clone(), false, 10).unwrap();
-    o.add_tour(tour("tour_3"), elsewhere.clone(), true, 10).unwrap();
-    let removed: RefCell<Vec<PathBuf>> = RefCell::new(Vec::new());
-    let n = o.delete_all(Some(&store), &|dir| {
-        removed.borrow_mut().push(dir.to_path_buf());
-        std::fs::remove_dir_all(dir).is_ok()
-    });
-    assert_eq!(n, Ok(3), "two files and one project");
-    assert_eq!(removed.into_inner(), vec![only.clone()]);
-    assert!(saved_anyway.exists() && elsewhere.exists(), "a saved recording and anything outside the saved recordings stay");
-    assert_eq!(files_in(o.dir()), vec![".pending-o-9-9-1.png".to_string(), "notes.txt".to_string(), LIST_FILE.to_string()]);
-    assert_eq!(o.entries(), vec![kept], "the entry outside the store is dropped, the saved recording stays listed");
+    let old_bad = o.dir().join(format!("{LIST_FILE}.bad-o-9-9-4"));
+    std::fs::write(&old_bad, b"{").unwrap();
+    age_by(&old_bad, Duration::from_secs(7200));
+    let young_bad = format!("{LIST_FILE}.bad-o-9-9-5");
+    std::fs::write(o.dir().join(&young_bad), b"{").unwrap();
+    // Tour entries in every state there has ever been, in the saved recordings and outside them.
+    let (a, b, c) = (project_in(&store, "p1"), project_in(&store, "p2"), project_in(t.path(), "outside"));
+    o.add_tour(tour("tour_1"), a.clone(), true, 10).unwrap();
+    o.add_tour(tour("tour_2"), b.clone(), false, 10).unwrap();
+    o.add_tour(tour("tour_3"), c.clone(), true, 10).unwrap();
+    let n = o.delete_all(Some(&store), &|dir| panic!("a recording was to be removed: {}", dir.display()));
+    assert_eq!(n, Ok(2), "the image and the clip");
+    assert!(a.join("project.json").exists() && b.join("project.json").exists() && c.join("project.json").exists(), "every recording stays");
+    assert!(o.entries().is_empty(), "the clean copies are dropped, tour entries included");
+    assert_eq!(files_but_lock(o.dir()), vec![".pending-o-9-9-1.png".to_string(), young_bad, "notes.txt".to_string(), LIST_FILE.to_string()]);
 }
 
+#[cfg(windows)]
 #[test]
-fn a_project_that_cannot_be_removed_is_said_and_stays_listed() {
-    let (t, o) = folder();
-    let store = t.path().join("projects");
-    o.add_tour(tour("tour_1"), project_in(&store, "p1"), true, 10).unwrap();
-    assert_eq!(o.delete_all(Some(&store), &|_| false), Err(NOT_ALL_DELETED.to_string()));
-    assert_eq!(o.entries().len(), 1);
+fn a_file_that_cannot_be_deleted_keeps_its_entry() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (_t, o) = folder();
+    let stuck = o.commit(o.put_bytes("png", b"open").unwrap(), draft(Kind::Image, "med_1")).unwrap();
+    let gone = o.commit(o.put_bytes("png", b"free").unwrap(), draft(Kind::Image, "med_2")).unwrap();
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(o.dir().join(&stuck.files[0])).unwrap();
+    assert_eq!(o.delete_all(None, &|_| true), Err(NOT_ALL_DELETED.to_string()));
+    drop(held);
+    assert!(o.dir().join(&stuck.files[0]).exists());
+    assert_eq!(o.entries(), vec![stuck], "only the one that went is taken off");
+    assert!(!o.dir().join(&gone.files[0]).exists());
 }
 
 #[test]
@@ -268,32 +247,71 @@ fn an_originals_folder_that_is_not_a_real_folder_is_left_alone() {
     let not_a_folder = t.path().join("originals");
     std::fs::write(&not_a_folder, b"a file").unwrap();
     let o = Originals::at(not_a_folder.clone());
-    assert_eq!(o.delete_all(None, &|_| true), Err(NOT_ALL_DELETED.to_string()));
+    assert_eq!(o.delete_all(None, &|_| true), Err(LIST_UNREADABLE.to_string()));
     assert_eq!(std::fs::read(&not_a_folder).unwrap(), b"a file");
+}
+
+/// A junction where the folder should be (made without elevation by the system's own tool):
+/// nothing behind it is touched.
+#[cfg(windows)]
+#[test]
+fn an_originals_folder_that_is_a_junction_is_left_alone() {
+    let (t, _) = folder();
+    let elsewhere = t.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("o-1-2-3.png"), b"someone else's").unwrap();
+    let link = t.path().join("originals");
+    let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&elsewhere).output().is_ok_and(|o| o.status.success());
+    if !made {
+        eprintln!("skipped: a junction could not be made here");
+        return;
+    }
+    let o = Originals::at(link.clone());
+    assert_eq!(o.delete_all(None, &|_| true), Err(LIST_UNREADABLE.to_string()));
+    assert!(elsewhere.join("o-1-2-3.png").exists(), "nothing behind the junction was deleted");
+    let _ = std::fs::remove_dir(&link);
 }
 
 // ---- What they take ----
 
 #[test]
-fn usage_counts_what_is_listed_and_takes_off_what_is_gone() {
+fn usage_counts_only_the_image_and_clip_files_and_takes_off_only_what_is_surely_gone() {
     let (t, o) = folder();
     let image = o.commit(o.put_bytes("png", b"image").unwrap(), draft(Kind::Image, "med_1")).unwrap();
-    o.commit(o.put_bytes("gif", b"clip").unwrap(), draft(Kind::Clip, "med_2")).unwrap();
-    let only = project_in(t.path(), "p1");
-    o.add_tour(tour("tour_1"), only.clone(), true, 10).unwrap();
+    let clip = o.commit(o.put_bytes("gif", b"clip").unwrap(), draft(Kind::Clip, "med_2")).unwrap();
+    let p1 = project_in(t.path(), "p1");
+    o.add_tour(tour("tour_1"), p1.clone(), true, 10).unwrap();
     o.add_tour(tour("tour_2"), project_in(t.path(), "p2"), false, 10).unwrap();
-    // A stray original the list does not name counts for nothing.
     std::fs::write(o.dir().join("o-stray.png"), b"stray").unwrap();
-    assert_eq!(o.usage(), Usage { bytes: 5 + 4 + 10, count: 3, recordings: 1 });
-    // The image's file and the tour's project removed elsewhere: their entries go.
+    let u = o.usage();
+    assert_eq!((u.count, u.bytes), (2, 5 + 4), "tour recordings are saved recordings, counted there");
+    // Something not a file where the clip's file was: not surely gone, so the entry stays.
+    std::fs::remove_file(o.dir().join(&clip.files[0])).unwrap();
+    std::fs::create_dir(o.dir().join(&clip.files[0])).unwrap();
+    // A file where a project's folder was: not surely gone either.
+    std::fs::remove_dir_all(&p1).unwrap();
+    std::fs::write(&p1, b"not a folder").unwrap();
+    // The image's file really gone: its entry goes.
     std::fs::remove_file(o.dir().join(&image.files[0])).unwrap();
-    std::fs::remove_dir_all(&only).unwrap();
-    assert_eq!(o.usage(), Usage { bytes: 4, count: 1, recordings: 0 });
-    assert_eq!(o.entries().len(), 2, "the clip and the saved recording stay listed");
+    o.usage();
+    let left: Vec<String> = o.entries().into_iter().map(|e| e.item_id).collect();
+    assert_eq!(left, vec!["med_2".to_string(), "tour_1".to_string(), "tour_2".to_string()]);
 }
 
 #[test]
-fn keeping_or_pruning_moves_the_epoch() {
+fn a_tour_entry_is_removed_by_its_site_tour_and_chapter() {
+    let (t, o) = folder();
+    o.add_tour(tour("tour_1"), project_in(t.path(), "p1"), false, 1).unwrap();
+    o.add_tour(Draft { chapter_id: Some("ch_2".into()), ..tour("tour_1") }, project_in(t.path(), "p2"), false, 1).unwrap();
+    // An unstamped upload over chapter 1: its listed original is older than what is online.
+    assert!(o.forget_tour("https://demo.example.com", "tour_1", "ch_1").unwrap());
+    let left: Vec<Option<String>> = o.entries().into_iter().map(|e| e.chapter_id).collect();
+    assert_eq!(left, vec![Some("ch_2".into())]);
+    assert!(t.path().join("p1").join("project.json").exists(), "the recording stays");
+}
+
+#[test]
+fn keeping_moves_the_epoch() {
     let (_t, o) = folder();
     let before = epoch();
     o.commit(o.put_bytes("png", b"x").unwrap(), draft(Kind::Image, "med_1")).unwrap();

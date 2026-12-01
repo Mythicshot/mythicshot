@@ -301,10 +301,10 @@ mod tests {
     }
 
     #[test]
-    fn the_question_counts_the_recordings_that_go_with_them() {
-        assert_eq!(question(0), QUESTION);
-        assert_eq!(question(1), format!("{QUESTION} 1 tour recording kept only for this is deleted too."));
-        assert_eq!(question(3), format!("{QUESTION} 3 tour recordings kept only for this are deleted too."));
+    fn the_question_names_no_recordings_since_none_is_ever_deleted() {
+        for n in [0, 1, 3] {
+            assert_eq!(question(n), QUESTION);
+        }
         // Never "0 clean copies take" anything.
         assert_eq!(size_line(Usage { bytes: 500, count: 0, recordings: 0 }), NONE_KEPT);
     }
@@ -340,7 +340,7 @@ mod tests {
         }
         c.ask();
         let page = drawn(&mut c);
-        assert!(page.contains("1 tour recording kept only for this is deleted too."), "{page}");
+        assert!(page.contains(QUESTION) && !page.contains("deleted too"), "{page}");
         assert!(page.contains(KEEP_THEM));
         // Nothing kept: nothing drawn.
         let mut none = CleanCopies::at(None);

@@ -1,7 +1,7 @@
 //! A stamped tour against a stand-in that holds pictures as the real site does: a replace reuses
 //! the stored pictures whose SHA-256 it names, and only when its `stamped` equals the chapter's
 //! stored mark (platform 0.1.102, src/uploads.ts). The account answer says `stamp_uploads` as the
-//! test sets it, and the create stores the mark only while the workspace is on its trial.
+//! test sets it (or fails), and the create stores the mark only while the workspace is on its trial.
 //! Every test keeps its clean originals and saved recordings in a folder of its own.
 
 use super::*;
@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::sync::Mutex;
 
 const UPLOAD: &str = "up_0123456789abcdef01234567";
+const ME: &str = "GET /api/v1/me";
 
 /// What the stand-in holds of the one chapter, and how it answers.
 struct Held {
@@ -17,8 +18,8 @@ struct Held {
     stamped: bool,
     pending_stamped: bool,
     pending: Vec<Option<String>>,
-    /// `GET /api/v1/me`'s `stamp_uploads`.
-    trial_now: bool,
+    /// `GET /api/v1/me`'s `stamp_uploads`; None answers 500.
+    trial_now: Option<bool>,
     /// The create stores the mark (the workspace is on its trial at that moment).
     stores: bool,
 }
@@ -28,14 +29,17 @@ fn sha(bytes: &[u8]) -> String {
     sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn holding_site(trial_now: bool, stores: bool) -> (Stub, Arc<Mutex<Held>>) {
+fn holding_site_as(trial_now: Option<bool>, stores: bool) -> (Stub, Arc<Mutex<Held>>) {
     let held = Arc::new(Mutex::new(Held { steps: Vec::new(), stamped: false, pending_stamped: false, pending: Vec::new(), trial_now, stores }));
     let h = held.clone();
     let s = stub(move |req, seen| {
         let l = req.line.as_str();
         let mut held = h.lock().unwrap();
-        if l == "GET /api/v1/me" {
-            return reply(200, &json!({ "workspace": "W", "workspace_id": "ws_trial", "stamp_uploads": held.trial_now }).to_string());
+        if l == ME {
+            return match held.trial_now {
+                Some(t) => reply(200, &json!({ "workspace": "W", "workspace_id": "ws_trial", "stamp_uploads": t }).to_string()),
+                None => reply(500, r#"{"error":"internal"}"#),
+            };
         }
         if l == "POST /api/v1/uploads" {
             let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
@@ -76,6 +80,10 @@ fn holding_site(trial_now: bool, stores: bool) -> (Stub, Arc<Mutex<Held>>) {
     (s, held)
 }
 
+fn holding_site(trial_now: bool, stores: bool) -> (Stub, Arc<Mutex<Held>>) {
+    holding_site_as(Some(trial_now), stores)
+}
+
 /// A test's own folders: the clean originals and, beside them, the saved recordings.
 struct Place {
     tmp: tempfile::TempDir,
@@ -103,7 +111,7 @@ impl Place {
         st.originals = Some(self.originals());
         st
     }
-    /// "Delete clean copies", as Preferences does it, through the store's own removal.
+    /// "Delete clean copies", as Preferences does it, with the store's own removal at hand.
     fn delete_clean_copies(&self) -> Result<usize, String> {
         let store = self.store();
         self.originals().delete_all(Some(&self.projects()), &|dir| store.remove_project(dir).is_ok())
@@ -117,11 +125,16 @@ fn keep(place: &Place) -> Keeping {
     Keeping::In(place.store())
 }
 
-fn publish(s: &Stub, state: &PublishState, keeping: &Keeping) -> (PublishDone, publish_ui::StampNote, Vec<f32>) {
+fn try_publish(s: &Stub, state: &PublishState, keeping: &Keeping) -> (Result<PublishDone, String>, publish_ui::StampNote, Vec<f32>) {
     let run = Arc::new(Run::default());
     let seen = std::cell::RefCell::new(Vec::new());
-    let done = publish_job(state, TITLE, TOUR_TITLE, &s.base, || Ok(TOKEN.to_string()), &Target::New, false, keeping, &run, &|f| seen.borrow_mut().push(f)).unwrap();
+    let done = publish_job(state, TITLE, TOUR_TITLE, &s.base, || Ok(TOKEN.to_string()), &Target::New, false, keeping, &run, &|f| seen.borrow_mut().push(f));
     (done, run.stamp_note(), seen.into_inner())
+}
+
+fn publish(s: &Stub, state: &PublishState, keeping: &Keeping) -> (PublishDone, publish_ui::StampNote, Vec<f32>) {
+    let (done, note, progress) = try_publish(s, state, keeping);
+    (done.unwrap(), note, progress)
 }
 
 fn update(s: &Stub, state: &PublishState, keeping: &Keeping) -> (PublishDone, publish_ui::StampNote) {
@@ -142,88 +155,73 @@ fn step_bodies(s: &Stub) -> Vec<Vec<u8>> {
     s.requests().into_iter().filter(|r| r.line.starts_with(&format!("PUT /api/v1/uploads/{UPLOAD}/steps/"))).map(|r| r.body).collect()
 }
 
+fn result(done: PublishDone, note: publish_ui::StampNote) -> ResultDialog {
+    ResultDialog::new(TOUR_TITLE.into(), Before::new_tour(), done).with_stamp(note)
+}
+
 #[test]
-fn a_stamped_tour_with_keep_off_is_kept_only_for_this_said_so_and_its_unchanged_steps_are_held() {
+fn a_stamped_tour_with_keep_off_keeps_its_recording_as_a_saved_recording_and_says_where() {
     let place = Place::new();
     let (s, held) = holding_site(true, true);
     let first = place.state("rec", true);
     let (done, note, progress) = publish(&s, &first, &Keeping::Off);
     assert!(matches!(done.kept, Kept::Saved { .. }), "{:?}", done.kept);
-    assert_eq!(s.lines().first().map(String::as_str), Some("GET /api/v1/me"), "asked once more before the create");
+    assert_eq!(s.lines().first().map(String::as_str), Some(ME), "asked once more before the create");
     assert_eq!(creates(&s)[0]["stamped"], json!(true));
     assert!(held.lock().unwrap().stamped);
     assert!(progress.windows(2).all(|w| w[1] >= w[0]), "progress never goes back");
-    // Kept only for this, and the result says so once.
-    assert_eq!(note, publish_ui::StampNote { kept_for_stamp: true, clean_not_kept: false, unmarked: false });
+    assert!(note.kept_for_stamp);
+    assert_eq!(result(done, note).stamp_lines(), vec![publish_ui::KEPT_FOR_STAMP]);
+    assert_eq!(publish_ui::KEPT_FOR_STAMP, "The recording is kept on this computer so the tour can be replaced with a clean copy later. You can remove it under Preferences › Output.");
+    // A saved recording like any: shown and counted there, not among the clean copies.
     let dir = place.project_dir(&s);
+    assert!(place.store().list().iter().any(|p| p.dir == dir));
     let entry = place.originals().entries().into_iter().next().expect("listed");
-    assert_eq!((entry.kind, entry.chapter_id.as_deref(), entry.stored_stamped, entry.project_only_for_this), (OriginalKind::Tour, Some(CH), true, true));
+    assert_eq!((entry.kind, entry.chapter_id.as_deref(), entry.stored_stamped), (OriginalKind::Tour, Some(CH), true));
     assert_eq!(entry.project.as_deref(), Some(dir.as_path()));
-    let usage = place.originals().usage();
-    assert_eq!((usage.count, usage.recordings), (1, 1));
+    assert_eq!(place.originals().usage().count, 0, "the clean copies count only images and clips");
     // The same recording again: every step the same file, so all held, and none is sent.
     let sent_first = step_puts(&s);
     update(&s, &first, &Keeping::Off);
     assert_eq!(step_puts(&s), sent_first);
-    // That update found the project there: it is not kept only for this any more, and stays.
-    assert_eq!(place.delete_clean_copies(), Ok(0));
-    assert!(dir.exists());
 }
 
 #[test]
-fn delete_clean_copies_removes_a_recording_kept_only_for_its_stamped_upload() {
-    let place = Place::new();
-    let (s, _) = holding_site(true, true);
-    publish(&s, &place.state("rec", true), &Keeping::Off);
-    let dir = place.project_dir(&s);
-    assert_eq!(place.delete_clean_copies(), Ok(1));
-    assert!(!dir.exists());
-    assert!(place.originals().entries().is_empty());
+fn delete_clean_copies_never_removes_a_tour_recording() {
+    for keep_on in [false, true] {
+        let place = Place::new();
+        let (s, _) = holding_site(true, true);
+        let keeping = if keep_on { keep(&place) } else { Keeping::Off };
+        publish(&s, &place.state("rec", true), &keeping);
+        let dir = place.project_dir(&s);
+        let n = place.delete_clean_copies();
+        assert!(n.is_ok(), "{n:?}");
+        assert!(dir.join("project.json").exists(), "keep {keep_on}: the recording stays");
+        assert!(place.originals().entries().is_empty(), "keep {keep_on}: the clean copy entry goes");
+    }
 }
 
 #[test]
 fn a_recording_saved_on_purpose_survives_a_stamped_update_and_delete_clean_copies() {
     let place = Place::new();
     let (s, _) = holding_site(true, true);
-    // 1. Saved with "keep recordings" on.
     publish(&s, &place.state("rec", false), &keep(&place));
     let dir = place.project_dir(&s);
-    assert!(dir.join("project.json").exists());
-    // 2. The setting turned off, then 3. a stamped update on a trial.
-    let (_, note) = update(&s, &place.state("rec", true), &Keeping::Off);
-    assert!(!note.kept_for_stamp, "the recording was there before: not kept only for this");
-    let entry = place.originals().entries().into_iter().next().expect("listed as the clean original");
-    assert!(!entry.project_only_for_this);
-    // 4. Delete clean copies: the recording is still there.
-    assert_eq!(place.delete_clean_copies(), Ok(0));
+    update(&s, &place.state("rec", true), &Keeping::Off);
+    assert!(place.delete_clean_copies().is_ok());
     assert!(dir.join("project.json").exists());
     assert!(place.store().list().iter().any(|p| p.dir == dir));
 }
 
 #[test]
-fn keeping_a_flagged_recording_by_the_users_own_doing_takes_the_mark_off() {
-    // An upload of it with the setting on, unstamped.
+fn an_unstamped_upload_over_a_listed_chapter_takes_its_entry_off_and_keeps_the_recording() {
     let place = Place::new();
     let (s, _) = holding_site(true, true);
-    publish(&s, &place.state("rec", true), &Keeping::Off);
-    assert!(place.originals().entries()[0].project_only_for_this);
+    publish(&s, &place.state("rec", true), &keep(&place));
+    assert_eq!(place.originals().entries().len(), 1);
     update(&s, &place.state("rec", false), &keep(&place));
-    assert!(!place.originals().entries()[0].project_only_for_this);
-    assert_eq!(place.delete_clean_copies(), Ok(0));
-    assert!(place.project_dir(&s).exists());
-    // "Keep recordings" turned on while it is listed.
-    let place = Place::new();
-    let (s, _) = holding_site(true, true);
-    publish(&s, &place.state("rec", true), &Keeping::Off);
-    place.originals().unflag_all().unwrap();
-    assert_eq!(place.delete_clean_copies(), Ok(0));
-    assert!(place.project_dir(&s).exists());
-    // A stamped update with the setting on keeps it the user's too.
-    let place = Place::new();
-    let (s, _) = holding_site(true, true);
-    publish(&s, &place.state("rec", true), &Keeping::Off);
-    update(&s, &place.state("rec", true), &keep(&place));
-    assert!(!place.originals().entries()[0].project_only_for_this);
+    assert!(place.originals().entries().is_empty(), "the listed original would be older than what is online");
+    assert!(place.project_dir(&s).join("project.json").exists());
 }
 
 #[test]
@@ -231,51 +229,96 @@ fn a_project_removed_with_its_tour_leaves_the_list() {
     let place = Place::new();
     let (s, _) = holding_site(true, true);
     publish(&s, &place.state("rec", true), &Keeping::Off);
-    assert_eq!(place.originals().usage().count, 1);
-    // The tour deleted on the Tours page: its saved recordings go with it.
     place.store().remove_tour(&s.base, TOUR).unwrap();
-    assert_eq!(place.originals().usage(), crate::originals::Usage::default());
-    assert!(place.originals().entries().is_empty(), "the entry is taken off when its project is gone");
+    place.originals().usage();
+    assert!(place.originals().entries().is_empty(), "the entry is taken off when its project is surely gone");
 }
 
 #[test]
-fn a_workspace_that_upgraded_before_the_create_sends_the_clean_tour_unmarked() {
+fn without_the_windows_yes_no_account_question_is_asked() {
     let place = Place::new();
-    let (s, held) = holding_site(false, false);
-    let (done, note, progress) = publish(&s, &place.state("rec", true), &Keeping::Off);
+    let (s, _) = holding_site(true, true);
+    publish(&s, &place.state("rec", false), &Keeping::Off);
+    assert!(!s.lines().iter().any(|l| l == ME));
     assert!(creates(&s)[0].get("stamped").is_none());
-    assert!(!held.lock().unwrap().stamped);
-    assert!(matches!(done.kept, Kept::Off), "an unstamped upload with the setting off keeps nothing");
-    assert_eq!(note, publish_ui::StampNote::default());
-    assert!(progress.windows(2).all(|w| w[1] >= w[0]), "the clean bundle written again reports onward: {progress:?}");
-    // The steps that went are the clean ones: the same files an unstamped publish sends.
-    let (plain, _) = holding_site(false, false);
-    publish(&plain, &place.state("rec2", false), &Keeping::Off);
-    assert_eq!(step_bodies(&s), step_bodies(&plain));
 }
 
 #[test]
-fn the_upgrade_race_is_said_once_and_the_clean_copy_is_still_listed() {
+fn an_account_answer_that_fails_or_says_no_sends_the_clean_tour_unmarked() {
+    for (trial_now, why) in [(None, "a failure"), (Some(false), "an upgrade")] {
+        let place = Place::new();
+        let (s, held) = holding_site_as(trial_now, false);
+        let (done, note, progress) = publish(&s, &place.state("rec", true), &Keeping::Off);
+        assert!(creates(&s)[0].get("stamped").is_none(), "{why}");
+        assert!(!held.lock().unwrap().stamped);
+        assert!(matches!(done.kept, Kept::Off), "{why}: an unstamped upload with the setting off keeps nothing");
+        assert_eq!(note, publish_ui::StampNote::default());
+        assert!(progress.windows(2).all(|w| w[1] >= w[0]), "{why}: onward: {progress:?}");
+        let (plain, _) = holding_site(false, false);
+        publish(&plain, &place.state("rec2", false), &Keeping::Off);
+        assert_eq!(step_bodies(&s), step_bodies(&plain), "{why}: the clean steps went");
+        assert!(place.originals().entries().is_empty());
+    }
+}
+
+#[test]
+fn the_creates_hashes_are_of_the_files_sent_stamped_or_clean() {
+    // Stamped: a clean chapter first, then the stamped update; the marks differ, so every step goes.
+    let place = Place::new();
+    let (s, _) = holding_site(true, true);
+    publish(&s, &place.state("rec", false), &keep(&place));
+    let before = step_puts(&s);
+    update(&s, &place.state("rec", true), &keep(&place));
+    let sent: Vec<String> = step_bodies(&s)[before..].iter().map(|b| sha(b)).collect();
+    let declared: Vec<String> = creates(&s)[1]["sha256"].as_array().unwrap().iter().map(|h| h.as_str().unwrap().to_string()).collect();
+    assert_eq!(creates(&s)[1]["stamped"], json!(true));
+    assert_eq!(declared, sent);
+    // Clean after a no: a stamped chapter first, then an update whose account answer says no.
+    let place = Place::new();
+    let (s, held) = holding_site(true, true);
+    publish(&s, &place.state("rec", true), &keep(&place));
+    held.lock().unwrap().trial_now = Some(false);
+    let before = step_puts(&s);
+    update(&s, &place.state("rec", true), &keep(&place));
+    let sent: Vec<String> = step_bodies(&s)[before..].iter().map(|b| sha(b)).collect();
+    let declared: Vec<String> = creates(&s)[1]["sha256"].as_array().unwrap().iter().map(|h| h.as_str().unwrap().to_string()).collect();
+    assert!(creates(&s)[1].get("stamped").is_none());
+    assert_eq!(declared, sent);
+}
+
+#[test]
+fn the_upgrade_race_is_said_only_when_the_clean_copy_was_kept() {
     let place = Place::new();
     let (s, _) = holding_site(true, false);
     let (done, note, _) = publish(&s, &place.state("rec", true), &keep(&place));
-    assert!(note.unmarked && !note.clean_not_kept);
-    let entry = place.originals().entries().into_iter().next().expect("still listed");
-    assert!(!entry.stored_stamped);
-    let screen = ResultDialog::new(TOUR_TITLE.into(), Before::new_tour(), done).with_stamp(note);
-    assert_eq!(screen.stamp_lines(), vec![publish_ui::STAMPED_UNMARKED]);
+    assert!(!place.originals().entries()[0].stored_stamped, "still listed");
+    assert_eq!(result(done, note).stamp_lines(), vec![publish_ui::STAMPED_UNMARKED]);
+    // Not kept: only the line that says so.
+    let place = Place::new();
+    let (s, _) = holding_site(true, false);
+    let (done, note, _) = publish(&s, &place.state("rec", true), &Keeping::NoFolder);
+    assert_eq!(result(done, note).stamp_lines(), vec![publish_ui::CLEAN_NOT_KEPT]);
 }
 
 #[test]
 fn a_clean_copy_that_cannot_be_kept_is_said_once_instead_of_the_settings_message() {
-    // No folder for saved recordings: the stamped tour's project cannot be kept.
     let place = Place::new();
     let (s, _) = holding_site(true, true);
     let (done, note, _) = publish(&s, &place.state("rec", true), &Keeping::NoFolder);
     assert!(matches!(done.kept, Kept::Failed(_)));
-    assert!(note.clean_not_kept);
-    let screen = ResultDialog::new(TOUR_TITLE.into(), Before::new_tour(), done).with_stamp(note);
-    assert_eq!(screen.stamp_lines(), vec![publish_ui::CLEAN_NOT_KEPT]);
+    assert_eq!(result(done, note).stamp_lines(), vec![publish_ui::CLEAN_NOT_KEPT]);
+}
+
+#[test]
+fn a_stamp_that_cannot_be_drawn_for_another_reason_fails_the_publish_with_nothing_sent() {
+    let place = Place::new();
+    let (s, _) = holding_site(true, true);
+    crate::tour::STAMP_BREAKS.with(|b| b.set(true));
+    let (done, _, _) = try_publish(&s, &place.state("rec", true), &keep(&place));
+    crate::tour::STAMP_BREAKS.with(|b| b.set(false));
+    assert!(done.is_err(), "{done:?}");
+    assert!(creates(&s).is_empty(), "nothing was created");
+    assert!(place.originals().entries().is_empty());
 }
 
 #[test]
@@ -297,7 +340,6 @@ fn the_saved_project_is_the_same_with_stamping_on_and_off() {
             let rel = e.strip_prefix(dir).unwrap().to_string_lossy().into_owned();
             let bytes = std::fs::read(&e).unwrap();
             let hash = if rel == "project.json" {
-                // When it was saved differs, and nothing else.
                 let mut v: Value = serde_json::from_slice(&bytes).unwrap();
                 v.as_object_mut().unwrap().remove("saved_at");
                 sha(v.to_string().as_bytes())
