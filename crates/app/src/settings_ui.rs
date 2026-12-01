@@ -89,6 +89,8 @@ pub struct SettingsState {
     pub listening: Option<Bind>,
     /// What the Output tab knows about the saved recordings.
     pub saved: SavedRecordings,
+    /// What the Output tab knows about the clean copies of stamped uploads.
+    pub clean: clean::CleanCopies,
     /// Bring the Updates section's status line and Check now into view the next time General is
     /// drawn (Help › Check for updates); once.
     pub reveal_updates: bool,
@@ -130,13 +132,15 @@ pub struct View<'a> {
 
 /// Draw the page: the three tabs in a row, and the selected one under them.
 pub fn ui(ui: &mut egui::Ui, state: &mut SettingsState, view: View<'_>) -> Vec<UiAction> {
-    let (lister, remover) = (ui.ctx().clone(), ui.ctx().clone());
+    let (lister, remover, reader, deleter) = (ui.ctx().clone(), ui.ctx().clone(), ui.ctx().clone(), ui.ctx().clone());
     let hooks = Hooks {
         open_folder: &mut |folder| crate::platform::open_folder(folder),
         ffmpeg: project::ffmpeg_state(),
         epoch: project::epoch(),
         list: &mut |root| list_in_background(root, lister.clone()),
         remove: &mut |root, dir| remove_in_background(root, dir, remover.clone()),
+        read_clean: &mut |dir| clean::read_in_background(dir, reader.clone()),
+        delete_clean: &mut |dir| clean::delete_in_background(dir, deleter.clone()),
     };
     ui_with(ui, state, view, hooks)
 }
@@ -154,6 +158,10 @@ struct Hooks<'a> {
     list: &'a mut dyn FnMut(&Path) -> Receiver<Listed>,
     /// Remove, from the store in the first folder, the project in the second, off the UI thread.
     remove: &'a mut dyn FnMut(&Path, &Path) -> Receiver<Removal>,
+    /// Read what the clean copies in a folder take, off the UI thread.
+    read_clean: &'a mut dyn FnMut(&Path) -> Receiver<crate::originals::Usage>,
+    /// Delete every clean copy in a folder, off the UI thread.
+    delete_clean: &'a mut dyn FnMut(&Path) -> Receiver<clean::Deleted>,
 }
 
 /// What a removal answers: what the store did, or its reason for not doing it.
@@ -186,7 +194,7 @@ fn ui_with(ui: &mut egui::Ui, state: &mut SettingsState, view: View<'_>, mut hoo
     }
     match state.tab {
         Tab::General => general(ui, view, &mut state.reveal_updates, &mut out),
-        Tab::Output => output_tab(ui, view, &mut state.saved, &mut hooks, &mut out),
+        Tab::Output => output_tab(ui, view, &mut state.saved, &mut state.clean, &mut hooks, &mut out),
         Tab::Hotkeys => hotkeys_tab(ui, state, view, &mut out),
     }
     out
@@ -257,23 +265,25 @@ fn general_page(ui: &mut egui::Ui, view: View<'_>, out: &mut Vec<UiAction>) {
     }
 }
 
-fn output_tab(ui: &mut egui::Ui, view: View<'_>, saved: &mut SavedRecordings, hooks: &mut Hooks<'_>, out: &mut Vec<UiAction>) {
+fn output_tab(ui: &mut egui::Ui, view: View<'_>, saved: &mut SavedRecordings, clean: &mut clean::CleanCopies, hooks: &mut Hooks<'_>, out: &mut Vec<UiAction>) {
     // The tab is opened when it was not drawn in the pass before this one.
     let pass = ui.ctx().cumulative_pass_nr();
     let opened = saved.drawn_in.is_none_or(|last| pass > last + 1);
     saved.drawn_in = Some(pass);
     // Everything the disk is asked happens here, before anything is drawn, and on other threads.
     saved.refresh(hooks.epoch, opened, hooks.list);
+    // A project saved or removed, or an original kept or taken off the list, reads them again.
+    clean.refresh(hooks.epoch.wrapping_add(crate::originals::epoch()), opened, hooks.read_clean);
     saved.build(view.settings.store_recordings_as_video, hooks.ffmpeg, &chrono::Local::now());
     // The search for ffmpeg ends on another thread, which does not know this page: look again
     // shortly, so the line and the rows settle without the mouse being moved.
     if hooks.ffmpeg == FfmpegState::Checking && view.settings.store_recordings_as_video {
         ui.ctx().request_repaint_after(FFMPEG_LOOK_AGAIN);
     }
-    egui::ScrollArea::vertical().show(ui, |ui| output_page(ui, view, saved, hooks, out));
+    egui::ScrollArea::vertical().show(ui, |ui| output_page(ui, view, saved, clean, hooks, out));
 }
 
-fn output_page(ui: &mut egui::Ui, view: View<'_>, saved: &mut SavedRecordings, hooks: &mut Hooks<'_>, out: &mut Vec<UiAction>) {
+fn output_page(ui: &mut egui::Ui, view: View<'_>, saved: &mut SavedRecordings, clean: &mut clean::CleanCopies, hooks: &mut Hooks<'_>, out: &mut Vec<UiAction>) {
     let s = view.settings;
     let mut changed = false;
     ui.heading("Output");
@@ -428,6 +438,7 @@ fn output_page(ui: &mut egui::Ui, view: View<'_>, saved: &mut SavedRecordings, h
     under.min.x += ui.spacing().icon_width + ui.spacing().icon_spacing;
     ui.scope_builder(egui::UiBuilder::new().max_rect(under), |ui| changed |= saved_section(ui, s, saved, hooks));
     theme::block_gap(ui);
+    clean::section(ui, clean, hooks.delete_clean);
     if changed {
         out.push(UiAction::SettingsChanged);
     }
@@ -622,6 +633,8 @@ fn question(ui: &mut egui::Ui, row: &Row, reveal: bool) -> Option<bool> {
     }
     answer
 }
+
+mod clean;
 
 /// What the Output tab says where the tour site settings used to be.
 pub const TOUR_SITE_MOVED: &str = "Tour site settings are on the Workspace page.";
@@ -1361,7 +1374,7 @@ mod tests {
 
     impl Page {
         fn new(root: Option<PathBuf>) -> Page {
-            let state = SettingsState { tab: Tab::Output, listening: None, saved: SavedRecordings::at(root), reveal_updates: false };
+            let state = SettingsState { tab: Tab::Output, listening: None, saved: SavedRecordings::at(root), clean: clean::CleanCopies::at(None), reveal_updates: false };
             Page {
                 ctx: crate::theme::test_context(),
                 settings: Settings::default(),
@@ -1411,6 +1424,8 @@ mod tests {
                             None => remove_in_background(root, dir, ctx.clone()),
                         }
                     },
+                    read_clean: &mut |_| unreachable!("this page has no clean copies"),
+                    delete_clean: &mut |_| unreachable!("this page has no clean copies"),
                 };
                 actions.extend(ui_with(ui, &mut *state, view, hooks));
             });

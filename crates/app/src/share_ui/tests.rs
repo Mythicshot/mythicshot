@@ -181,7 +181,7 @@ fn the_bytes_sent_are_written_in_the_totals_unit_and_never_read_as_done_too_soon
 #[test]
 fn cancel_while_uploading_waits_for_the_clean_up_then_closes_with_a_sentence() {
     let mut d = image_form();
-    let (job, _tx) = held_job(Kind::Image, Ok(Shared { id: "x".into(), link: None, access: None }));
+    let (job, _tx) = held_job(Kind::Image, Ok(Shared { id: "x".into(), link: None, access: None, stamped: None, kept_clean: None }));
     let waiter = job.waiter();
     d.start(job);
     let (log, copy) = copier(true);
@@ -199,7 +199,7 @@ fn the_result_puts_the_link_on_the_clipboard_and_says_so_only_when_that_worked()
     let link = "https://img.example.com/i/abcdefghijklmnopqrst";
     for works in [true, false] {
         let mut d = image_form();
-        let (job, tx) = held_job(Kind::Image, Ok(Shared { id: "x".into(), link: Some(link.into()), access: None }));
+        let (job, tx) = held_job(Kind::Image, Ok(Shared { id: "x".into(), link: Some(link.into()), access: None, stamped: None, kept_clean: None }));
         d.start(job);
         tx.send(()).unwrap();
         let (log, copy) = copier(works);
@@ -227,7 +227,7 @@ fn the_result_puts_the_link_on_the_clipboard_and_says_so_only_when_that_worked()
 #[test]
 fn a_link_mythicshot_cannot_open_says_where_to_find_the_item() {
     let mut d = clip_form(MediaType::Mp4);
-    let (job, tx) = held_job(Kind::Clip, Ok(Shared { id: "x".into(), link: None, access: None }));
+    let (job, tx) = held_job(Kind::Clip, Ok(Shared { id: "x".into(), link: None, access: None, stamped: None, kept_clean: None }));
     d.start(job);
     tx.send(()).unwrap();
     let (log, copy) = copier(true);
@@ -289,9 +289,9 @@ fn refusals_are_shown_with_their_heading_sentence_and_note_and_close() {
 fn publish_runs_the_starter_once_with_the_cleaned_title_and_the_server() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let seen2 = seen.clone();
-    let starter: Starter = Box::new(move |server, title, _access| {
+    let starter: Starter = Box::new(move |server, title, _access, _| {
         seen2.lock().unwrap().push((server, title));
-        ShareJob::spawn(Kind::Image, |_| Ok(Shared { id: "x".into(), link: None, access: None }))
+        ShareJob::spawn(Kind::Image, |_| Ok(Shared { id: "x".into(), link: None, access: None, stamped: None, kept_clean: None }))
     });
     let mut d = ShareDialog::new(Kind::Image, SERVER.into(), "  Loot\twindow  ", String::new(), false, None, Some(starter));
     d.begin();
@@ -303,7 +303,7 @@ fn publish_runs_the_starter_once_with_the_cleaned_title_and_the_server() {
 #[test]
 fn closing_the_window_cancels_its_job() {
     let mut d = image_form();
-    let (job, _tx) = held_job(Kind::Image, Ok(Shared { id: "x".into(), link: None, access: None }));
+    let (job, _tx) = held_job(Kind::Image, Ok(Shared { id: "x".into(), link: None, access: None, stamped: None, kept_clean: None }));
     let waiter = job.waiter();
     d.start(job);
     drop(d);
@@ -345,7 +345,7 @@ fn a_whole_share_through_the_window_ends_with_the_link_copied() {
     let img = image::RgbaImage::from_pixel(64, 48, image::Rgba([200, 30, 30, 255]));
     let png = share::png_bytes(&img).unwrap();
     let base = s.base.clone();
-    let starter: Starter = Box::new(move |server, title, access| {
+    let starter: Starter = Box::new(move |server, title, access, _| {
         ShareJob::spawn(Kind::Image, move |r| {
             let item = Item { media: MediaType::Png, data: png, width: 64, height: 48, duration_ms: None, title, preview: share::preview_of(&img) };
             share::share(&server, TOKEN, &item, &access, |sent, total| r.uploading(sent, total))
@@ -502,7 +502,7 @@ fn a_commit_that_lands_after_cancel_shows_the_link_but_leaves_the_clipboard_alon
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     d.start(ShareJob::spawn(Kind::Image, move |_| {
         let _ = rx.recv_timeout(Duration::from_secs(5));
-        Ok(Shared { id: "x".into(), link: Some(link.into()), access: None })
+        Ok(Shared { id: "x".into(), link: Some(link.into()), access: None, stamped: None, kept_clean: None })
     }));
     let (log, copy) = copier(true);
     d.press(Button::Cancel, &mut |t| copy(&log, t));
@@ -579,7 +579,7 @@ fn online_offers_copy_link_then_open_in_browser_then_done_for_every_kind() {
 fn the_copy_after_publishing_shows_copied_for_two_seconds_then_copy_link_again() {
     for (kind, form) in every_kind() {
         let (mut d, now) = clocked(form);
-        let (job, tx) = held_job(kind, Ok(Shared { id: "x".into(), link: Some(LINK.into()), access: None }));
+        let (job, tx) = held_job(kind, Ok(Shared { id: "x".into(), link: Some(LINK.into()), access: None, stamped: None, kept_clean: None }));
         d.start(job);
         tx.send(()).unwrap();
         let (log, copy) = copier(true);
@@ -620,7 +620,7 @@ fn a_copy_that_fails_keeps_copy_link_and_the_could_not_copy_line() {
     for (kind, form) in every_kind() {
         // The copy after publishing failed: no "Copied", and no sentence, as before.
         let (mut d, now) = clocked(form);
-        let (job, tx) = held_job(kind, Ok(Shared { id: "x".into(), link: Some(LINK.into()), access: None }));
+        let (job, tx) = held_job(kind, Ok(Shared { id: "x".into(), link: Some(LINK.into()), access: None, stamped: None, kept_clean: None }));
         d.start(job);
         tx.send(()).unwrap();
         let (log, broken) = copier(false);
@@ -1014,7 +1014,7 @@ fn ctrl_c_on_the_focused_link_field_copies_the_whole_link_never_the_part_that_sh
 fn the_frame_that_sees_the_upload_end_draws_the_link_at_once() {
     let ctx = crate::theme::test_context();
     let (mut d, _now) = clocked(image_form());
-    let (job, tx) = held_job(Kind::Image, Ok(Shared { id: "x".into(), link: Some(LINK.into()), access: None }));
+    let (job, tx) = held_job(Kind::Image, Ok(Shared { id: "x".into(), link: Some(LINK.into()), access: None, stamped: None, kept_clean: None }));
     let waiter = job.waiter();
     d.start(job);
     let out = draw(&ctx, &mut d);
@@ -1124,9 +1124,9 @@ fn a_site_too_old_or_not_telling_offers_only_anyone_and_says_why() {
 fn publish_hands_who_can_view_to_the_job_and_nothing_is_remembered() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let seen2 = seen.clone();
-    let starter: Starter = Box::new(move |_, _, access| {
+    let starter: Starter = Box::new(move |_, _, access, _| {
         seen2.lock().unwrap().push(access);
-        ShareJob::spawn(Kind::Image, |_| Ok(Shared { id: "x".into(), link: None, access: None }))
+        ShareJob::spawn(Kind::Image, |_| Ok(Shared { id: "x".into(), link: None, access: None, stamped: None, kept_clean: None }))
     });
     let mut d = ShareDialog::new(Kind::Image, SERVER.into(), "t", String::new(), false, None, Some(starter));
     d.set_site_version(Some("0.1.51"));
@@ -1150,7 +1150,7 @@ fn online_says_who_can_open_it_under_the_link_and_a_public_item_is_as_before() {
         (None, None),
     ] {
         let mut d = image_form();
-        let (job, tx) = held_job(Kind::Image, Ok(Shared { id: "x".into(), link: Some(link.clone()), access: granted }));
+        let (job, tx) = held_job(Kind::Image, Ok(Shared { id: "x".into(), link: Some(link.clone()), access: granted, stamped: None, kept_clean: None }));
         d.start(job);
         tx.send(()).unwrap();
         settle(&mut d, &mut |_| true);
@@ -1264,3 +1264,6 @@ fn every_label_fits_its_button_in_the_interface_font() {
         assert!(checked >= 1, "the buttons were checked: {checked}");
     }
 }
+
+#[path = "stamp_tests.rs"]
+mod stamp_tests;

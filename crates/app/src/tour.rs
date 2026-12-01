@@ -417,6 +417,62 @@ pub fn write_tour(
     progress: impl FnMut(f32) -> bool,
     page: Page<'_>,
 ) -> Result<TourSummary, String> {
+    write_tour_as(rec, items, events, edit, title, dir, frame, progress, page, false)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test makes drawing the stamp fail on this thread for another reason than a picture too small.
+    pub(crate) static STAMP_BREAKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The stamp drawn on a step picture.
+fn stamp_step(img: &RgbaImage) -> Result<RgbaImage, mythicshot_editor::stamp::NotStamped> {
+    #[cfg(test)]
+    if STAMP_BREAKS.with(std::cell::Cell::get) {
+        return Err(mythicshot_editor::stamp::NotStamped::TooLarge { width: img.width(), height: img.height() });
+    }
+    mythicshot_editor::stamp::stamped(img)
+}
+
+/// A step picture too small to carry the stamp: the stamped bundle is given up for a clean one.
+const NOT_STAMPABLE: &str = "a step picture is too small for the stamp";
+
+/// [`write_bundle`] with the Mythicshot stamp drawn into every step picture, for the upload of a
+/// workspace whose uploads carry it. The stamp goes on after the picture is sized and before it is
+/// encoded, the same way every time, so the same recording gives the same files on this machine
+/// (an update finds its unchanged steps held). When any step is too small to carry the stamp, none
+/// does: the bundle is written again without it, and the answer says false.
+#[allow(clippy::too_many_arguments)]
+pub fn write_bundle_stamped(
+    rec: &Recording,
+    items: &[Item],
+    events: &[InputEvent],
+    edit: &Edit,
+    title: &str,
+    dir: &Path,
+    mut frame: impl FnMut(usize) -> Result<RgbaImage, String>,
+    mut progress: impl FnMut(f32) -> bool,
+) -> Result<(TourSummary, bool), String> {
+    match write_tour_as(rec, items, events, edit, title, dir, &mut frame, &mut progress, Page::Preview, true) {
+        Err(e) if e == NOT_STAMPABLE => write_tour_as(rec, items, events, edit, title, dir, frame, progress, Page::Preview, false).map(|s| (s, false)),
+        other => other.map(|s| (s, true)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_tour_as(
+    rec: &Recording,
+    items: &[Item],
+    events: &[InputEvent],
+    edit: &Edit,
+    title: &str,
+    dir: &Path,
+    frame: impl FnMut(usize) -> Result<RgbaImage, String>,
+    progress: impl FnMut(f32) -> bool,
+    page: Page<'_>,
+    stamp: bool,
+) -> Result<TourSummary, String> {
     let plan = plan_steps(rec, edit, events)?;
     if dir.symlink_metadata().is_ok() {
         return Err(format!("{} already exists", dir.display()));
@@ -427,7 +483,7 @@ pub fn write_tour(
     std::fs::create_dir(dir).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AlreadyExists { format!("{} already exists", dir.display()) } else { format!("Could not create {}: {e}", dir.display()) }
     })?;
-    match write_into(rec, items, events, edit, prepared, &mut FolderSink { dir, page, thumb: false }, frame, progress) {
+    match write_into(rec, items, events, edit, prepared, &mut FolderSink { dir, page, thumb: false }, frame, progress, stamp) {
         Ok((steps, bytes, squeezed)) => Ok(TourSummary { path: dir.to_path_buf(), steps, bytes, squeezed }),
         Err(e) => match std::fs::remove_dir_all(dir) {
             Ok(()) => Err(e),
@@ -495,7 +551,7 @@ fn write_single_file_within(
     let tmp = tempfile::Builder::new().prefix(".mythicshot-tour-").suffix(".tmp").tempfile_in(parent).map_err(|e| format!("Could not write {shown}: {e}"))?;
     let (steps, squeezed) = {
         let mut sink = PageSink { out: Capped { inner: std::io::BufWriter::new(tmp.as_file()), written: 0, cap }, images: 0 };
-        let (steps, _, squeezed) = write_into(rec, items, events, edit, prepared, &mut sink, frame, progress)?;
+        let (steps, _, squeezed) = write_into(rec, items, events, edit, prepared, &mut sink, frame, progress, false)?;
         if sink.out.written > cap {
             return Err(too_big(sink.out.written, cap));
         }
@@ -688,6 +744,7 @@ fn write_into(
     sink: &mut impl Sink,
     mut frame: impl FnMut(usize) -> Result<RgbaImage, String>,
     mut progress: impl FnMut(f32) -> bool,
+    stamp: bool,
 ) -> Result<(usize, u64, usize), String> {
     let Prepared { plan, draft: mut manifest, logo } = prepared;
     // Same crop and annotations as every export, but no scale and no pointer, ripple, halo or keys.
@@ -706,7 +763,20 @@ fn write_into(
         // cleared because `step_items` already chose what this step shows.
         let burned: Vec<Item> = step_items(items, step.src).into_iter().filter(|it| !is_layer(it)).map(|it| Item { pin: None, frames: None, ..it }).collect();
         let img = decorate(rec, step.src, frame(step.src)?, &burned, events, &tour_edit, true);
-        let (bytes, ext, img, smaller) = encode_within(fit_image(img), MAX_STEP_BYTES)?;
+        let img = fit_image(img);
+        // The stamp goes on the picture as it is sized, before it is encoded, so the file carries
+        // it whatever the encoding makes of it afterwards.
+        // Only a picture too small for the stamp gives the stamped bundle up for a clean one; any other
+        // failure to draw it fails the export, so no clean step ever goes under `stamped: true`.
+        let img = if stamp {
+            stamp_step(&img).map_err(|e| match e {
+                mythicshot_editor::stamp::NotStamped::TooSmall { .. } => NOT_STAMPABLE.to_string(),
+                other => format!("A step picture could not be stamped: {other}."),
+            })?
+        } else {
+            img
+        };
+        let (bytes, ext, img, smaller) = encode_within(img, MAX_STEP_BYTES)?;
         squeezed += usize::from(smaller);
         let name = format!("step-{:03}.{ext}", i + 1);
         sink.image(&name, ext, &bytes)?;
@@ -941,6 +1011,55 @@ mod tests {
         let keys = |v: &serde_json::Value| v["steps"][0].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
         assert_eq!(keys(&a), keys(&b));
         assert_eq!(std::fs::read(plain.join("step-001.png")).unwrap(), std::fs::read(moved_dir.join("step-001.png")).unwrap(), "the picture is the same");
+    }
+
+    /// The files of a bundle folder by name, tour.json and index.html included.
+    fn files_of(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        std::fs::read_dir(dir).unwrap().flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap())).collect()
+    }
+
+    #[test]
+    fn a_stamped_bundle_carries_the_stamp_in_every_step_and_is_the_same_every_time() {
+        let r = rec();
+        let tmp = tempfile::tempdir().unwrap();
+        let (clean, a, b) = (tmp.path().join("clean"), tmp.path().join("a"), tmp.path().join("b"));
+        let ev = clicks();
+        write_bundle(&r, &[], &ev, &edit(&r), "t", &clean, flat, |_| true).unwrap();
+        let (_, stamped_a) = write_bundle_stamped(&r, &[], &ev, &edit(&r), "t", &a, flat, |_| true).unwrap();
+        let (_, stamped_b) = write_bundle_stamped(&r, &[], &ev, &edit(&r), "t", &b, flat, |_| true).unwrap();
+        assert!(stamped_a && stamped_b);
+        // The same recording gives the same files: an update finds its unchanged steps held.
+        assert_eq!(files_of(&a), files_of(&b));
+        let (c, s) = (read_json(&clean), read_json(&a));
+        let steps = s["steps"].as_array().unwrap();
+        assert!(!steps.is_empty());
+        for (i, step) in steps.iter().enumerate() {
+            let name = step["image"].as_str().unwrap();
+            let marked = std::fs::read(a.join(name)).unwrap();
+            assert_eq!(marked.len() as u64, step["bytes"].as_u64().unwrap(), "the manifest gives the stamped file's size");
+            assert_ne!(marked, std::fs::read(clean.join(c["steps"][i]["image"].as_str().unwrap())).unwrap(), "step {i} carries the stamp");
+            // The stamp is in the bottom right corner, where the clean picture is flat grey.
+            let img = image::load_from_memory(&marked).unwrap().to_rgba8();
+            let l = mythicshot_editor::stamp::stamp_layout(img.width(), img.height()).unwrap();
+            let p = img.get_pixel(l.x + l.width / 2, l.y + l.height / 2).0;
+            assert_ne!([p[0], p[1], p[2]], [200, 200, 200]);
+            assert_eq!((step["width"].as_u64(), step["height"].as_u64()), (c["steps"][i]["width"].as_u64(), c["steps"][i]["height"].as_u64()));
+        }
+    }
+
+    #[test]
+    fn a_step_too_small_for_the_stamp_leaves_the_whole_bundle_clean() {
+        // A recording of a sliver no stamp fits.
+        let r = Recording::timing_only(30, 20, &[0, 500, 1000], 1500);
+        let tmp = tempfile::tempdir().unwrap();
+        let (clean, tried) = (tmp.path().join("clean"), tmp.path().join("tried"));
+        let tiny = |_: usize| -> Result<RgbaImage, String> { Ok(RgbaImage::from_pixel(30, 20, image::Rgba([200, 200, 200, 255]))) };
+        let e = edit(&r);
+        let ev = [left(250, 5, 5), left(750, 20, 10)];
+        write_bundle(&r, &[], &ev, &e, "t", &clean, tiny, |_| true).unwrap();
+        let (_, stamped) = write_bundle_stamped(&r, &[], &ev, &e, "t", &tried, tiny, |_| true).unwrap();
+        assert!(!stamped);
+        assert_eq!(files_of(&clean), files_of(&tried), "exactly the clean bundle");
     }
 
     fn flat(_: usize) -> Result<RgbaImage, String> { Ok(RgbaImage::from_pixel(100, 80, image::Rgba([200, 200, 200, 255]))) }

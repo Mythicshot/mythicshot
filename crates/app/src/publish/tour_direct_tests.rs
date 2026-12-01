@@ -527,3 +527,17 @@ fn no_message_or_result_on_these_paths_holds_an_address() {
         assert_clean("a tour upload's result", t);
     }
 }
+
+/// A stamped tour (its pictures carry the stamp) goes straight to storage like any: the create
+/// says so, and every step stored is exactly the file sent, its declared SHA-256 that file's.
+#[test]
+fn a_stamped_tours_steps_go_straight_to_storage_as_sent_and_say_so_at_the_create() {
+    let w = World::new(3, None, Some(ON), always, none);
+    let dir = bundle(3, true);
+    let client = Client::new(&w.site.base(), TOKEN, short()).unwrap().stamping(true);
+    client.upload_bundle(dir.path(), &new_tour(), |_| true).unwrap();
+    let create: Value = serde_json::from_slice(&w.site.seen()[0].body).unwrap();
+    assert_eq!(create["stamped"], json!(true));
+    assert_eq!(w.kit.puts(), vec![1, 2, 3]);
+    assert!(w.holds_the_bundle(3));
+}

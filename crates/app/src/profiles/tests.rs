@@ -100,7 +100,7 @@ fn book(list: Vec<Profile>, active: &str) -> Book {
 }
 
 fn ws(name: &str, id: Option<&str>, account: Option<&str>) -> Workspace {
-    Workspace { name: name.into(), version: None, id: id.map(str::to_string), account: account.map(str::to_string) }
+    Workspace { name: name.into(), version: None, id: id.map(str::to_string), account: account.map(str::to_string), stamp_uploads: false }
 }
 
 // ---- 5. The update that adds profiles ----

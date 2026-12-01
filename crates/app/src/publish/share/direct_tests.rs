@@ -519,3 +519,18 @@ fn no_message_or_result_on_these_paths_holds_an_address() {
         assert_clean("a share's result", t);
     }
 }
+
+/// A stamped item (its file carries the stamp) goes straight to storage like any: the create
+/// says so, and the item assembled is exactly the file sent.
+#[test]
+fn a_stamped_item_goes_straight_to_storage_as_sent_and_says_so_at_the_create() {
+    let w = World::new(4, Some(ON), always, |_, _| None);
+    let item = image(10);
+    let client = Client::new(&w.site.base(), TOKEN, short()).unwrap();
+    let shared = share_stamped_with(&client, &item, &Access::Public, true, &mut |_, _| true, &|_| {}).unwrap();
+    let create: Value = serde_json::from_slice(&w.site.seen()[0].body).unwrap();
+    assert_eq!(create["stamped"], json!(true));
+    assert_eq!(w.assembled(), item.data);
+    assert!(!w.kit.puts().is_empty(), "the parts went to storage");
+    assert_eq!(shared.stamped, Some(false), "a site that says nothing stored no mark");
+}

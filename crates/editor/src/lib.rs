@@ -12,6 +12,7 @@
 pub mod effects;
 pub mod overlays;
 mod render;
+pub mod stamp;
 mod text;
 
 use std::sync::Arc;

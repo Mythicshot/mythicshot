@@ -2,6 +2,15 @@
 
 Every merged fix or update gets the next version number (0.2.1, 0.2.2, and so on) and one entry here, newest first. The version shows in Mythicshot under Preferences.
 
+## 0.2.50 (2026-12-01)
+
+- On a trial, what you upload with a link (an image, a clip, or a tour's step pictures) carries the Mythicshot stamp in the file. Your copy on this computer stays clean.
+- Mythicshot checks with your workspace again just before each upload, so a workspace that has just subscribed is not stamped.
+- The clean version of each stamped image and clip is kept on this computer, so it can replace the stamped upload later. A stamped tour keeps its recording as a saved recording, even with "keep recordings" off, and the result says where you can remove it.
+- Preferences › Output shows how much space the clean copies take, with a button to delete them. Deleting them never removes a saved recording.
+- The share and publish windows say when an upload will carry the stamp, and tell you once if a clean copy could not be kept.
+- Uploads from workspaces that are not on a trial are sent exactly as before.
+
 ## 0.2.49 (2026-11-30)
 
 - Images, clips and a tour's step pictures can go straight to storage on a site that takes them, which is faster for large uploads. Nothing changes on a site that does not.
