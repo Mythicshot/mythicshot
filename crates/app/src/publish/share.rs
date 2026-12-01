@@ -132,6 +132,12 @@ pub struct Shared {
     pub link: Option<String>,
     /// Who can open it, as the site said when it was created; None for anyone with the link.
     pub access: Option<Granted>,
+    /// Only for an item sent with `stamped: true`: whether the site stored the mark (its answer
+    /// to the create, a plain true only); None for an item sent without it.
+    pub stamped: Option<bool>,
+    /// For a stamped upload, whether its clean original was kept on this computer (set by the
+    /// job that keeps it); None when there was nothing to keep.
+    pub kept_clean: Option<bool>,
 }
 
 /// Which limit an item is over.
@@ -329,14 +335,27 @@ fn fit(img: &image::RgbaImage, side: u32) -> image::RgbaImage {
 /// far and the total before every request (and while waiting) and returns false to cancel,
 /// which ends in [`ShareError::Cancelled`] after the one clean-up DELETE. Blocks for as long as
 /// the upload takes: run it off the UI thread.
-pub fn share(server: &str, token: &str, item: &Item, access: &Access, mut progress: impl FnMut(u64, u64) -> bool) -> Result<Shared, ShareError> {
+pub fn share(server: &str, token: &str, item: &Item, access: &Access, progress: impl FnMut(u64, u64) -> bool) -> Result<Shared, ShareError> {
+    share_as(server, token, item, access, false, progress)
+}
+
+/// [`share`] for an item whose file (and preview) carry the Mythicshot stamp when `stamped`: the
+/// create then says so (`stamped: true`), and [`Shared::stamped`] says what the site stored.
+/// Without it every request is exactly as [`share`] sends it.
+pub fn share_as(server: &str, token: &str, item: &Item, access: &Access, stamped: bool, mut progress: impl FnMut(u64, u64) -> bool) -> Result<Shared, ShareError> {
     let client = Client::new(server, token, Timeouts::default()).map_err(ShareError::Failed)?;
-    share_with(&client, item, access, &mut progress, &std::thread::sleep)
+    share_stamped_with(&client, item, access, stamped, &mut progress, &std::thread::sleep)
 }
 
 /// [`share`] on a client, with the pause used for `retry-after` given.
+#[cfg(test)]
 fn share_with(client: &Client, item: &Item, access: &Access, progress: &mut dyn FnMut(u64, u64) -> bool, sleep: &dyn Fn(Duration)) -> Result<Shared, ShareError> {
-    Sharing { client, item, access, progress, sleep, sent: 0 }.run()
+    share_stamped_with(client, item, access, false, progress, sleep)
+}
+
+/// [`share_as`] on a client, with the pause used for `retry-after` given.
+fn share_stamped_with(client: &Client, item: &Item, access: &Access, stamped: bool, progress: &mut dyn FnMut(u64, u64) -> bool, sleep: &dyn Fn(Duration)) -> Result<Shared, ShareError> {
+    Sharing { client, item, access, stamped, progress, sleep, sent: 0 }.run()
 }
 
 /// One share in progress.
@@ -344,6 +363,8 @@ struct Sharing<'a> {
     client: &'a Client,
     item: &'a Item,
     access: &'a Access,
+    /// The file carries the stamp, and the create says so.
+    stamped: bool,
     progress: &'a mut dyn FnMut(u64, u64) -> bool,
     sleep: &'a dyn Fn(Duration),
     sent: u64,
@@ -385,6 +406,8 @@ impl Sharing<'_> {
             return Err(ShareError::Access(Refused::NotApplied));
         }
         let granted = if self.access.is_public() { None } else { access::granted(&answer) };
+        // What the site stored of the mark: a plain true only; anything else is false.
+        let stored_mark = self.stamped.then(|| answer.get("stamped").and_then(Value::as_bool) == Some(true));
         let part_bytes = parts_of(&answer, total).ok_or_else(|| ShareError::Failed(not_understood("Could not start the upload")))?;
         // Straight to storage when the site takes it; else, and for any part it does not take,
         // the parts go through the site exactly as before.
@@ -418,7 +441,7 @@ impl Sharing<'_> {
         // path on the configured server, which serves the item's page too.
         let usable = |key: &str| answer.get(key).and_then(Value::as_str).and_then(|l| item_link(&self.client.base, l));
         let link = usable("link").or_else(|| usable("path"));
-        Ok(Shared { id, link, access: granted })
+        Ok(Shared { id, link, access: granted, stamped: stored_mark, kept_clean: None })
     }
 
     /// One request, sent again at most once after a transport failure when `resend` allows it,
@@ -477,6 +500,10 @@ impl Sharing<'_> {
         let title = clean_title(&item.title);
         if !title.is_empty() {
             body["title"] = json!(title);
+        }
+        // Only for a file that carries the stamp; without it the body is as it always was.
+        if self.stamped {
+            body["stamped"] = json!(true);
         }
         let mut body = match access::body_bytes(body, self.access, Route::Media) {
             Ok(b) if !b.is_empty() => b,

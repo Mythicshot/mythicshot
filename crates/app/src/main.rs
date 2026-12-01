@@ -24,6 +24,7 @@ mod live_draw;
 mod main_window;
 mod menu_bar;
 mod open_image;
+mod originals;
 mod overlay;
 mod place_picture;
 mod placement;

@@ -25,6 +25,7 @@ use crate::publish::{
     access::{Access, Granted},
     share::{self, Item, Kind, MediaType, Refusal, ShareError, Shared},
 };
+use crate::originals::Stamping;
 use crate::publish_ui::{self, Run};
 
 
@@ -388,8 +389,9 @@ pub enum ShareAction {
     Status(String),
 }
 
-/// Makes the job when Publish is pressed: given the server, the cleaned title and who can view.
-pub type Starter = Box<dyn FnOnce(String, String, Access) -> ShareJob + Send>;
+/// Makes the job when Publish is pressed: given the server, the cleaned title, who can view, and
+/// whether the upload carries the stamp (the site's account answer, as the window last had it).
+pub type Starter = Box<dyn FnOnce(String, String, Access, Option<Stamping>) -> ShareJob + Send>;
 
 /// Asked every frame while the file is still being made off the UI thread: None until it is,
 /// then the details line with its size, or why it cannot be shared.
@@ -406,6 +408,11 @@ pub struct ShareDialog {
     asked: bool,
     /// What the site's version says about who can view, once it has answered.
     site: Arc<Mutex<who::Site>>,
+    /// Whether the workspace's uploads carry the stamp, from the same answer; None until it says
+    /// yes, so a site that cannot be asked, or an older one, gets no stamp.
+    stamping: Arc<Mutex<Option<Stamping>>>,
+    /// The upload was stamped and its clean copy could not be kept on this computer.
+    clean_not_kept: bool,
     /// Who can view: never remembered, and the addresses are overwritten when the window goes.
     pub who: who::Form,
     /// Who can open the item, as the site said when it was created.
@@ -455,6 +462,8 @@ impl ShareDialog {
             asks_site: false,
             asked: false,
             site: Arc::new(Mutex::new(who::Site::Unknown)),
+            stamping: Arc::new(Mutex::new(None)),
+            clean_not_kept: false,
             who: who::Form::default(),
             granted: None,
             title,
@@ -484,6 +493,7 @@ impl ShareDialog {
         self.server = pin.server.clone();
         self.workspace = Arc::new(Mutex::new(None));
         self.site = Arc::new(Mutex::new(who::Site::Unknown));
+        self.stamping = Arc::new(Mutex::new(None));
         self.asked = false;
         self.ask_site();
     }
@@ -535,7 +545,7 @@ impl ShareDialog {
             return;
         }
         self.asked = true;
-        let (server, name, site) = (self.server.clone(), self.workspace.clone(), self.site.clone());
+        let (server, name, site, stamping) = (self.server.clone(), self.workspace.clone(), self.site.clone(), self.stamping.clone());
         // Pinned to the window's profile, on this thread.
         let pin = crate::profiles::Pin { profile: self.profile.clone(), server: server.clone() };
         // One request tells both the workspace's name and the site's version.
@@ -544,6 +554,9 @@ impl ShareDialog {
                 Ok(ws) => {
                     if let Ok(mut s) = site.lock() {
                         *s = who::Site::of(ws.version.as_deref());
+                    }
+                    if let Ok(mut s) = stamping.lock() {
+                        *s = Stamping::of(&ws);
                     }
                     if let Ok(mut n) = name.lock() {
                         *n = Some(ws.name);
@@ -575,6 +588,14 @@ impl ShareDialog {
             *s = who::Site::of(version);
         }
         self.who.set_site(who::Site::of(version));
+    }
+
+    /// Whether the site said the workspace's uploads carry the stamp.
+    #[cfg(test)]
+    pub fn set_stamping(&self, stamping: Option<Stamping>) {
+        if let Ok(mut s) = self.stamping.lock() {
+            *s = stamping;
+        }
     }
 
     /// The workspace's name, as the site said it.
@@ -613,7 +634,8 @@ impl ShareDialog {
         // Publish waits for addresses that can be sent.
         let Ok(access) = self.who.access() else { return };
         let Some(starter) = self.starter.take() else { return };
-        let job = starter(self.server.clone(), share::clean_title(&self.title), access);
+        let stamping = self.stamping.lock().ok().and_then(|s| s.clone());
+        let job = starter(self.server.clone(), share::clean_title(&self.title), access, stamping);
         self.start(job);
     }
 
@@ -669,6 +691,7 @@ impl ShareDialog {
                     self.copied_at = Some((self.clock)());
                 }
                 self.granted = shared.access;
+                self.clean_not_kept = shared.kept_clean == Some(false);
                 self.stage = Stage::Online { link: shared.link, copied };
                 Some(ShareAction::Status(online_heading(self.kind)))
             }
@@ -740,6 +763,9 @@ impl ShareDialog {
                 if self.who.chosen() == who::Choice::Anyone {
                     v.lines.push(Line::Warning(warning(kind)));
                 }
+                if self.stamping.lock().is_ok_and(|s| s.is_some()) {
+                    v.lines.push(Line::Muted(crate::publish_ui::TRIAL_STAMP.to_string()));
+                }
                 v.buttons = vec![Button::Cancel, Button::Publish];
                 if self.measure.is_some() || self.who.problem().is_some() {
                     v.disabled = Some(Button::Publish);
@@ -768,6 +794,9 @@ impl ShareDialog {
             Stage::Online { link, copied } => {
                 v.heading = online_heading(kind);
                 v.lock = self.granted.map(who::online_line);
+                if self.clean_not_kept {
+                    v.lines.push(Line::Note(crate::publish_ui::CLEAN_NOT_KEPT.to_string()));
+                }
                 match link {
                     Some(link) => {
                         v.link = Some(link.clone());
@@ -1096,7 +1125,7 @@ impl Editor {
                 Err(_) => Err(ShareError::Failed(NOT_ENCODED.to_string())),
             })
         });
-        let starter: Starter = Box::new(move |server, title, access| {
+        let starter: Starter = Box::new(move |server, title, access, stamping| {
             // The job keeps the profile it starts with, whatever is switched to meanwhile.
             let pin = publish_ui::pin_for(&server);
             // Held until the job ends: its token is not ended at the site under it.
@@ -1105,8 +1134,7 @@ impl Editor {
                 let _held = held;
                 let png = encoded.lock().ok().and_then(|mut s| s.take()).and_then(Result::ok).ok_or_else(|| ShareError::Failed(NOT_ENCODED.to_string()))?;
                 let token = publish_ui::token_for_pin(&pin).map_err(ShareError::Failed)?;
-                let item = Item { media: MediaType::Png, data: png, width, height, duration_ms: None, title, preview: share::preview_of(&img) };
-                share::share(&server, &token, &item, &access, |sent, total| r.uploading(sent, total))
+                share_image(&server, &token, &img, png, encode, title, &access, stamping.as_ref(), crate::originals::Originals::here().as_ref(), &|sent, total| r.uploading(sent, total))
             })
         });
         self.share = Some(ShareDialog::open(Kind::Image, server, self.title(), known, false, blocked, starter).measuring(measure));
@@ -1150,6 +1178,40 @@ impl Editor {
             }
         }
     }
+}
+
+/// The work of sharing an image: `png` is the clean picture as "Save" writes it. When the
+/// workspace's uploads carry the stamp (`stamping`), the uploaded copy and its preview are the
+/// picture with the stamp drawn on a copy, encoded the same way, and `png` itself is kept as the
+/// clean original once the site has the item. A picture too small for the stamp goes up clean
+/// and unmarked, exactly as without stamping.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn share_image(
+    server: &str,
+    token: &str,
+    img: &image::RgbaImage,
+    png: Vec<u8>,
+    encode: fn(&image::RgbaImage) -> Result<Vec<u8>, String>,
+    title: String,
+    access: &Access,
+    stamping: Option<&Stamping>,
+    originals: Option<&crate::originals::Originals>,
+    progress: &dyn Fn(u64, u64) -> bool,
+) -> Result<Shared, ShareError> {
+    let (width, height) = (img.width(), img.height());
+    if let Some(stamping) = stamping
+        && let Ok(marked) = mythicshot_editor::stamp::stamped(img)
+    {
+        let data = encode(&marked).map_err(|_| ShareError::Failed(NOT_ENCODED.to_string()))?;
+        let item = Item { media: MediaType::Png, data, width, height, duration_ms: None, title, preview: share::preview_of(&marked) };
+        let clean = match originals {
+            Some(o) => o.put_bytes("png", &png),
+            None => Err(std::io::Error::other("no folder for clean originals")),
+        };
+        return crate::originals::share_and_keep(server, token, &item, access, stamping, originals, clean, progress);
+    }
+    let item = Item { media: MediaType::Png, data: png, width, height, duration_ms: None, title, preview: share::preview_of(img) };
+    share::share(server, token, &item, access, progress)
 }
 
 /// Remove `dir`, trying again for a moment while a program that wrote into it (ffmpeg, just

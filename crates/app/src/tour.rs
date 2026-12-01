@@ -417,6 +417,47 @@ pub fn write_tour(
     progress: impl FnMut(f32) -> bool,
     page: Page<'_>,
 ) -> Result<TourSummary, String> {
+    write_tour_as(rec, items, events, edit, title, dir, frame, progress, page, false)
+}
+
+/// A step picture too small to carry the stamp: the stamped bundle is given up for a clean one.
+const NOT_STAMPABLE: &str = "a step picture is too small for the stamp";
+
+/// [`write_bundle`] with the Mythicshot stamp drawn into every step picture, for the upload of a
+/// workspace whose uploads carry it. The stamp goes on after the picture is sized and before it is
+/// encoded, the same way every time, so the same recording gives the same files on this machine
+/// (an update finds its unchanged steps held). When any step is too small to carry the stamp, none
+/// does: the bundle is written again without it, and the answer says false.
+#[allow(clippy::too_many_arguments)]
+pub fn write_bundle_stamped(
+    rec: &Recording,
+    items: &[Item],
+    events: &[InputEvent],
+    edit: &Edit,
+    title: &str,
+    dir: &Path,
+    mut frame: impl FnMut(usize) -> Result<RgbaImage, String>,
+    mut progress: impl FnMut(f32) -> bool,
+) -> Result<(TourSummary, bool), String> {
+    match write_tour_as(rec, items, events, edit, title, dir, &mut frame, &mut progress, Page::Preview, true) {
+        Err(e) if e == NOT_STAMPABLE => write_tour_as(rec, items, events, edit, title, dir, frame, progress, Page::Preview, false).map(|s| (s, false)),
+        other => other.map(|s| (s, true)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_tour_as(
+    rec: &Recording,
+    items: &[Item],
+    events: &[InputEvent],
+    edit: &Edit,
+    title: &str,
+    dir: &Path,
+    frame: impl FnMut(usize) -> Result<RgbaImage, String>,
+    progress: impl FnMut(f32) -> bool,
+    page: Page<'_>,
+    stamp: bool,
+) -> Result<TourSummary, String> {
     let plan = plan_steps(rec, edit, events)?;
     if dir.symlink_metadata().is_ok() {
         return Err(format!("{} already exists", dir.display()));
@@ -427,7 +468,7 @@ pub fn write_tour(
     std::fs::create_dir(dir).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AlreadyExists { format!("{} already exists", dir.display()) } else { format!("Could not create {}: {e}", dir.display()) }
     })?;
-    match write_into(rec, items, events, edit, prepared, &mut FolderSink { dir, page, thumb: false }, frame, progress) {
+    match write_into(rec, items, events, edit, prepared, &mut FolderSink { dir, page, thumb: false }, frame, progress, stamp) {
         Ok((steps, bytes, squeezed)) => Ok(TourSummary { path: dir.to_path_buf(), steps, bytes, squeezed }),
         Err(e) => match std::fs::remove_dir_all(dir) {
             Ok(()) => Err(e),
@@ -495,7 +536,7 @@ fn write_single_file_within(
     let tmp = tempfile::Builder::new().prefix(".mythicshot-tour-").suffix(".tmp").tempfile_in(parent).map_err(|e| format!("Could not write {shown}: {e}"))?;
     let (steps, squeezed) = {
         let mut sink = PageSink { out: Capped { inner: std::io::BufWriter::new(tmp.as_file()), written: 0, cap }, images: 0 };
-        let (steps, _, squeezed) = write_into(rec, items, events, edit, prepared, &mut sink, frame, progress)?;
+        let (steps, _, squeezed) = write_into(rec, items, events, edit, prepared, &mut sink, frame, progress, false)?;
         if sink.out.written > cap {
             return Err(too_big(sink.out.written, cap));
         }
@@ -688,6 +729,7 @@ fn write_into(
     sink: &mut impl Sink,
     mut frame: impl FnMut(usize) -> Result<RgbaImage, String>,
     mut progress: impl FnMut(f32) -> bool,
+    stamp: bool,
 ) -> Result<(usize, u64, usize), String> {
     let Prepared { plan, draft: mut manifest, logo } = prepared;
     // Same crop and annotations as every export, but no scale and no pointer, ripple, halo or keys.
@@ -706,7 +748,11 @@ fn write_into(
         // cleared because `step_items` already chose what this step shows.
         let burned: Vec<Item> = step_items(items, step.src).into_iter().filter(|it| !is_layer(it)).map(|it| Item { pin: None, frames: None, ..it }).collect();
         let img = decorate(rec, step.src, frame(step.src)?, &burned, events, &tour_edit, true);
-        let (bytes, ext, img, smaller) = encode_within(fit_image(img), MAX_STEP_BYTES)?;
+        let img = fit_image(img);
+        // The stamp goes on the picture as it is sized, before it is encoded, so the file carries
+        // it whatever the encoding makes of it afterwards.
+        let img = if stamp { mythicshot_editor::stamp::stamped(&img).map_err(|_| NOT_STAMPABLE.to_string())? } else { img };
+        let (bytes, ext, img, smaller) = encode_within(img, MAX_STEP_BYTES)?;
         squeezed += usize::from(smaller);
         let name = format!("step-{:03}.{ext}", i + 1);
         sink.image(&name, ext, &bytes)?;

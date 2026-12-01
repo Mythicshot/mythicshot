@@ -104,7 +104,7 @@ fn an_image_is_created_sent_previewed_and_committed_and_answers_the_link() {
     let s = platform_site();
     let item = image(1000);
     let r = run(&s, &item, |_, _| true);
-    assert_eq!(r.result, Ok(Shared { id: MED.into(), link: Some("https://img.example.com/i/abcdefghijklmnopqrst".into()), access: None }));
+    assert_eq!(r.result, Ok(Shared { id: MED.into(), link: Some("https://img.example.com/i/abcdefghijklmnopqrst".into()), access: None, stamped: None, kept_clean: None }));
     assert_eq!(s.lines(), vec![CREATE.to_string(), CAPS.to_string(), part(0), PREVIEW.to_string(), COMMIT.to_string()]);
     assert_eq!(created_body(&s), json!({ "kind": "image", "content_type": "image/png", "bytes": 1000, "width": 1920, "height": 1080, "title": "Loot window, settings tab" }));
     let reqs = s.requests();
@@ -122,7 +122,7 @@ fn a_clip_goes_in_parts_of_the_length_the_site_names_in_order() {
     let s = site(4, "/r/abcdefghijklmnopqrst", |_, _| None);
     let item = clip(10);
     let r = run(&s, &item, |_, _| true);
-    assert_eq!(r.result, Ok(Shared { id: MED.into(), link: Some(format!("{}/r/{LINK_ID}", s.base)), access: None }));
+    assert_eq!(r.result, Ok(Shared { id: MED.into(), link: Some(format!("{}/r/{LINK_ID}", s.base)), access: None, stamped: None, kept_clean: None }));
     assert_eq!(s.lines(), vec![CREATE.to_string(), CAPS.to_string(), part(0), part(1), part(2), COMMIT.to_string()]);
     // No title is no title key; a clip says how long it runs.
     assert_eq!(created_body(&s), json!({ "kind": "clip", "content_type": "video/mp4", "bytes": 10, "width": 960, "height": 540, "duration_ms": 12_000 }));
@@ -541,7 +541,7 @@ fn a_link_mythicshot_cannot_use_falls_back_to_the_path_on_the_configured_server(
     let long: &'static str = Box::leak(format!("https://img.example.com/i/{}", "a".repeat(400)).into_boxed_str());
     for bad in ["http://img.example.com/i/abcdefghijklmnopqrst", long, "javascript:alert(1)"] {
         let s = committing(Some(bad), "/i/abcdefghijklmnopqrst");
-        assert_eq!(run(&s, &image(100), |_, _| true).result, Ok(Shared { id: MED.into(), link: Some(format!("{}/i/{LINK_ID}", s.base)), access: None }), "{bad:?}");
+        assert_eq!(run(&s, &image(100), |_, _| true).result, Ok(Shared { id: MED.into(), link: Some(format!("{}/i/{LINK_ID}", s.base)), access: None, stamped: None, kept_clean: None }), "{bad:?}");
     }
     // A usable link comes first, before the path.
     let s = committing(Some("https://img.example.com/i/abcdefghijklmnopqrst"), "/i/abcdefghijklmnopqrst");
@@ -551,7 +551,7 @@ fn a_link_mythicshot_cannot_use_falls_back_to_the_path_on_the_configured_server(
     assert_eq!(run(&s, &image(100), |_, _| true).result.unwrap().link, Some(format!("{}/i/{LINK_ID}", s.base)));
     // Neither usable: no link, and the item is still shared.
     let s = committing(Some("http://img.example.com/i/x"), "//evil.example/i/x");
-    assert_eq!(run(&s, &image(100), |_, _| true).result, Ok(Shared { id: MED.into(), link: None, access: None }));
+    assert_eq!(run(&s, &image(100), |_, _| true).result, Ok(Shared { id: MED.into(), link: None, access: None, stamped: None, kept_clean: None }));
     assert_eq!(count(&s.lines(), DELETE), 0);
 }
 
@@ -560,7 +560,7 @@ fn a_link_mythicshot_cannot_use_still_leaves_the_item_shared_and_not_deleted() {
     for link in ["javascript:alert(1)", "http://img.example.com/i/abc", "https://u@img.example.com/i/abc", "https://img.example.com/i/\u{1b}[0m"] {
         let s = committing(Some(Box::leak(link.to_string().into_boxed_str())), "//evil.example/i/x");
         let r = run(&s, &image(100), |_, _| true);
-        assert_eq!(r.result, Ok(Shared { id: MED.into(), link: None, access: None }), "{link:?}");
+        assert_eq!(r.result, Ok(Shared { id: MED.into(), link: None, access: None, stamped: None, kept_clean: None }), "{link:?}");
         assert_eq!(count(&s.lines(), DELETE), 0);
     }
 }
@@ -572,7 +572,7 @@ fn the_token_goes_only_to_the_configured_server_never_to_the_links_host() {
     let link: &'static str = Box::leak(format!("{}/i/{LINK_ID}", media_host.base).into_boxed_str());
     let s = site(4, link, |_, _| None);
     let r = run(&s, &clip(10), |_, _| true);
-    assert_eq!(r.result, Ok(Shared { id: MED.into(), link: Some(link.to_string()), access: None }));
+    assert_eq!(r.result, Ok(Shared { id: MED.into(), link: Some(link.to_string()), access: None, stamped: None, kept_clean: None }));
     assert!(media_host.lines().is_empty(), "{:?}", media_host.lines());
     let reqs = s.requests();
     assert!(!reqs.is_empty() && reqs.iter().all(|r| r.auth.as_deref() == Some(&format!("Bearer {TOKEN}") as &str)));

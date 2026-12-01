@@ -18,6 +18,7 @@ use crate::project::{self, Store};
 use crate::profiles::{self, Book, Live, Pin};
 use crate::publish::access::{Access, Granted};
 use crate::publish::{self, Finished, Images, Outcome, RemoteTour, Target};
+use crate::originals::Stamping;
 use crate::share_ui::{self, who};
 
 /// The result screen's copy button, beside the tour's link.
@@ -916,6 +917,12 @@ pub fn tour_row_label(t: &RemoteTour) -> String {
     format!("{} · {}", t.title, tour_row_detail(t))
 }
 
+/// Where a trial uploads (the share and publish windows), only while its uploads carry the stamp.
+/// Approved by the owner on 2026-11-30 (Plan 7d).
+pub const TRIAL_STAMP: &str = "On a trial, what you upload carries the Mythicshot stamp. Your copy on this computer stays clean.";
+/// Under the link of a stamped upload whose clean copy could not be kept. Proposed, for approval.
+pub const CLEAN_NOT_KEPT: &str = "Mythicshot could not keep a clean copy of this upload on this computer. The upload itself worked.";
+
 /// The size of what is saved on this computer, as the Tours page and Preferences both write
 /// it: KB under a megabyte, MB with one decimal, whole megabytes from a hundred up, and GB
 /// with one decimal from a gigabyte.
@@ -1735,12 +1742,13 @@ pub enum PickerOutcome {
     /// Replace the chapter `target` names with this recording, under the chapter title `title`;
     /// `before` is what the tour was, as the site's list said, and `target.tour_title` the
     /// tour's title as that list has it.
-    Update { title: String, target: EditTarget, before: Before },
+    /// `stamp`: the workspace's uploads carry the stamp, as the dialog's account answer said.
+    Update { title: String, target: EditTarget, before: Before, stamp: Option<Stamping> },
     /// Upload with this title (the new tour's, or the chapter's) into this target, then
     /// publish it or leave it a draft. `tour_title` names the tour on the result screen,
     /// and `before` is what that tour was. `access` is who can view it once published: always
     /// public for a draft and for a tour that was published before.
-    Upload { title: String, target: Target, mode: Mode, tour_title: String, before: Before, access: Access },
+    Upload { title: String, target: Target, mode: Mode, tour_title: String, before: Before, access: Access, stamp: Option<Stamping> },
 }
 
 /// What the picker shows about who can view.
@@ -1781,6 +1789,9 @@ pub struct Picker {
     edit: Option<EditMode>,
     /// What the site's version says about who can view (a dialog opened through Edit reads its own).
     site: Arc<Mutex<who::Site>>,
+    /// Whether the workspace's uploads carry the stamp, from the same account answer; None until
+    /// it says yes, so a site that cannot be asked, or an older one, gets no stamp.
+    stamping: Arc<Mutex<Option<Stamping>>>,
     /// Who can view: never remembered, and the addresses are overwritten when the dialog goes.
     who: who::Form,
 }
@@ -1798,6 +1809,7 @@ impl Picker {
             refused: None,
             edit: None,
             site: Arc::new(Mutex::new(who::Site::Unknown)),
+            stamping: Arc::new(Mutex::new(None)),
             who: who::Form::default(),
         }
     }
@@ -1926,10 +1938,14 @@ impl Picker {
         if let Ok(mut v) = edit.version.lock() {
             *v = None;
         }
-        let (list, version, server) = (self.list.clone(), edit.version.clone(), self.server.clone());
+        let (list, version, server, stamping) = (self.list.clone(), edit.version.clone(), self.server.clone(), self.stamping.clone());
         std::thread::spawn(move || {
             let result = token_for(&server).and_then(|token| {
-                let told = publish::workspace(&server, &token)?.version;
+                let ws = publish::workspace(&server, &token)?;
+                if let Ok(mut s) = stamping.lock() {
+                    *s = Stamping::of(&ws);
+                }
+                let told = ws.version;
                 if let Ok(mut v) = version.lock() {
                     *v = Some(told);
                 }
@@ -1981,7 +1997,7 @@ impl Picker {
                 // the result screen shows and the saved recording takes over.
                 let tour = self.site_tour()?;
                 let target = EditTarget { tour_title: self.tour_title(), ..edit.target.clone() };
-                Some(PickerOutcome::Update { title: self.default_title.clone(), target, before: Before::of(&tour) })
+                Some(PickerOutcome::Update { title: self.default_title.clone(), target, before: Before::of(&tour), stamp: self.stamping_now() })
             }
         }
     }
@@ -2144,6 +2160,7 @@ impl Picker {
             });
             hint(ui, NEW_TOUR_HINT);
             self.show_who(ui, who_shown);
+            self.show_trial_line(ui);
             if let Some(why) = &self.refused {
                 show_refusal(ui, why);
             }
@@ -2190,7 +2207,7 @@ impl Picker {
         if let Ok(mut l) = self.list.lock() {
             *l = ListState::Loading;
         }
-        let (list, server, site) = (self.list.clone(), self.server.clone(), self.site.clone());
+        let (list, server, site, stamping) = (self.list.clone(), self.server.clone(), self.site.clone(), self.stamping.clone());
         std::thread::spawn(move || {
             let token = token_for(&server);
             let state = match token.as_ref().map_err(String::clone).and_then(|token| publish::list_tours(&server, token)) {
@@ -2203,11 +2220,40 @@ impl Picker {
             // Then the site's version, which says whether who can view can be chosen: asked
             // after the list, so a slow answer never holds the list up. A site that could not be
             // asked offers only "Anyone with the link", and says so.
-            let told = token.and_then(|token| publish::workspace(&server, &token)).map(|ws| who::Site::of(ws.version.as_deref())).unwrap_or(who::Site::Failed);
+            let answer = token.and_then(|token| publish::workspace(&server, &token));
+            if let (Ok(ws), Ok(mut s)) = (&answer, stamping.lock()) {
+                *s = Stamping::of(ws);
+            }
+            let told = answer.map(|ws| who::Site::of(ws.version.as_deref())).unwrap_or(who::Site::Failed);
             if let Ok(mut s) = site.lock() {
                 *s = told;
             }
         });
+    }
+
+    /// Whether the workspace's uploads carry the stamp, as the account answer said it last.
+    fn stamping_now(&self) -> Option<Stamping> {
+        self.stamping.lock().ok().and_then(|s| s.clone())
+    }
+
+    /// The site said whether this workspace's uploads carry the stamp.
+    #[cfg(test)]
+    pub(crate) fn set_stamping(&self, stamping: Option<Stamping>) {
+        if let Ok(mut s) = self.stamping.lock() {
+            *s = stamping;
+        }
+    }
+
+    /// The line that says a trial's uploads carry the stamp; nothing while they do not.
+    fn trial_line(&self) -> Option<&'static str> {
+        self.stamping_now().map(|_| TRIAL_STAMP)
+    }
+
+    fn show_trial_line(&self, ui: &mut egui::Ui) {
+        if let Some(line) = self.trial_line() {
+            ui.add_space(theme::SPACE_2);
+            ui.add(egui::Label::new(RichText::new(line).color(theme::MUTED)).wrap());
+        }
     }
 
     fn can_upload(&self) -> bool {
@@ -2359,14 +2405,14 @@ impl Picker {
         match &self.choice {
             Choice::New => {
                 let title = self.title.trim().to_string();
-                PickerOutcome::Upload { title: title.clone(), target: Target::New, mode: self.mode, tour_title: title, before: Before::new_tour(), access }
+                PickerOutcome::Upload { title: title.clone(), target: Target::New, mode: self.mode, tour_title: title, before: Before::new_tour(), access, stamp: self.stamping_now() }
             }
             Choice::Tour(id) => {
                 // A tour the list no longer holds: its title and what it was are not known.
                 let tour = self.chosen_tour();
                 let before = tour.as_ref().map(Before::of).unwrap_or_default();
                 let tour_title = tour.map_or_else(|| self.default_title.clone(), |t| t.title);
-                PickerOutcome::Upload { title: self.default_title.clone(), target: Target::Chapter(id.clone()), mode: self.mode, tour_title, before, access }
+                PickerOutcome::Upload { title: self.default_title.clone(), target: Target::Chapter(id.clone()), mode: self.mode, tour_title, before, access, stamp: self.stamping_now() }
             }
         }
     }
@@ -2469,6 +2515,7 @@ impl Picker {
             }
             drop(list);
             self.show_who(ui, who_shown);
+            self.show_trial_line(ui);
             if let Some(why) = &self.refused {
                 show_refusal(ui, why);
             }
@@ -2858,7 +2905,7 @@ pub(crate) mod tests {
         assert_eq!(p.goes(), Goes::PublicTour);
         p.mode = Mode::Draft;
         match p.upload() {
-            PickerOutcome::Upload { title, target, mode, tour_title, before, access } => {
+            PickerOutcome::Upload { title, target, mode, tour_title, before, access, .. } => {
                 assert_eq!(access, Access::Public);
                 assert_eq!((title.as_str(), tour_title.as_str(), mode), ("Recording", "Customer onboarding", Mode::Draft));
                 assert_eq!(target, Target::Chapter("tour_bbbbbbbbbbbbbbbbbbbbbbbb".into()));
@@ -3479,7 +3526,7 @@ pub(crate) mod tests {
         // The button replaces exactly the tour and chapter the recording was saved for, and
         // the result screen is told what the tour was.
         match p.edit_outcome(&shown) {
-            Some(PickerOutcome::Update { title, target, before }) => {
+            Some(PickerOutcome::Update { title, target, before, .. }) => {
                 assert_eq!((title.as_str(), &target), ("Chapter one", &edit_target()));
                 assert_eq!(before, Before { public: true, link: Some(LINK.into()), steps: Some(14) });
             }
@@ -3584,7 +3631,7 @@ pub(crate) mod tests {
         assert_eq!(p.tour_title(), "Onboarding, spring edition");
         assert_eq!(replace_hint("Chapter one", &p.tour_title()), "\"Chapter one\" in Onboarding, spring edition. The link stays the same.");
         // Update carries the site's title on: to the result screen, and into the saved recording.
-        let Some(PickerOutcome::Update { title, target, before }) = p.edit_outcome(&shown) else { panic!("the button does not update") };
+        let Some(PickerOutcome::Update { title, target, before, .. }) = p.edit_outcome(&shown) else { panic!("the button does not update") };
         assert_eq!(title, "Chapter one", "the chapter's title is the recording's own");
         assert_eq!(target, EditTarget { tour_title: "Onboarding, spring edition".into(), ..edit_target() }, "the same tour and chapter, under the site's title");
         let done = PublishDone { finished: Finished { tour_id: TOUR_ID.into(), chapter_id: CHAPTER_ID.into(), steps: 14, outcome: Outcome::Public { url: Some(LINK.into()) } }, kept: Kept::Saved { left_out: vec![], over: None } };

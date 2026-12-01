@@ -306,6 +306,59 @@ pub(crate) fn keeping(on: bool, root: Option<PathBuf>) -> Keeping {
     }
 }
 
+/// Where a tour upload keeps its project: as it was given, or, for a stamped upload with the
+/// setting off, in this user's folder for saved recordings all the same.
+pub(crate) enum KeepingFor<'a> {
+    Given(&'a Keeping),
+    Own(Keeping),
+}
+
+impl KeepingFor<'_> {
+    pub(crate) fn as_ref(&self) -> &Keeping {
+        match self {
+            KeepingFor::Given(k) => k,
+            KeepingFor::Own(k) => k,
+        }
+    }
+}
+
+/// A stamped upload keeps its project as the clean original even when "keep recordings" is off;
+/// the answer's flag says it is kept only for that. Any other upload keeps as `given` says.
+pub(crate) fn keeping_for_stamp(given: &Keeping, stamped: bool) -> (KeepingFor<'_>, bool) {
+    match given {
+        Keeping::Off if stamped => (KeepingFor::Own(keeping(true, Store::default_root())), true),
+        _ => (KeepingFor::Given(given), false),
+    }
+}
+
+/// The stamped upload `up` was committed and its project saved: it goes on the list of clean
+/// originals. A project that was not saved has its reason said by the result already; a list
+/// that cannot be written is noted in the log, without any name or address.
+fn note_tour_original(keeping: &Keeping, only_for_this: bool, server: &str, up: &Published, state: &PublishState, kept: &Kept) {
+    use crate::originals::{Draft, Kind, Originals};
+    let (Keeping::In(store), Kept::Saved { .. }, Some(stamp)) = (keeping, kept, &state.stamp) else { return };
+    let Ok(server) = crate::publish::check_server(server) else { return };
+    let key = ProjectKey { server: server.clone(), tour_id: up.tour_id.clone(), chapter_id: up.chapter_id.clone() };
+    let (Some(dir), Some(originals)) = (store.dir_for(&key), Originals::here()) else { return };
+    let bytes = Store::project_bytes(&dir);
+    let draft = Draft {
+        server,
+        workspace_id: stamp.workspace_id.clone(),
+        kind: Kind::Tour,
+        item_id: up.tour_id.clone(),
+        chapter_id: Some(up.chapter_id.clone()),
+        link: None,
+        stored_stamped: up.stamped == Some(true),
+        content_type: None,
+        width: None,
+        height: None,
+        duration_ms: None,
+    };
+    if originals.add_tour(draft, dir, only_for_this, bytes).is_err() {
+        eprintln!("Clean originals: the list could not be written (1 tour).");
+    }
+}
+
 /// Where an upload started now keeps its recording: as the setting says, in this user's folder
 /// for saved recordings. Nothing on the disk is looked at.
 pub(crate) fn keeping_now() -> Keeping {
@@ -356,6 +409,9 @@ pub(crate) struct PublishState {
     pub(crate) items: Vec<mythicshot_editor::Item>,
     pub(crate) events: Vec<InputEvent>,
     pub(crate) edit: Edit,
+    /// The workspace's uploads carry the Mythicshot stamp (the dialog's account answer said so):
+    /// the step pictures are stamped, the create says so, and the project is kept as the clean original.
+    pub(crate) stamp: Option<crate::originals::Stamping>,
 }
 
 /// Keep the recording of an upload the site has just committed, as the project of exactly the
@@ -530,9 +586,11 @@ fn publish_job_full(
 ) -> Result<PublishDone, String> {
     let restricted = publish_now && !access.is_public();
     worker.set_viewing(publish_ui::Viewing { restricted, granted: None, left: None });
-    with_bundle(state, title, worker, progress, |dir| {
+    with_bundle(state, title, worker, progress, |dir, stamped| {
         let token = token()?;
         let mut kept = Kept::Off;
+        // A stamped upload keeps its project as the clean original, whatever the setting says.
+        let (keeping, only_for_this) = keeping_for_stamp(keeping, stamped);
         let (finished, first) = crate::publish::upload_and_publish_as(
             server,
             &token,
@@ -540,6 +598,7 @@ fn publish_job_full(
             target,
             publish_now,
             access,
+            stamped,
             |f| {
                 progress(PUBLISH_WRITE_SHARE + f * (1.0 - PUBLISH_WRITE_SHARE));
                 !worker.is_cancelled()
@@ -553,7 +612,10 @@ fn publish_job_full(
                 if restricted {
                     publish_ui::note_unfinished_restriction(&up.tour_id);
                 }
-                kept = keep_recording(keeping, save, Some(limit), &|| !worker.is_cancelled(), server, up, state, title, tour_title)
+                kept = keep_recording(keeping.as_ref(), save, Some(limit), &|| !worker.is_cancelled(), server, up, state, title, tour_title);
+                if stamped {
+                    note_tour_original(keeping.as_ref(), only_for_this, server, up, state, &kept);
+                }
             },
             |images| {
                 worker.set_publishing(images);
@@ -574,21 +636,29 @@ fn publish_job_full(
 /// Write the tour's bundle into a fresh temporary folder, as the publish `worker` stands for,
 /// and hand the folder to `then`; the folder is removed afterwards whether it worked or not.
 /// The first [`PUBLISH_WRITE_SHARE`] of `progress` is the writing.
-fn with_bundle<T>(state: &PublishState, title: &str, worker: &Arc<Run>, progress: &dyn Fn(f32), then: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
+fn with_bundle<T>(state: &PublishState, title: &str, worker: &Arc<Run>, progress: &dyn Fn(f32), then: impl FnOnce(&Path, bool) -> Result<T, String>) -> Result<T, String> {
     let tmp = tempfile::Builder::new().prefix(publish_ui::TEMP_PREFIX).tempdir().map_err(|e| format!("Could not create a temporary folder: {e}"))?;
     worker.set_dir(Some(tmp.path().to_path_buf()));
     let result = (|| {
         let dir = tmp.path().join("tour");
         // The editor's reader stays on the UI thread; this one belongs to the publish.
         let mut reader = FrameReader::new(state.rec.clone())?;
-        tour::write_bundle(&state.rec, &state.items, &state.events, &state.edit, title, &dir, |i| reader.get(i), |f| {
+        let on = |f: f32| {
             progress(f * PUBLISH_WRITE_SHARE);
             !worker.is_cancelled()
-        })?;
+        };
+        // Stamped pictures only for a workspace whose uploads carry the stamp: all of them or none.
+        let stamped = match state.stamp {
+            Some(_) => tour::write_bundle_stamped(&state.rec, &state.items, &state.events, &state.edit, title, &dir, |i| reader.get(i), on)?.1,
+            None => {
+                tour::write_bundle(&state.rec, &state.items, &state.events, &state.edit, title, &dir, |i| reader.get(i), on)?;
+                false
+            }
+        };
         if worker.is_cancelled() {
             return Err(crate::publish::CANCELLED.to_string());
         }
-        then(&dir)
+        then(&dir, stamped)
     })();
     let shown = tmp.path().display().to_string();
     if let Err(e) = tmp.close() {
@@ -626,21 +696,28 @@ fn update_job_with(
     progress: &dyn Fn(f32),
     save: &SaveFn<'_>,
 ) -> Result<PublishDone, String> {
-    with_bundle(state, title, worker, progress, |dir| {
+    with_bundle(state, title, worker, progress, |dir, stamped| {
         let token = token()?;
         // Until the save has answered, the saved project is not known to match the site.
         let mut kept = Kept::Failed(publish_ui::KEEPING_BROKE_OFF.to_string());
+        let (keeping, only_for_this) = keeping_for_stamp(keeping, stamped);
         let finished = crate::publish::update_tour(
             server,
             &token,
             dir,
             &target.tour_id,
             &target.chapter_id,
+            stamped,
             |f| {
                 progress(PUBLISH_WRITE_SHARE + f * (1.0 - PUBLISH_WRITE_SHARE));
                 !worker.is_cancelled()
             },
-            |up| kept = keep_recording(keeping, save, None, &|| true, server, up, state, title, &target.tour_title),
+            |up| {
+                kept = keep_recording(keeping.as_ref(), save, None, &|| true, server, up, state, title, &target.tour_title);
+                if stamped {
+                    note_tour_original(keeping.as_ref(), only_for_this, server, up, state, &kept);
+                }
+            },
             |images| {
                 worker.set_publishing(images);
                 !worker.is_cancelled()
@@ -662,6 +739,9 @@ pub(crate) struct ClipSpec {
     pub quality: u8,
     /// MP4 frame rate, as chosen in the export menu.
     pub fps: u32,
+    /// The workspace's uploads carry the stamp: set when Publish is pressed, from the window's
+    /// account answer. The uploaded clip and its preview are stamped, and the clean clip is kept.
+    pub stamp: Option<crate::originals::Stamping>,
 }
 
 /// A shared clip is an MP4 when ffmpeg is there, else a GIF.
@@ -706,7 +786,27 @@ fn prepare_and_share(clip: &ClipSpec, dir: &Path, server: &str, title: String, a
     // The page plays a clip in a loop, so a GIF loops too.
     let job = Job { frames, end_ms, width, height, format, quality: clip.quality, loop_forever: true, video_fps: clip.fps };
     let (rec, items, events, edit) = (&clip.rec, &clip.items, &clip.events, &clip.edit);
-    let exported = export::export(clip.rec.clone(), &job, &path, |src, img| video::decorate(rec, src, img, items, events, edit, true), |f| r.preparing(f));
+    let decorate = |src: usize, img: image::RgbaImage| video::decorate(rec, src, img, items, events, edit, true);
+    // A stamped upload: the stamp prepared once for the frame size, the clean clip and the stamped
+    // one made in one pass. A frame too small for the stamp means no stamp at all, as before.
+    let stamp = clip.stamp.as_ref().and_then(|s| mythicshot_editor::stamp::PreparedStamp::new(width, height).ok().map(|p| (s, p)));
+    let clean_path = dir.join(format!("clean.{}", format.extension()));
+    let exported = match &stamp {
+        Some((_, prepared)) => export::export_with_altered_copy(
+            clip.rec.clone(),
+            &job,
+            &clean_path,
+            &path,
+            decorate,
+            |img| {
+                // Every frame is the job's size, so this never refuses.
+                let _ = prepared.apply_in_place(img);
+            },
+            |f| r.preparing(f),
+        )
+        .map(|(_, stamped)| stamped),
+        None => export::export(clip.rec.clone(), &job, &path, decorate, |f| r.preparing(f)),
+    };
     if r.cancelled() {
         return Err(ShareError::Cancelled);
     }
@@ -715,15 +815,29 @@ fn prepare_and_share(clip: &ClipSpec, dir: &Path, server: &str, title: String, a
         return Err(ShareError::TooLarge(t));
     }
     let data = std::fs::read(&path).map_err(|_| ShareError::Failed("Could not read the prepared clip.".to_string()))?;
-    // The preview is the clip's first frame as it plays; a clip without one goes without.
+    // The preview is the clip's first frame as it plays, stamped when the clip is; a clip without one goes without.
     let preview = first.and_then(|src| {
         let mut reader = FrameReader::new(rec.clone()).ok()?;
-        let img = video::decorate(rec, src, reader.get(src).ok()?, items, events, edit, true);
+        let mut img = video::decorate(rec, src, reader.get(src).ok()?, items, events, edit, true);
+        if let Some((_, prepared)) = &stamp {
+            prepared.apply_in_place(&mut img).ok()?;
+        }
         share::preview_of(&img)
     });
     let token = token().map_err(ShareError::Failed)?;
     let item = share::Item { media: clip.media, data, width, height, duration_ms: Some(duration_ms), title, preview };
-    share::share(server, &token, &item, access, |sent, total| r.uploading(sent, total))
+    match &stamp {
+        Some((stamping, _)) => {
+            // The clean clip goes into the originals' folder now and is listed once the site has it.
+            let originals = crate::originals::Originals::here();
+            let clean = match &originals {
+                Some(o) => o.adopt(&clean_path, format.extension()),
+                None => Err(std::io::Error::other("no folder for clean originals")),
+            };
+            crate::originals::share_and_keep(server, &token, &item, access, stamping, originals.as_ref(), clean, |sent, total| r.uploading(sent, total))
+        }
+        None => share::share(server, &token, &item, access, |sent, total| r.uploading(sent, total)),
+    }
 }
 
 /// The tour and chapter a publish or a draft upload of a new tour or chapter from this editor
@@ -1381,7 +1495,7 @@ impl Editor {
         match v.picker.as_mut().and_then(|p| p.show(ctx)) {
             None => {}
             Some(PickerOutcome::Cancel) => v.picker = None,
-            Some(PickerOutcome::Upload { title, target, mode, tour_title, before, access }) => {
+            Some(PickerOutcome::Upload { title, target, mode, tour_title, before, access, stamp }) => {
                 let has_steps = tour::plan_steps(&v.rec, &v.edit, &v.events).is_ok();
                 match publish_ui::publish_blocked(v.job.is_some(), has_steps, &publish_ui::server(), &publish_ui::token_status(), publish_ui::token_site().as_deref()) {
                     Some(blocked) => {
@@ -1391,11 +1505,11 @@ impl Editor {
                     }
                     None => {
                         v.picker_left = v.picker.take();
-                        self.start_publish(title, target, mode, tour_title, before, access);
+                        self.start_publish(title, target, mode, tour_title, before, access, stamp);
                     }
                 }
             }
-            Some(PickerOutcome::Update { title, target, before }) => {
+            Some(PickerOutcome::Update { title, target, before, stamp }) => {
                 let has_steps = tour::plan_steps(&v.rec, &v.edit, &v.events).is_ok();
                 match publish_ui::publish_blocked(v.job.is_some(), has_steps, &publish_ui::server(), &publish_ui::token_status(), publish_ui::token_site().as_deref()) {
                     Some(blocked) => {
@@ -1405,7 +1519,7 @@ impl Editor {
                     }
                     None => {
                         v.picker_left = v.picker.take();
-                        self.start_update(title, target, before);
+                        self.start_update(title, target, before, stamp);
                     }
                 }
             }
@@ -1789,8 +1903,9 @@ impl Editor {
         let (width, height) = video::output_size(&v.rec, &v.edit);
         let (frames, end_ms) = video::plan(&v.rec, &v.edit);
         let duration_ms = clip_duration_ms(&frames, end_ms);
-        let clip = ClipSpec { rec: v.rec.clone(), items: self.doc.items().to_vec(), events: v.events.clone(), edit: v.edit.clone(), media, quality: v.quality, fps: v.fps };
-        let starter: crate::share_ui::Starter = Box::new(move |server, title, access| {
+        let mut clip = ClipSpec { rec: v.rec.clone(), items: self.doc.items().to_vec(), events: v.events.clone(), edit: v.edit.clone(), media, quality: v.quality, fps: v.fps, stamp: None };
+        let starter: crate::share_ui::Starter = Box::new(move |server, title, access, stamping| {
+            clip.stamp = stamping;
             // The job keeps the profile it starts with, whatever is switched to meanwhile.
             let pin = publish_ui::pin_for(&server);
             // Held until the job ends: its token is not ended at the site under it.
@@ -1836,13 +1951,14 @@ impl Editor {
     /// chapter on its own site, and never while another export runs. The project the editor
     /// was opened from stays its origin. `target.tour_title` is the tour's title as the site
     /// has it now: the result screen shows it, and the saved project takes it over.
-    fn start_update(&mut self, title: String, target: EditTarget, before: Before) {
-        self.start_update_with(title, target, before, publish_ui::pin(), &publish_ui::book(), Arc::new(publish_ui::token_for_pin));
+    fn start_update(&mut self, title: String, target: EditTarget, before: Before, stamp: Option<crate::originals::Stamping>) {
+        self.start_update_with(title, target, before, stamp, publish_ui::pin(), &publish_ui::book(), Arc::new(publish_ui::token_for_pin));
     }
 
     /// [`Editor::start_update`] with the active profile's pin, the profiles and the token source
     /// handed in, so a test runs the real path without the shared state.
-    fn start_update_with(&mut self, title: String, target: EditTarget, before: Before, pin: profiles::Pin, book: &profiles::Book, token: Arc<dyn Fn(&profiles::Pin) -> Result<String, String> + Send + Sync>) {
+    #[allow(clippy::too_many_arguments)]
+    fn start_update_with(&mut self, title: String, target: EditTarget, before: Before, stamp: Option<crate::originals::Stamping>, pin: profiles::Pin, book: &profiles::Book, token: Arc<dyn Fn(&profiles::Pin) -> Result<String, String> + Send + Sync>) {
         let Some(v) = self.video.as_ref() else { return };
         if v.job.is_some() {
             return;
@@ -1853,7 +1969,7 @@ impl Editor {
         if r.gone || !on_this_site(&r.key, &server) || !is_chapter(&target, &r.key) || !owned_by(&r, book) {
             return;
         }
-        let state = PublishState { profile: pin.profile.clone().unwrap_or_default(), rec: v.rec.clone(), items: self.doc.items().to_vec(), events: v.events.clone(), edit: v.edit.clone() };
+        let state = PublishState { profile: pin.profile.clone().unwrap_or_default(), rec: v.rec.clone(), items: self.doc.items().to_vec(), events: v.events.clone(), edit: v.edit.clone(), stamp };
         // A recording opened from a project is read from the project's folder, and may be saved
         // over it in place: the job holds the project open for as long as it runs, also past
         // this editor.
@@ -1882,7 +1998,8 @@ impl Editor {
 
     /// Upload the tour, keep its recording on this computer when the setting says so, then
     /// publish the tour when `mode` says so: see [`publish_job`].
-    fn start_publish(&mut self, title: String, target: Target, mode: Mode, tour_title: String, before: Before, access: Access) {
+    #[allow(clippy::too_many_arguments)]
+    fn start_publish(&mut self, title: String, target: Target, mode: Mode, tour_title: String, before: Before, access: Access, stamp: Option<crate::originals::Stamping>) {
         let Some(v) = self.video.as_ref() else { return };
         if v.job.is_some() {
             return;
@@ -1891,7 +2008,7 @@ impl Editor {
         let pin = publish_ui::pin();
         let pin_kept = pin.clone();
         let server = pin.server.clone();
-        let state = PublishState { profile: pin.profile.clone().unwrap_or_default(), rec: v.rec.clone(), items: self.doc.items().to_vec(), events: v.events.clone(), edit: v.edit.clone() };
+        let state = PublishState { profile: pin.profile.clone().unwrap_or_default(), rec: v.rec.clone(), items: self.doc.items().to_vec(), events: v.events.clone(), edit: v.edit.clone(), stamp };
         // A recording opened from a saved project is read from that project's folder.
         let open = v.origin.as_ref().map(|o| o.open.clone());
         let keeping = keeping_now();
@@ -2717,7 +2834,7 @@ mod tests {
             Item { id: 1, shape: Shape::Rect(Bounds::new(pt(30.0, 20.0), pt(90.0, 70.0))), style: Style::default(), frames: Some((1, 3)), pin: None },
             Item { id: 2, shape: Shape::Text { at: pt(40.0, 80.0), text: "Mind the gap".into() }, style: Style::default(), frames: None, pin: Some(steps[0].src as u32) },
         ];
-        PublishState { profile: String::new(), rec, items, events, edit }
+        PublishState { profile: String::new(), rec, items, events, edit, stamp: None }
     }
 
     fn store_in(root: &Path) -> Store {
@@ -4352,7 +4469,7 @@ mod tests {
         // The save of an update is handed no limit at all, so there is nothing it could measure:
         // the same save with one, as a new tour's, is what reports.
         let state = state_of(&ed);
-        let up = Published { tour_id: TOUR.into(), chapter_id: CH.into(), steps: 3, publish: None };
+        let up = Published { tour_id: TOUR.into(), chapter_id: CH.into(), steps: 3, publish: None, stamped: None };
         let read = std::cell::Cell::new(0);
         let totals = |store: &Store| {
             read.set(read.get() + 1);
@@ -4433,7 +4550,7 @@ mod tests {
     /// What an update started now in `ed` would send and save, as `start_update` takes it.
     fn state_of(ed: &Editor) -> PublishState {
         let v = ed.video.as_ref().unwrap();
-        PublishState { profile: String::new(), rec: v.rec.clone(), items: ed.doc.items().to_vec(), events: v.events.clone(), edit: v.edit.clone() }
+        PublishState { profile: String::new(), rec: v.rec.clone(), items: ed.doc.items().to_vec(), events: v.events.clone(), edit: v.edit.clone(), stamp: None }
     }
 
     /// Run the update job against `stub`, as the editor's job thread does, with the test token.
@@ -4826,11 +4943,11 @@ mod tests {
         });
         // Another profile's tour (by its stamp) is refused on this path too.
         ed.video.as_mut().unwrap().origin.as_mut().unwrap().profile = "pother".into();
-        ed.start_update_with(TITLE.into(), target(), Before::new_tour(), pin.clone(), &book, token.clone());
+        ed.start_update_with(TITLE.into(), target(), Before::new_tour(), None, pin.clone(), &book, token.clone());
         assert!(!ed.exporting());
         // Nobody's yet: the active profile at the recording's own address updates it.
         ed.video.as_mut().unwrap().origin.as_mut().unwrap().profile.clear();
-        ed.start_update_with(TITLE.into(), target(), Before::new_tour(), pin.clone(), &book, token);
+        ed.start_update_with(TITLE.into(), target(), Before::new_tour(), None, pin.clone(), &book, token);
         assert!(ed.exporting(), "Update tour starts");
         until_done(&mut ed);
         assert_eq!(ed.video.as_ref().unwrap().job_pin.as_ref(), Some(&pin));
@@ -4853,7 +4970,7 @@ mod tests {
             record.lock().unwrap().push(crate::profiles::holds::global().is_held(ID));
             Ok(TOKEN.to_string())
         });
-        ed.start_update_with(TITLE.into(), target(), Before::new_tour(), pin, &book, token);
+        ed.start_update_with(TITLE.into(), target(), Before::new_tour(), None, pin, &book, token);
         assert!(ed.exporting(), "Update tour starts");
         until_done(&mut ed);
         let seen = seen.lock().unwrap().clone();
@@ -4988,7 +5105,7 @@ mod tests {
         assert_eq!(dialog_for(v, server, TITLE.into()), Dialog::ChapterGone { title: TITLE.into(), target: target.clone() }, "a new chapter of its tour, or a new tour");
         assert!(replaceable(v).is_some_and(|r| r.gone));
         // Asked to replace it all the same, nothing starts.
-        ed.start_update(TITLE.into(), target.clone(), Before::new_tour());
+        ed.start_update(TITLE.into(), target.clone(), Before::new_tour(), None);
         assert!(!ed.exporting());
         // A new upload from this editor is a chapter the site has: Replace is offered for it.
         let other = ProjectKey { chapter_id: "ch_bbbbbbbbbbbbbbbbbbbbbbbb".into(), ..key };
@@ -5099,7 +5216,7 @@ mod tests {
         // And should it be asked all the same, the running job stays the only one.
         let (job, go, run) = waiting_job(|| Kept::Off);
         ed.video.as_mut().unwrap().job = Some(job);
-        ed.start_update(TITLE.into(), target(), Before::new_tour());
+        ed.start_update(TITLE.into(), target(), Before::new_tour(), None);
         let v = ed.video.as_ref().unwrap();
         assert!(v.job.as_ref().is_some_and(|j| !j.is_update()), "the job that was running is still the one");
         assert_ne!(ed.status_text(), Some("Updating tour… 0%"));
@@ -5125,14 +5242,14 @@ mod tests {
         // an update asked for all the same starts nothing.
         if !on_this_site(&key, &publish_ui::server()) {
             let sent = s.lines().len();
-            ed.start_update(TITLE.into(), target(), Before::new_tour());
+            ed.start_update(TITLE.into(), target(), Before::new_tour(), None);
             assert!(!ed.exporting());
             assert_eq!(s.lines().len(), sent);
         }
         // A new recording has no tour to update.
         let fresh_state = state(&tmp.path().join("fresh"));
         let mut fresh = editor_of(&fresh_state);
-        fresh.start_update(TITLE.into(), target(), Before::new_tour());
+        fresh.start_update(TITLE.into(), target(), Before::new_tour(), None);
         assert!(!fresh.exporting());
     }
 

@@ -1035,6 +1035,16 @@ impl Store {
     fn project_dir(&self, key: &ProjectKey) -> Option<PathBuf> {
         (is_folder_id(&key.tour_id) && is_folder_id(&key.chapter_id)).then(|| self.root.join(site_of(&key.server)).join(&key.tour_id).join(&key.chapter_id))
     }
+
+    /// [`Store::project_dir`], for the list of clean originals, which names a stamped tour's project.
+    pub fn dir_for(&self, key: &ProjectKey) -> Option<PathBuf> {
+        self.project_dir(key)
+    }
+
+    /// What the project in `dir` takes on disk, as the saved recordings count it.
+    pub fn project_bytes(dir: &Path) -> u64 {
+        bytes_in(dir)
+    }
 }
 
 impl OpenGuard {

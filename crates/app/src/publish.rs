@@ -154,6 +154,9 @@ pub struct Workspace {
     /// The id of the account the token belongs to (`account_id`), from a site version that sends
     /// it; today's sites do not.
     pub account: Option<String>,
+    /// Whether the workspace's uploads are to carry the Mythicshot stamp (`stamp_uploads`): only a
+    /// plain true says so; an older site leaves it out, which is false.
+    pub stamp_uploads: bool,
 }
 
 /// An id as a site writes it: plain text or a whole number, short and without control characters.
@@ -225,6 +228,9 @@ pub struct Published {
     pub steps: usize,
     /// Only a replace gets one; None for a new tour or a new chapter.
     pub publish: Option<PublishAdvice>,
+    /// Only for an upload sent with `stamped: true`: whether the site stored the mark (its
+    /// answer to the create); None for an upload sent without it.
+    pub stamped: Option<bool>,
 }
 
 /// A tour that went public: its step count and its link, when the server gave a usable one.
@@ -468,7 +474,8 @@ pub fn publish_tour(server: &str, token: &str, tour_id: &str, progress: impl FnM
 /// upload is in, the answer is `Ok` and says whether the tour is public, and who can view it
 /// when the site says it is restricted. `uploaded` is called once, when the commit has answered
 /// and before the publish step: with what the site made of the upload, and never for an upload
-/// that failed or was cancelled.
+/// that failed or was cancelled. `stamped`: the bundle's pictures carry the Mythicshot stamp, and
+/// the create says so ([`Published::stamped`] then says what the site stored).
 #[allow(clippy::too_many_arguments)]
 pub fn upload_and_publish_as(
     server: &str,
@@ -477,11 +484,12 @@ pub fn upload_and_publish_as(
     target: &Target,
     publish_now: bool,
     access: &access::Access,
+    stamped: bool,
     upload_progress: impl FnMut(f32) -> bool,
     uploaded: impl FnOnce(&Published),
     publish_progress: impl FnMut(Option<Images>) -> bool,
 ) -> Result<(Finished, PublishedAs), String> {
-    Client::new(server, token, Timeouts::default())?.upload_and_publish_as(dir, target, publish_now, access, PUBLISH_PAUSE, upload_progress, uploaded, publish_progress)
+    Client::new(server, token, Timeouts::default())?.stamping(stamped).upload_and_publish_as(dir, target, publish_now, access, PUBLISH_PAUSE, upload_progress, uploaded, publish_progress)
 }
 
 /// Updates a tour over the same link: replaces the chapter `chapter_id` of `tour_id` with the
@@ -495,6 +503,7 @@ pub fn upload_and_publish_as(
 /// `uploaded` is called exactly once, when the commit has answered and before anything is
 /// published, whatever the site says about publishing; never for an update that failed or was
 /// cancelled. A panic in it is caught: the update's outcome is reported all the same.
+/// `stamped`: the bundle's pictures carry the Mythicshot stamp, and the create says so.
 /// Blocks like [`upload_bundle`].
 #[allow(clippy::too_many_arguments)]
 pub fn update_tour(
@@ -503,11 +512,12 @@ pub fn update_tour(
     dir: &Path,
     tour_id: &str,
     chapter_id: &str,
+    stamped: bool,
     upload_progress: impl FnMut(f32) -> bool,
     uploaded: impl FnOnce(&Published),
     publish_progress: impl FnMut(Option<Images>) -> bool,
 ) -> Result<Finished, String> {
-    Client::new(server, token, Timeouts::default())?.update_tour(dir, tour_id, chapter_id, PUBLISH_PAUSE, upload_progress, uploaded, publish_progress)
+    Client::new(server, token, Timeouts::default())?.stamping(stamped).update_tour(dir, tour_id, chapter_id, PUBLISH_PAUSE, upload_progress, uploaded, publish_progress)
 }
 
 /// Whether `error` (from [`update_tour`]) says the chapter is no longer part of its tour.
@@ -815,6 +825,8 @@ struct Client {
     token: Option<Token>,
     agent: AgentDebug,
     timeouts: Timeouts,
+    /// A tour upload says its pictures carry the Mythicshot stamp (`stamped: true` on its create).
+    stamped: bool,
 }
 
 /// Adds the `Authorization` header when the client has a token, and nothing otherwise.
@@ -944,7 +956,13 @@ impl Client {
             .user_agent("Mythicshot")
             .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
             .build();
-        Ok(Client { base, token, agent: AgentDebug(config.new_agent()), timeouts })
+        Ok(Client { base, token, agent: AgentDebug(config.new_agent()), timeouts, stamped: false })
+    }
+
+    /// The client for a tour upload whose pictures carry the stamp (`on`), or not.
+    fn stamping(mut self, on: bool) -> Client {
+        self.stamped = on;
+        self
     }
 
     /// One request to `path` on the configured server, with the token. Never retried here.
@@ -1041,7 +1059,8 @@ impl Client {
         let version = v.get("version").and_then(Value::as_str).filter(|s| is_version(s)).map(str::to_string);
         let id = id_text(v.get("workspace_id"));
         let account = id_text(v.get("account_id"));
-        Ok(Workspace { name, version, id, account })
+        let stamp_uploads = v.get("stamp_uploads").and_then(Value::as_bool).unwrap_or(false);
+        Ok(Workspace { name, version, id, account, stamp_uploads })
     }
 
     fn list_tours(&self) -> Result<Vec<RemoteTour>, String> {
@@ -1100,6 +1119,10 @@ impl Client {
         if let Some(logo) = bundle.logo.as_ref().filter(|l| l.bytes > 0) {
             create["logo_bytes"] = json!(logo.bytes);
         }
+        // Only for pictures that carry the stamp; without it the body is as it always was.
+        if self.stamped {
+            create["stamped"] = json!(true);
+        }
         let body = serde_json::to_vec(&create).map_err(|_| "Could not read tour.json.".to_string())?;
         let reply = self.send(Method::Post, "/api/v1/uploads", Some(("application/json", &body))).map_err(|t| format!("{what}: {}.", t.0))?;
         if !matches!(target, Target::New) && Self::says_no_such_tour(&reply) {
@@ -1128,13 +1151,15 @@ impl Client {
         let reply = self.check(what, reply)?;
         let answer = reply.json().ok_or_else(|| not_understood(what))?;
         let id = answer.get("upload_id").and_then(Value::as_str).filter(|id| is_upload_id(id)).ok_or_else(|| not_understood(what))?.to_string();
+        // What the site stored of the mark: a plain true only; anything else is false.
+        let stored_mark = self.stamped.then(|| answer.get("stamped").and_then(Value::as_bool) == Some(true));
 
         // From here every exit but a successful commit, a panic included, sends exactly one abort.
         let guard = AbortGuard::new(self, format!("/api/v1/uploads/{id}"));
         let parts = if replace { Parts::of_replace(&answer, &bundle).ok_or_else(|| not_understood(what))? } else { Parts { have: Vec::new(), logo: bundle.logo.is_some() } };
         let total = (bundle.steps.len() - parts.have.len() + usize::from(parts.logo) + 2) as f32;
         let mut done = 1.0;
-        let published = self.send_parts(&id, dir, &bundle, &parts, target, &mut |advance| {
+        let mut published = self.send_parts(&id, dir, &bundle, &parts, target, &mut |advance| {
             if advance {
                 let go = progress(done / total);
                 done += 1.0;
@@ -1145,6 +1170,7 @@ impl Client {
             }
         })?;
         guard.disarm();
+        published.stamped = stored_mark;
         progress(1.0);
         Ok(published)
     }
@@ -1259,7 +1285,7 @@ impl Client {
             }
             Target::New | Target::Chapter(_) => None,
         };
-        Ok(Published { tour_id, chapter_id, steps, publish })
+        Ok(Published { tour_id, chapter_id, steps, publish, stamped: None })
     }
 }
 
@@ -2305,7 +2331,7 @@ pub(crate) mod tests {
             let seen = seen.into_inner();
             assert_eq!(seen.len(), 1);
             let (up, lines) = &seen[0];
-            assert_eq!(up, &Published { tour_id: TOUR.into(), chapter_id: CH.into(), steps: 2, publish: None });
+            assert_eq!(up, &Published { tour_id: TOUR.into(), chapter_id: CH.into(), steps: 2, publish: None, stamped: None });
             assert!(lines.last().is_some_and(|l| l.ends_with("/commit")), "the commit had answered: {lines:?}");
             assert!(!lines.iter().any(|l| l == PUBLISH), "and the publish step had not begun");
         }
@@ -2462,7 +2488,7 @@ pub(crate) mod tests {
     fn upload_sends_create_then_each_image_then_commit() {
         let s = stub(platform);
         let out = upload(&s, 2, false, &Target::New).unwrap();
-        assert_eq!(out, Published { tour_id: "tour_aaaaaaaaaaaaaaaaaaaaaaaa".into(), chapter_id: CH.into(), steps: 2, publish: None });
+        assert_eq!(out, Published { tour_id: "tour_aaaaaaaaaaaaaaaaaaaaaaaa".into(), chapter_id: CH.into(), steps: 2, publish: None, stamped: None });
         assert_eq!(
             s.lines(),
             [
@@ -3258,12 +3284,12 @@ pub(crate) mod tests {
         for target in [Target::New, Target::Chapter(TOUR.into())] {
             let s = stub(platform);
             let out = upload(&s, 2, false, &target).unwrap();
-            assert_eq!(out, Published { tour_id: TOUR.into(), chapter_id: CH.into(), steps: 2, publish: None }, "{target:?}");
+            assert_eq!(out, Published { tour_id: TOUR.into(), chapter_id: CH.into(), steps: 2, publish: None, stamped: None }, "{target:?}");
         }
         for (advice, means) in [("draft", PublishAdvice::Draft), ("ready", PublishAdvice::Ready), ("other_changes", PublishAdvice::OtherChanges)] {
             let s = replace_stub("[]", false, advice, |_| reply(200, LIVE));
             let out = upload(&s, 2, false, &replace_target()).unwrap();
-            assert_eq!(out, Published { tour_id: TOUR.into(), chapter_id: CH.into(), steps: 3, publish: Some(means) });
+            assert_eq!(out, Published { tour_id: TOUR.into(), chapter_id: CH.into(), steps: 3, publish: Some(means), stamped: None });
         }
         // An id that is not one is never handed on: it names a folder later.
         let other_tour = r#"{"tour_id":"tour_bbbbbbbbbbbbbbbbbbbbbbbb","chapter_id":"ch_0123456789abcdef01234567","steps":2,"publish":"ready"}"#;
@@ -3320,7 +3346,7 @@ pub(crate) mod tests {
         errors.push(update(&stub(move |_, _| Answer::Reply(201, e2.clone(), vec![])), dir.path()).unwrap_err());
         errors.push(update(&stub(|_, _| Answer::Drop), dir.path()).unwrap_err());
         errors.push(update(&stub(|_, _| reply(302, "")), dir.path()).unwrap_err());
-        errors.push(update_tour("http://example.com", TOKEN, dir.path(), TOUR, CH, |_| true, |_| {}, |_| true).unwrap_err());
+        errors.push(update_tour("http://example.com", TOKEN, dir.path(), TOUR, CH, false, |_| true, |_| {}, |_| true).unwrap_err());
         // The publish step's error is part of a result that is shown, too.
         let s = replace_stub("[]", false, "ready", move |_| Answer::Reply(500, echo.clone(), vec![]));
         match update(&s, dir.path()).unwrap().outcome {
@@ -4086,11 +4112,11 @@ pub(crate) mod tests {
     #[test]
     fn the_workspace_answer_gives_the_name_and_the_version_when_the_site_tells() {
         let s = stub(|_, _| reply(200, r#"{"workspace":"Acme","version":"0.1.1"}"#));
-        assert_eq!(workspace(&s.base, TOKEN).unwrap(), Workspace { name: "Acme".into(), version: Some("0.1.1".into()), id: None, account: None });
+        assert_eq!(workspace(&s.base, TOKEN).unwrap(), Workspace { name: "Acme".into(), version: Some("0.1.1".into()), id: None, account: None, stamp_uploads: false });
         assert_eq!(s.lines(), ["GET /api/v1/me"]);
         // A site of version 0.1.0 does not say.
         let s = stub(platform);
-        assert_eq!(workspace(&s.base, TOKEN).unwrap(), Workspace { name: "Acme".into(), version: None, id: None, account: None });
+        assert_eq!(workspace(&s.base, TOKEN).unwrap(), Workspace { name: "Acme".into(), version: None, id: None, account: None, stamp_uploads: false });
         // Something that is not a version is not shown as one.
         for odd in [r#""""#, r#""latest""#, r#""1.0 <b>""#, "7", r#""0.1.1-with-a-very-long-suffix""#, "null"] {
             let s = stub(move |_, _| reply(200, &format!(r#"{{"workspace":"Acme","version":{odd}}}"#)));

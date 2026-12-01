@@ -29,7 +29,7 @@ fn media_site(create: impl Fn() -> Option<String> + Send + 'static) -> Stub {
 
 fn spec(root: &Path, media: share::MediaType) -> ClipSpec {
     let state = state(root);
-    ClipSpec { rec: state.rec, items: state.items, events: state.events, edit: state.edit, media, quality: 80, fps: 10 }
+    ClipSpec { rec: state.rec, items: state.items, events: state.events, edit: state.edit, media, quality: 80, fps: 10, stamp: None }
 }
 
 /// Run the clip job as the window does, in a dialog that follows it, until it ends.
