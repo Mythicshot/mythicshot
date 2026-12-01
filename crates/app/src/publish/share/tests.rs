@@ -117,6 +117,53 @@ fn an_image_is_created_sent_previewed_and_committed_and_answers_the_link() {
     assert_eq!(r.reports.last(), Some(&(1000, 1000)));
 }
 
+/// The stand-in site as the real one answers `stamped` (platform 0.1.102, src/stamped.ts): stored
+/// true only while the workspace is on its trial (`trial`), false on a paid one, and said back
+/// only when the request sent it; `old` is a site from before, which ignores the field.
+fn stamp_site(trial: bool, old: bool) -> Stub {
+    site(2_000_000, "https://img.example.com/i/abcdefghijklmnopqrst", move |req, _| {
+        if req.line != CREATE {
+            return None;
+        }
+        let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+        let bytes = body.get("bytes").and_then(Value::as_u64).unwrap_or(1);
+        let mut answer = json!({ "id": MED, "parts": bytes.div_ceil(2_000_000), "part_bytes": 2_000_000 });
+        if !old && let Some(said) = body.get("stamped").and_then(Value::as_bool) {
+            answer["stamped"] = json!(said && trial);
+        }
+        Some(reply(201, &answer.to_string()))
+    })
+}
+
+fn run_stamped(s: &Stub, item: &Item) -> Result<Shared, ShareError> {
+    share_stamped_with(&client(s), item, &Access::Public, true, &mut |_, _| true, &|_| {})
+}
+
+#[test]
+fn a_stamped_image_says_so_at_the_create_and_reads_back_what_was_stored() {
+    let s = stamp_site(true, false);
+    let item = image(1000);
+    let shared = run_stamped(&s, &item).unwrap();
+    assert_eq!(shared.stamped, Some(true));
+    // The same requests as an unstamped share, in the same order: only the create's body differs.
+    assert_eq!(s.lines(), vec![CREATE.to_string(), CAPS.to_string(), part(0), PREVIEW.to_string(), COMMIT.to_string()]);
+    assert_eq!(created_body(&s), json!({ "kind": "image", "content_type": "image/png", "bytes": 1000, "width": 1920, "height": 1080, "title": "Loot window, settings tab", "stamped": true }));
+    assert_eq!(s.requests()[2].body, item.data, "the part is the file as given: the stamped one");
+}
+
+#[test]
+fn a_paid_workspace_stores_no_mark_and_an_older_site_says_nothing() {
+    let paid = stamp_site(false, false);
+    assert_eq!(run_stamped(&paid, &image(100)).unwrap().stamped, Some(false));
+    let old = stamp_site(true, true);
+    assert_eq!(run_stamped(&old, &clip(100)).unwrap().stamped, Some(false), "no answer is no mark");
+    // Without stamping the body has no such field at all, and the answer is not read for it.
+    let s = stamp_site(true, false);
+    let r = run(&s, &image(100), |_, _| true);
+    assert_eq!(r.result.unwrap().stamped, None);
+    assert!(created_body(&s).get("stamped").is_none());
+}
+
 #[test]
 fn a_clip_goes_in_parts_of_the_length_the_site_names_in_order() {
     let s = site(4, "/r/abcdefghijklmnopqrst", |_, _| None);

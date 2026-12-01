@@ -1264,3 +1264,6 @@ fn every_label_fits_its_button_in_the_interface_font() {
         assert!(checked >= 1, "the buttons were checked: {checked}");
     }
 }
+
+#[path = "stamp_tests.rs"]
+mod stamp_tests;

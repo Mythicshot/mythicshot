@@ -4127,6 +4127,73 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn only_a_plain_true_asks_for_stamped_uploads() {
+        for (said, want) in [("true", true), ("false", false), ("1", false), (r#""true""#, false), ("null", false)] {
+            let s = stub(move |_, _| reply(200, &format!(r#"{{"workspace":"Acme","workspace_id":"ws_1","stamp_uploads":{said}}}"#)));
+            let ws = workspace(&s.base, TOKEN).unwrap();
+            assert_eq!(ws.stamp_uploads, want, "{said}");
+            assert_eq!(ws.id.as_deref(), Some("ws_1"));
+        }
+        // An older site says nothing: no stamp.
+        assert!(!workspace(&stub(platform).base, TOKEN).unwrap().stamp_uploads);
+    }
+
+    /// The upload route as the real site answers `stamped` (platform 0.1.102): stored true only
+    /// on a trial (`trial`), said back only when sent; every other route as the platform does.
+    fn stamping_platform(trial: bool) -> impl Fn(&Req, usize) -> Answer + Send + 'static {
+        move |req, seen| {
+            if req.line != "POST /api/v1/uploads" {
+                return platform(req, seen);
+            }
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let mut answer = json!({ "upload_id": UP, "steps": 2 });
+            if let Some(said) = body.get("stamped").and_then(Value::as_bool) {
+                answer["stamped"] = json!(said && trial);
+            }
+            reply(201, &answer.to_string())
+        }
+    }
+
+    #[test]
+    fn a_stamped_tour_says_so_at_the_create_and_the_commit_reports_what_was_stored() {
+        for (trial, stored) in [(true, Some(true)), (false, Some(false))] {
+            let s = stub(stamping_platform(trial));
+            let dir = bundle(2, true);
+            let up = client(&s).stamping(true).upload_bundle(dir.path(), &Target::New, |_| true).unwrap();
+            assert_eq!(up.stamped, stored);
+            let create: Value = serde_json::from_slice(&s.requests()[0].body).unwrap();
+            assert_eq!(create["stamped"], json!(true));
+        }
+        // The same tour unstamped: exactly the requests and bodies of before, no field at all.
+        let plain = stub(stamping_platform(true));
+        let marked = stub(stamping_platform(true));
+        let dir = bundle(2, true);
+        let a = client(&plain).upload_bundle(dir.path(), &Target::New, |_| true).unwrap();
+        client(&marked).stamping(true).upload_bundle(dir.path(), &Target::New, |_| true).unwrap();
+        assert_eq!(a.stamped, None);
+        assert_eq!(plain.lines(), marked.lines(), "stamping adds no request");
+        let (p, m) = (plain.requests(), marked.requests());
+        let (pc, mut mc): (Value, Value) = (serde_json::from_slice(&p[0].body).unwrap(), serde_json::from_slice(&m[0].body).unwrap());
+        assert!(pc.get("stamped").is_none());
+        mc.as_object_mut().unwrap().remove("stamped");
+        assert_eq!(pc, mc, "only the field differs");
+        for (x, y) in p.iter().zip(&m).skip(1) {
+            assert_eq!(x.body, y.body);
+        }
+    }
+
+    #[test]
+    fn a_stamped_replace_sends_the_mark_with_its_hashes() {
+        let s = stub(stamping_platform(true));
+        let dir = bundle(2, false);
+        let target = Target::Replace { tour_id: TOUR.into(), chapter_id: CH.into() };
+        let _ = client(&s).stamping(true).upload_bundle(dir.path(), &target, |_| true);
+        let create: Value = serde_json::from_slice(&s.requests()[0].body).unwrap();
+        assert_eq!(create["stamped"], json!(true));
+        assert_eq!(create["sha256"].as_array().map(Vec::len), Some(2), "the hashes are of the files as sent");
+    }
+
+    #[test]
     fn the_tour_list_gives_links_and_dates_and_an_older_site_gives_neither() {
         let s = stub(|_, _| {
             reply(

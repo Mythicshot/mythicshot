@@ -989,6 +989,55 @@ mod tests {
         assert_eq!(std::fs::read(plain.join("step-001.png")).unwrap(), std::fs::read(moved_dir.join("step-001.png")).unwrap(), "the picture is the same");
     }
 
+    /// The files of a bundle folder by name, tour.json and index.html included.
+    fn files_of(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        std::fs::read_dir(dir).unwrap().flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap())).collect()
+    }
+
+    #[test]
+    fn a_stamped_bundle_carries_the_stamp_in_every_step_and_is_the_same_every_time() {
+        let r = rec();
+        let tmp = tempfile::tempdir().unwrap();
+        let (clean, a, b) = (tmp.path().join("clean"), tmp.path().join("a"), tmp.path().join("b"));
+        let ev = clicks();
+        write_bundle(&r, &[], &ev, &edit(&r), "t", &clean, flat, |_| true).unwrap();
+        let (_, stamped_a) = write_bundle_stamped(&r, &[], &ev, &edit(&r), "t", &a, flat, |_| true).unwrap();
+        let (_, stamped_b) = write_bundle_stamped(&r, &[], &ev, &edit(&r), "t", &b, flat, |_| true).unwrap();
+        assert!(stamped_a && stamped_b);
+        // The same recording gives the same files: an update finds its unchanged steps held.
+        assert_eq!(files_of(&a), files_of(&b));
+        let (c, s) = (read_json(&clean), read_json(&a));
+        let steps = s["steps"].as_array().unwrap();
+        assert!(!steps.is_empty());
+        for (i, step) in steps.iter().enumerate() {
+            let name = step["image"].as_str().unwrap();
+            let marked = std::fs::read(a.join(name)).unwrap();
+            assert_eq!(marked.len() as u64, step["bytes"].as_u64().unwrap(), "the manifest gives the stamped file's size");
+            assert_ne!(marked, std::fs::read(clean.join(c["steps"][i]["image"].as_str().unwrap())).unwrap(), "step {i} carries the stamp");
+            // The stamp is in the bottom right corner, where the clean picture is flat grey.
+            let img = image::load_from_memory(&marked).unwrap().to_rgba8();
+            let l = mythicshot_editor::stamp::stamp_layout(img.width(), img.height()).unwrap();
+            let p = img.get_pixel(l.x + l.width / 2, l.y + l.height / 2).0;
+            assert_ne!([p[0], p[1], p[2]], [200, 200, 200]);
+            assert_eq!((step["width"].as_u64(), step["height"].as_u64()), (c["steps"][i]["width"].as_u64(), c["steps"][i]["height"].as_u64()));
+        }
+    }
+
+    #[test]
+    fn a_step_too_small_for_the_stamp_leaves_the_whole_bundle_clean() {
+        // A recording of a sliver no stamp fits.
+        let r = Recording::timing_only(30, 20, &[0, 500, 1000], 1500);
+        let tmp = tempfile::tempdir().unwrap();
+        let (clean, tried) = (tmp.path().join("clean"), tmp.path().join("tried"));
+        let tiny = |_: usize| -> Result<RgbaImage, String> { Ok(RgbaImage::from_pixel(30, 20, image::Rgba([200, 200, 200, 255]))) };
+        let e = edit(&r);
+        let ev = [left(250, 5, 5), left(750, 20, 10)];
+        write_bundle(&r, &[], &ev, &e, "t", &clean, tiny, |_| true).unwrap();
+        let (_, stamped) = write_bundle_stamped(&r, &[], &ev, &e, "t", &tried, tiny, |_| true).unwrap();
+        assert!(!stamped);
+        assert_eq!(files_of(&clean), files_of(&tried), "exactly the clean bundle");
+    }
+
     fn flat(_: usize) -> Result<RgbaImage, String> { Ok(RgbaImage::from_pixel(100, 80, image::Rgba([200, 200, 200, 255]))) }
     fn read_json(dir: &Path) -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(dir.join("tour.json")).unwrap()).unwrap() }
 
