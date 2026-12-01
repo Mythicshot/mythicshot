@@ -8,12 +8,19 @@
 //!
 //! The size and placement are in [`rule`]. The artwork is the small mark drawn as vector shapes
 //! ([`MARK_POLYGONS`], [`MARK_PUPIL`]) and the site's own wordmark picture ([`WORDMARK_PNG`]),
-//! scaled down with a Lanczos filter; it is never scaled up, since the largest stamp's name is
-//! smaller than the picture.
+//! resampled with a Lanczos filter: scaled down on every picture up to a little past 4K, scaled
+//! up (and a little softer) on larger ones, whose stamp's name is more than 72 pixels tall.
 //!
 //! For a single picture call [`stamped`]. For every frame of a clip, prepare the stamp once for
 //! the frame size ([`PreparedStamp::new`]) and apply it to each frame: the prepared chip is a small
 //! premultiplied picture, and applying it touches only the chip's own pixels, with no allocation.
+//!
+//! What is the same every time: the same build on the same machine gives the same bytes for the
+//! same picture, and the chip depends only on its height and whether it carries the name. Another
+//! CPU or operating system may draw the prepared chip a level differently in a few pixels (its
+//! anti-aliasing and the wordmark's resampling run in floating point), so hashes of stamped files
+//! are comparable only on the machine that made them: a mismatch elsewhere means the picture is
+//! sent again, never that anything is corrupt.
 
 use std::sync::OnceLock;
 
@@ -58,10 +65,13 @@ const INK: [u8; 3] = [0x16, 0x12, 0x1c];
 /// page shows it, then carried back to the picture's own pixels.
 ///
 /// 1. The page's view: the picture shrunk to fit a [`STAGE_WIDTH`] x [`STAGE_HEIGHT`] stage, never
-///    enlarged (`s = min(1, 1280 / w, 720 / h)`), so it is `w * s` CSS pixels wide.
+///    enlarged (`s = min(1, 1280 / w, 720 / h)`), so it is `w * s` CSS pixels wide. A picture more
+///    than [`TALL_RATIO`] times as tall as wide (a long full-page capture) is fitted by its width
+///    alone (`s = min(1, 1280 / w)`): a page scrolls through it rather than shrinking it whole.
 /// 2. The site's chip height there: `clamp(16, 14 + 0.78 % of that width, 24)` CSS pixels; the
 ///    name shows only when that width is over 375 (else the mark alone).
-/// 3. In the picture's pixels: that height divided by `s`, at most [`MAX_HEIGHT_PX`].
+/// 3. In the picture's pixels: that height divided by `s`, with no cap, so the stamp keeps its
+///    share of the picture at any size and enlarging a picture never makes its stamp smaller.
 /// 4. The chip is at most a quarter of the picture wide (the site's 25cqw) and, here, at most a
 ///    quarter of it tall: a chip with the name that would be wider drops the name; the mark alone
 ///    shrinks to fit. Under [`MIN_HEIGHT_PX`] the picture is left without a stamp.
@@ -69,9 +79,14 @@ const INK: [u8; 3] = [0x16, 0x12, 0x1c];
 ///    square, a gap of 0.22, the name 0.62 tall; the chip sits 0.42 of its height from the right
 ///    and bottom edges, its ends fully round.
 pub mod rule {
-    /// The stage a page shows a picture in, in CSS pixels.
+    /// The stage a page is taken to show a picture in, in CSS pixels. This is the app's own
+    /// choice, not the site's: the site sizes its stamp by the width the picture is shown at and
+    /// has no stage. A typical page shows a screenshot about this size or smaller, so the stamp
+    /// errs on the visible side.
     pub const STAGE_WIDTH: f64 = 1280.0;
     pub const STAGE_HEIGHT: f64 = 720.0;
+    /// A picture more than this many times as tall as wide is fitted to the stage by its width alone.
+    pub const TALL_RATIO: f64 = 3.0;
     /// The site's chip height: clamp(MIN, BASE + PER_WIDTH * width, MAX), CSS pixels.
     pub const CSS_MIN: f64 = 16.0;
     pub const CSS_BASE: f64 = 14.0;
@@ -79,8 +94,6 @@ pub mod rule {
     pub const CSS_MAX: f64 = 24.0;
     /// Below this width as shown (CSS pixels), the site shows the mark alone.
     pub const NARROW_CSS: f64 = 375.0;
-    /// The largest chip, picture pixels: the size on a 3840 x 2160 picture.
-    pub const MAX_HEIGHT_PX: f64 = 72.0;
     /// The smallest chip worth drawing, picture pixels; below it the picture is not stamped.
     pub const MIN_HEIGHT_PX: u32 = 10;
     /// The chip's largest share of the picture's width and height.
@@ -173,11 +186,15 @@ fn parts(width: u32, height: u32) -> Result<Parts, NotStamped> {
     if width == 0 || height == 0 {
         return Err(too_small);
     }
+    if buffer_len(width, height).is_none() {
+        return Err(NotStamped::TooLarge { width, height });
+    }
     let (w, h) = (width as f64, height as f64);
-    let s = 1f64.min(rule::STAGE_WIDTH / w).min(rule::STAGE_HEIGHT / h);
+    let by_width = 1f64.min(rule::STAGE_WIDTH / w);
+    let s = if h > rule::TALL_RATIO * w { by_width } else { by_width.min(rule::STAGE_HEIGHT / h) };
     let shown = w * s;
     let css = (rule::CSS_BASE + rule::CSS_PER_WIDTH * shown).clamp(rule::CSS_MIN, rule::CSS_MAX);
-    let mut chip = (css / s).min(rule::MAX_HEIGHT_PX);
+    let mut chip = css / s;
     let max_w = w * rule::MAX_SHARE;
     let max_h = h * rule::MAX_SHARE;
     let word_units = rule::PAD_LEFT + rule::MARK + rule::GAP + rule::WORD * WORDMARK_SIZE.0 as f64 / WORDMARK_SIZE.1 as f64 + rule::PAD_RIGHT;
@@ -202,9 +219,16 @@ fn parts(width: u32, height: u32) -> Result<Parts, NotStamped> {
     let hf = ch as f32;
     let size = hf * rule::MARK as f32;
     let mark = (hf * rule::PAD_LEFT as f32, (hf - size) / 2.0, size);
-    let edge = (ch as f64 / css).max(1.0) as f32;
+    // The site's one CSS pixel at the largest chip, in whole pixels: the chip then depends only on
+    // its height and whether it carries the name.
+    let edge = (ch as f64 / rule::CSS_MAX).round().max(1.0) as f32;
     let layout = StampLayout { x: width - inset - cw, y: height - inset - ch, width: cw, height: ch, inset, wordmark: word_box.is_some() };
     Ok(Parts { layout, mark, word: word_box, edge })
+}
+
+/// `width * height * 4`, when that can be counted and held in memory at all.
+fn buffer_len(width: u32, height: u32) -> Option<usize> {
+    (width as usize).checked_mul(height as usize)?.checked_mul(4).filter(|n| *n <= isize::MAX as usize)
 }
 
 /// Where the stamp goes on a picture of this size, or why it does not.
@@ -314,16 +338,22 @@ impl PreparedStamp {
     /// Draws the stamp into a raw RGBA buffer (straight alpha, rows packed, `width * height * 4`
     /// bytes). A buffer of another size is refused and left as it was.
     pub fn apply_to_rgba(&self, rgba: &mut [u8], width: u32, height: u32) -> Result<(), NotStamped> {
-        if (width, height) != self.size || rgba.len() != width as usize * height as usize * 4 {
+        if (width, height) != self.size {
             return Err(NotStamped::WrongSize { prepared: self.size, picture: (width, height) });
+        }
+        let expected = buffer_len(width, height);
+        if expected != Some(rgba.len()) {
+            return Err(NotStamped::BufferLength { expected, got: rgba.len() });
         }
         let l = self.layout;
         let stride = width as usize * 4;
         let row = l.width as usize * 4;
+        // Inside the checked length, since the chip lies inside the picture; checked all the same.
+        let bad = NotStamped::BufferLength { expected, got: rgba.len() };
         for y in 0..l.height as usize {
             let src = &self.chip[y * row..(y + 1) * row];
-            let start = (l.y as usize + y) * stride + l.x as usize * 4;
-            let dst = &mut rgba[start..start + row];
+            let start = (l.y as usize + y).checked_mul(stride).and_then(|s| s.checked_add(l.x as usize * 4)).ok_or(bad)?;
+            let dst = rgba.get_mut(start..start.checked_add(row).ok_or(bad)?).ok_or(bad)?;
             for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
                 over(d, s);
             }
