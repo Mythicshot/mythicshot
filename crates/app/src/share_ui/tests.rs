@@ -357,7 +357,8 @@ fn a_whole_share_through_the_window_ends_with_the_link_copied() {
     assert_eq!(settle(&mut d, &mut |t| copy(&log, t)), Some(ShareAction::Status("The image is online".into())));
     assert_eq!(log.borrow().as_slice(), ["https://img.example.com/i/abcdefghijklmnopqrst".to_string()]);
     let lines = s.lines();
-    assert_eq!(lines.len(), 4, "{lines:?}");
+    // Create, the question whether the site takes parts straight to storage (this one does not), the part, the preview, the commit.
+    assert_eq!(lines.len(), 5, "{lines:?}");
     assert_eq!(serde_json::from_slice::<serde_json::Value>(&s.requests()[0].body).unwrap()["title"], "Red");
 }
 
