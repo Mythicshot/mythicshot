@@ -657,6 +657,9 @@ pub struct Run {
     cancel: AtomicBool,
     done: AtomicBool,
     dir: Mutex<Option<PathBuf>>,
+    /// Every temporary folder the job named, for a test to see that each is gone.
+    #[cfg(test)]
+    dirs: Mutex<Vec<PathBuf>>,
     /// Set once the upload is in and the publish step runs: the images copied so far, when known.
     publishing: Mutex<Option<Option<Images>>>,
     /// Who can view the tour, as far as this publish goes.
@@ -806,9 +809,19 @@ impl Run {
     }
 
     pub fn set_dir(&self, dir: Option<PathBuf>) {
+        #[cfg(test)]
+        if let (Some(d), Ok(mut all)) = (&dir, self.dirs.lock()) {
+            all.push(d.clone());
+        }
         if let Ok(mut d) = self.dir.lock() {
             *d = dir;
         }
+    }
+
+    /// Every temporary folder this job named.
+    #[cfg(test)]
+    pub fn dirs_named(&self) -> Vec<PathBuf> {
+        self.dirs.lock().map(|d| d.clone()).unwrap_or_default()
     }
 
     /// The publish has ended and removed its folder.

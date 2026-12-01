@@ -193,6 +193,60 @@ fn the_lock_is_a_system_lock_on_a_file_that_stays() {
     assert!(lock.is_file());
 }
 
+#[test]
+fn a_held_lock_fails_the_change_after_about_five_seconds() {
+    let (_t, o) = folder();
+    o.commit(o.put_bytes("png", b"x").unwrap(), draft(Kind::Image, "med_1")).unwrap();
+    let held = std::fs::OpenOptions::new().read(true).write(true).open(o.dir().join("originals.lock")).unwrap();
+    held.lock().unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(o.delete_all(), Err("Mythicshot could not change its list of clean copies, so nothing was deleted.".to_string()));
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_secs(4) && waited < Duration::from_secs(30), "{waited:?}");
+    assert!(o.commit(o.put_bytes("png", b"y").unwrap(), draft(Kind::Image, "med_2")).is_err());
+    held.unlock().unwrap();
+    assert_eq!(o.entries().len(), 1);
+}
+
+#[test]
+fn a_lock_file_that_cannot_be_made_says_the_list_could_not_be_changed() {
+    let (_t, o) = folder();
+    o.commit(o.put_bytes("png", b"x").unwrap(), draft(Kind::Image, "med_1")).unwrap();
+    std::fs::remove_file(o.dir().join("originals.lock")).unwrap();
+    std::fs::create_dir(o.dir().join("originals.lock")).unwrap();
+    assert_eq!(o.delete_all(), Err("Mythicshot could not change its list of clean copies, so nothing was deleted.".to_string()));
+    assert_eq!(o.entries().len(), 1, "nothing was deleted");
+}
+
+#[test]
+fn a_read_only_lock_file_still_locks() {
+    let (_t, o) = folder();
+    o.commit(o.put_bytes("png", b"x").unwrap(), draft(Kind::Image, "med_1")).unwrap();
+    let lock = o.dir().join("originals.lock");
+    let mut perms = std::fs::metadata(&lock).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&lock, perms.clone()).unwrap();
+    let kept = o.commit(o.put_bytes("png", b"y").unwrap(), draft(Kind::Image, "med_2"));
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    std::fs::set_permissions(&lock, perms).unwrap();
+    assert!(kept.is_ok(), "{kept:?}");
+    assert_eq!(o.entries().len(), 2);
+}
+
+#[test]
+fn an_old_list_with_a_field_no_longer_known_loads_and_loses_it_at_the_next_write() {
+    let (_t, o) = folder();
+    std::fs::create_dir_all(o.dir()).unwrap();
+    let old = r#"{"version":1,"entries":[{"id":"o-1","server":"https://demo.example.com","workspace_id":null,"kind":"tour","item_id":"tour_1","chapter_id":"ch_1","project":"C:/p","project_only_for_this":true,"bytes":10,"created_at_ms":1,"stored_stamped":true}]}"#;
+    std::fs::write(o.dir().join(LIST_FILE), old).unwrap();
+    assert_eq!(o.entries().len(), 1);
+    o.commit(o.put_bytes("png", b"x").unwrap(), draft(Kind::Image, "med_1")).unwrap();
+    let text = std::fs::read_to_string(o.dir().join(LIST_FILE)).unwrap();
+    assert!(!text.contains("project_only_for_this"), "{text}");
+    assert_eq!(o.entries().len(), 2);
+}
+
 // ---- Tours: a recording is never deleted by this feature ----
 
 #[test]

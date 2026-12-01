@@ -257,6 +257,7 @@ fn an_account_answer_that_fails_or_says_no_sends_the_clean_tour_unmarked() {
         publish(&plain, &place.state("rec2", false), &Keeping::Off);
         assert_eq!(step_bodies(&s), step_bodies(&plain), "{why}: the clean steps went");
         assert!(place.originals().entries().is_empty());
+        assert!(place.store().list().is_empty(), "{why}: with the setting off, no recording is kept");
     }
 }
 
@@ -312,11 +313,43 @@ fn a_clean_copy_that_cannot_be_kept_is_said_once_instead_of_the_settings_message
 fn a_stamp_that_cannot_be_drawn_for_another_reason_fails_the_publish_with_nothing_sent() {
     let place = Place::new();
     let (s, _) = holding_site(true, true);
+    let run = Arc::new(Run::default());
     crate::tour::STAMP_BREAKS.with(|b| b.set(true));
-    let (done, _, _) = try_publish(&s, &place.state("rec", true), &keep(&place));
+    let done = publish_job(&place.state("rec", true), TITLE, TOUR_TITLE, &s.base, || Ok(TOKEN.to_string()), &Target::New, false, &keep(&place), &run, &|_| {});
     crate::tour::STAMP_BREAKS.with(|b| b.set(false));
     assert!(done.is_err(), "{done:?}");
     assert!(creates(&s).is_empty(), "nothing was created");
+    assert!(place.originals().entries().is_empty());
+    assert!(place.store().list().is_empty(), "no recording was saved");
+    let dirs = run.dirs_named();
+    assert!(!dirs.is_empty() && dirs.iter().all(|d| !d.exists()), "the temporary folder is gone: {dirs:?}");
+}
+
+#[test]
+fn a_recording_saved_for_stamping_whose_entry_cannot_be_listed_still_says_where_it_is() {
+    let place = Place::new();
+    let (s, _) = holding_site(true, true);
+    let st = place.state("rec", true);
+    // The list cannot be written: where the originals folder should be there is a file.
+    std::fs::write(place.tmp.path().join("originals"), b"not a folder").unwrap();
+    let (done, note, _) = publish(&s, &st, &Keeping::Off);
+    assert!(matches!(done.kept, Kept::Saved { .. }), "the recording was saved");
+    assert!(place.project_dir(&s).join("project.json").exists());
+    assert_eq!(result(done, note).stamp_lines(), vec![publish_ui::KEPT_FOR_STAMP]);
+}
+
+#[test]
+fn steps_too_small_for_the_stamp_with_keep_off_go_clean_and_keep_nothing() {
+    let place = Place::new();
+    let (s, _) = holding_site(true, true);
+    let mut st = place.state("rec", true);
+    st.edit.crop = Some(Bounds::new(pt(35.0, 25.0), pt(65.0, 55.0)));
+    let (done, note, _) = publish(&s, &st, &Keeping::Off);
+    assert!(creates(&s)[0].get("stamped").is_none());
+    assert!(!s.lines().iter().any(|l| l == ME), "nothing stamped, nothing asked");
+    assert!(matches!(done.kept, Kept::Off));
+    assert_eq!(note, publish_ui::StampNote::default());
+    assert!(place.store().list().is_empty());
     assert!(place.originals().entries().is_empty());
 }
 
