@@ -382,7 +382,6 @@ impl Originals {
     }
 
     /// Writes a clean file of `bytes` into the folder, not yet an original.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn put_bytes(&self, ext: &str, bytes: &[u8]) -> io::Result<Pending> {
         self.put_with(ext, |path| std::fs::write(path, bytes))
     }
@@ -673,7 +672,8 @@ impl Originals {
 /// Shares the stamped `item` (its file and preview carry the stamp) and keeps `clean`, its clean
 /// original already written into the folder, once the site has committed the item. A clean copy
 /// that could not be written or kept never fails the share: [`crate::publish::share::Shared::kept_clean`]
-/// says so, and the window tells it once. A share that fails leaves no original behind.
+/// says so, and the window tells it once. A share that fails leaves no original behind. A clip's
+/// clean preview picture (`clean_preview`) is kept beside it, for the replace to send.
 #[allow(clippy::too_many_arguments)]
 pub fn share_and_keep(
     server: &str,
@@ -683,6 +683,7 @@ pub fn share_and_keep(
     stamping: &Stamping,
     originals: Option<&Originals>,
     clean: io::Result<Pending>,
+    clean_preview: Option<Pending>,
     progress: impl FnMut(u64, u64) -> bool,
 ) -> Result<crate::publish::share::Shared, crate::publish::share::ShareError> {
     use crate::publish::share::{self, Kind as ItemKind};
@@ -705,7 +706,7 @@ pub fn share_and_keep(
         duration_ms: item.duration_ms,
     };
     let kept = match (originals, clean) {
-        (Some(o), Ok(pending)) => o.commit(pending, draft).is_ok(),
+        (Some(o), Ok(pending)) => o.commit_with(pending, clean_preview, draft).is_ok(),
         _ => false,
     };
     if !kept {

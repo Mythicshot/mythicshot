@@ -1317,7 +1317,7 @@ pub(crate) fn share_image(
             Some(o) => o.put_with("png", |path| mythicshot_destinations::save(img, path, mythicshot_destinations::ImageFormat::Png, 90).map_err(std::io::Error::other)),
             None => Err(std::io::Error::other("no folder for clean originals")),
         };
-        return crate::originals::share_and_keep(server, token, &item, access, stamping, originals, clean, progress);
+        return crate::originals::share_and_keep(server, token, &item, access, stamping, originals, clean, None, progress);
     }
     let item = Item { media: MediaType::Png, data: png, width, height, duration_ms: None, title, preview: share::preview_of(img) };
     share::share(server, token, &item, access, progress)

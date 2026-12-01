@@ -194,7 +194,8 @@ impl CleanCopies {
 
     /// The button: its question shows. Nothing is deleted yet; nothing to delete asks nothing.
     pub fn ask(&mut self) {
-        if self.deleting.is_none() && !self.replacing_now() && self.usage.is_some_and(|u| u.count > 0) {
+        let replace_open = matches!(self.replacing, Replacing::Checking(_) | Replacing::Preview(_) | Replacing::Running { .. });
+        if self.deleting.is_none() && !replace_open && self.usage.is_some_and(|u| u.count > 0) {
             self.asking = true;
             self.note = None;
         }

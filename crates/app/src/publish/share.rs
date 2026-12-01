@@ -636,12 +636,9 @@ impl Sharing<'_> {
             && v.get("stamped").and_then(Value::as_bool) == Some(false)
             && v.get("bytes").and_then(Value::as_u64) == Some(self.total())
             && s("content_type") == Some(self.item.media.content_type());
-        if landed {
-            self.stop = None;
-            Some(v)
-        } else {
-            None
-        }
+        // The item is there either way: whatever a 404 of the commit noted, it is not gone.
+        self.stop = None;
+        landed.then_some(v)
     }
 
     /// Which of the site's limits a `media_too_large` answer means, from its numbers; None when

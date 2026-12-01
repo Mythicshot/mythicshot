@@ -62,6 +62,9 @@ pub(crate) struct Chapter {
     pub(crate) steps: Vec<Vec<u8>>,
 }
 
+/// A tour upload under way: its tour and chapter, whether its create said stamped, its steps.
+type Upload = (String, String, bool, BTreeMap<usize, Vec<u8>>);
+
 #[derive(Default)]
 pub(crate) struct Book {
     pub(crate) stamp_uploads: bool,
@@ -74,8 +77,8 @@ pub(crate) struct Book {
     next: usize,
     /// (tour, chapter) -> chapter.
     pub(crate) chapters: HashMap<(String, String), Chapter>,
-    /// The tour upload under way: its target, whether its create said stamped, its steps.
-    upload: Option<(String, String, bool, BTreeMap<usize, Vec<u8>>)>,
+    /// The tour upload under way.
+    upload: Option<Upload>,
     /// What is used of the allowance, and the allowance; None for no limit.
     pub(crate) allowance: Option<(u64, u64)>,
     /// So many replace commits take effect and then lose their answer (the connection drops).

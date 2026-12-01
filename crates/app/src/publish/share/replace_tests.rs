@@ -297,6 +297,15 @@ fn a_lost_commit_answer_with_the_item_still_stamped_is_not_a_success() {
 }
 
 #[test]
+fn a_commit_answered_404_with_the_item_still_there_and_stamped_is_a_failure_and_not_gone() {
+    let s = site(64, false, |_, _| Put::Store, |req, _, _| (req.line == format!("POST /api/v1/media/{RID}/commit")).then(|| json_answer(404, GONE)));
+    s.hold(ITEM, "image", "image/png", b"stamped");
+    let r = run(&s, &image(150), yes);
+    assert!(matches!(r.result, Err(ReplaceError::Failed(_))), "{:?}", r.result);
+    assert!(s.lines().contains(&format!("GET /api/v1/media/{ITEM}")));
+}
+
+#[test]
 fn a_commit_answer_about_another_item_is_not_understood() {
     let s = site(64, false, |_, _| Put::Store, |req, _, _| {
         (req.line == format!("POST /api/v1/media/{RID}/commit")).then(|| json_answer(200, &json!({ "id": "med_bbbbbbbbbbbbbbbbbbbbbbbb", "path": "/i/x", "link": "https://img.example.com/i/x" }).to_string()))
@@ -340,5 +349,4 @@ fn the_item_now_says_gone_stamped_or_clean() {
     assert_eq!(item_now(&s.base(), TOKEN, "med_../x").unwrap(), ItemNow::Gone);
     let refused = site(64, false, |_, _| Put::Store, |_, _, _| Some(json_answer(401, r#"{"error":"unauthorized"}"#)));
     assert_eq!(item_now(&refused.base(), TOKEN, ITEM).unwrap_err(), crate::publish::REJECTED_TOKEN);
-    let _ = GONE;
 }
