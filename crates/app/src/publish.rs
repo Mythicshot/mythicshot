@@ -949,11 +949,16 @@ impl Client {
 
     /// One request to `path` on the configured server, with the token. Never retried here.
     fn send(&self, method: Method, path: &str, body: Option<(&str, &[u8])>) -> Result<Reply, Transport> {
+        // Sending the body counts against the timeout, so a bigger body gets more time.
+        self.send_within(method, path, body, request_timeout(self.timeouts.request, body.map_or(0, |(_, d)| d.len())))
+    }
+
+    /// [`Client::send`] with the whole request held to `limit`.
+    fn send_within(&self, method: Method, path: &str, body: Option<(&str, &[u8])>, limit: Duration) -> Result<Reply, Transport> {
         debug_assert!(path.starts_with('/'));
         let url = format!("{}{}", self.base, path);
         let a = &self.agent.0;
-        // Sending the body counts against the timeout, so a bigger body gets more time.
-        let limit = Some(request_timeout(self.timeouts.request, body.map_or(0, |(_, d)| d.len())));
+        let limit = Some(limit);
         let result = match (method, body) {
             (Method::Get, _) => a.get(&url).config().timeout_global(limit).build().with_auth(self).call(),
             (Method::Delete, _) => a.delete(&url).config().timeout_global(limit).build().with_auth(self).call(),
@@ -1169,8 +1174,12 @@ impl Client {
                 return Err(format!("{what}: {} changed since it was checked.", step.file));
             }
             let path = format!("/api/v1/uploads/{id}/steps/{n}");
-            let sent = match direct.get_or_insert_with(|| storage::Direct::start(self, |site| site.steps)) {
-                Some(d) => d.send(&path, &data, &mut TourSteps { next: &mut *next }).map_err(|_| CANCELLED.to_string())?,
+            let sent = match direct.get_or_insert_with(|| storage::Direct::start(self, storage::Owner::Steps)) {
+                // The step's hash, taken at the check and matched against these bytes above.
+                Some(d) => {
+                    let sum = storage::PartChecksum::from_hex(&step.sha256).ok_or_else(|| format!("{what}: {} changed since it was checked.", step.file))?;
+                    d.send(&path, &data, &sum, &mut TourSteps { next: &mut *next }).map_err(|_| CANCELLED.to_string())?
+                }
                 None => storage::Sent::ThroughSite { maybe_held: false },
             };
             match sent {

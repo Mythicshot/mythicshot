@@ -388,13 +388,13 @@ impl Sharing<'_> {
         let part_bytes = parts_of(&answer, total).ok_or_else(|| ShareError::Failed(not_understood("Could not start the upload")))?;
         // Straight to storage when the site takes it; else, and for any part it does not take,
         // the parts go through the site exactly as before.
-        let mut direct = Direct::start(self.client, |site| site.media);
+        let mut direct = Direct::start(self.client, storage::Owner::Media);
         for (n, part) in item.data.chunks(part_bytes).enumerate() {
             if !self.go_on() {
                 return Err(ShareError::Cancelled);
             }
             let sent = match direct.as_mut() {
-                Some(d) => d.send(&format!("/api/v1/media/{id}/parts/{n}"), part, &mut self).map_err(|_| ShareError::Cancelled)?,
+                Some(d) => d.send(&format!("/api/v1/media/{id}/parts/{n}"), part, &storage::PartChecksum::of(part), &mut self).map_err(|_| ShareError::Cancelled)?,
                 None => Sent::ThroughSite { maybe_held: false },
             };
             // A classic send replaces whatever the site holds for the part.

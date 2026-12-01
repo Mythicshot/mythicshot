@@ -186,7 +186,7 @@ pub struct PutHeaders(Vec<(String, String)>);
 impl PutHeaders {
     /// Reads the answer's `headers` object. Refused (`BadHeaders`): not an object, a name that is
     /// not one of [`SIGNED_HEADERS`] (in any case) or comes twice, a value that is not printable
-    /// ASCII on one line, or no byte count or checksum.
+    /// ASCII on one line, a byte count that is not digits, or any of the four missing.
     pub fn from_answer(headers: &Value) -> Result<PutHeaders, StorageError> {
         let map = headers.as_object().ok_or(StorageError::BadHeaders)?;
         let mut out: Vec<(String, String)> = Vec::with_capacity(map.len());
@@ -203,7 +203,7 @@ impl PutHeaders {
         }
         let headers = PutHeaders(out);
         let length_ok = headers.get(LENGTH_HEADER).is_some_and(|v| v.len() <= 20 && v.bytes().all(|b| b.is_ascii_digit()));
-        if !length_ok || headers.get(CHECKSUM_HEADER).is_none() {
+        if !length_ok || SIGNED_HEADERS.iter().any(|name| headers.get(name).is_none()) {
             return Err(StorageError::BadHeaders);
         }
         Ok(headers)
@@ -214,9 +214,9 @@ impl PutHeaders {
         self.0.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
     }
 
-    /// Whether these headers are the ones for exactly `body`: its byte count and its SHA-256.
-    fn match_body(&self, body: &[u8]) -> bool {
-        self.get(LENGTH_HEADER) == Some(body.len().to_string().as_str()) && self.get(CHECKSUM_HEADER) == Some(PartChecksum::of(body).base64().as_str())
+    /// Whether these headers are the ones for a body of `length` bytes whose SHA-256 is `sum`.
+    fn match_body(&self, length: usize, sum: &PartChecksum) -> bool {
+        self.get(LENGTH_HEADER) == Some(length.to_string().as_str()) && self.get(CHECKSUM_HEADER) == Some(sum.base64().as_str())
     }
 }
 
@@ -271,8 +271,16 @@ impl PartChecksum {
     }
 
     /// 64 lower-case hex characters: the `sha256` of the request for an address.
-    pub fn from_hex(_hex: &str) -> Option<PartChecksum> {
-        None
+    /// From 64 hex characters in either case, as the tour flow holds a step's hash.
+    pub fn from_hex(hex: &str) -> Option<PartChecksum> {
+        if hex.len() != 64 || !hex.is_ascii() {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+        }
+        Some(PartChecksum(out))
     }
 
     pub fn hex(&self) -> String {
@@ -444,11 +452,12 @@ impl StorageClient {
         StorageClient { https: agent(true, timeouts), loopback: agent(false, timeouts), timeouts }
     }
 
-    /// One PUT of `body` to the part's address, with exactly the headers the site gave. Never
-    /// retried here. Headers that do not match `body` (its length, its SHA-256) send nothing and
-    /// answer `Failed(BadHeaders)`.
-    pub fn put_part(&self, part: &PartAddress, body: &[u8], _sum: &PartChecksum) -> PutOutcome {
-        if !part.headers.match_body(body) {
+    /// One PUT of `body`, whose SHA-256 is `sum` (worked out once by the caller, which asked for
+    /// the address with it), to the part's address, with exactly the headers the site gave. Never
+    /// retried here. Headers that do not match (the length, the SHA-256) send nothing and answer
+    /// `Failed(BadHeaders)`.
+    pub fn put_part(&self, part: &PartAddress, body: &[u8], sum: &PartChecksum) -> PutOutcome {
+        if !part.headers.match_body(body.len(), sum) {
             return PutOutcome::Failed(StorageError::BadHeaders);
         }
         let agent = if part.address.is_loopback_http() { &self.loopback } else { &self.https };
@@ -493,9 +502,19 @@ fn agent(https_only: bool, timeouts: Timeouts) -> ureq::Agent {
 
 // ---- One upload's parts straight to storage ----
 
-/// The longest `retry-after` a direct send waits for, once per address request and once per
-/// report, and only in a flow that waits at all (see [`Host::pause`]).
+/// The one wait a whole upload may spend on the site's `retry-after`, and only in a flow that
+/// waits at all (see [`Host::pause`]).
 const MAX_WAIT_SECONDS: u32 = 60;
+
+/// Whose parts an upload sends: what the site's answers mean differs a little between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Owner {
+    /// The parts of an image or clip. The site's `part_held` says to send the part through the
+    /// site to replace it.
+    Media,
+    /// A tour's step pictures. `part_held` means the step needs nothing more.
+    Steps,
+}
 
 /// How a part given to [`Direct::send`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -503,12 +522,11 @@ pub(super) enum Sent {
     /// The site holds the part: nothing more to send for it.
     Held,
     /// Send the part through the site, the classic way, as if there were no storage. With
-    /// `maybe_held` the site may hold it already (a report whose answer was lost or that was still
-    /// being checked), so a classic send answered "already sent" means it is done.
+    /// `maybe_held` the site may hold it already (a report that got no answer, an answer that was
+    /// not a clear refusal, or one still being checked), so a classic send answered "already sent"
+    /// means it is done.
     ThroughSite { maybe_held: bool },
 }
-
-const THROUGH_SITE: Sent = Sent::ThroughSite { maybe_held: false };
 
 /// The user cancelled during a direct send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -523,19 +541,30 @@ pub(super) trait Host {
     fn pause(&mut self, d: std::time::Duration) -> Option<bool>;
 }
 
+/// The report's answers that clearly refuse the part: it is not in the site, and it goes through
+/// the site with no doubt about it. Any other answer that does not take the part may have come
+/// after the site took it.
+const REFUSED_REPORTS: [&str; 10] = ["not_landed", "superseded", "no_address", "bad_part", "bad_image", "bad_media", "labelled", "bad_checksum", "not_found", "already_online"];
+
 /// One upload's sending straight to storage. Made only when the site says it takes it
-/// ([`Direct::start`]); once storage or the site's answers say it cannot work, it stays off for
-/// the rest of the upload and every part goes through the site.
+/// ([`Direct::start`]). The first part that does not make it there turns it off for the rest of
+/// the upload, whatever the reason; only a part the site already holds, or one whose report it
+/// confirms, keeps it on. So a storage that is slow, down or refusing costs one part, not one
+/// per part.
 ///
 /// Every part ends one of two ways: the site holds it, or the flow sends it through the site
-/// as it always did. That classic send replaces whatever the site holds for that part, so no
-/// fall back can leave a part twice, out of order or missing; the parts are sent one after the
-/// other, each finished before the next. Nothing here says anything to the user: a failure here
-/// only ever means the classic send, whose messages are the ones the flow always had.
+/// as it always did. That classic send replaces whatever the site holds for that part (for a
+/// step whose report may have been taken, "already sent" is then done), so no fall back can
+/// leave a part twice, out of order or missing; the parts are sent one after the other, each
+/// finished before the next. Nothing here says anything to the user: a failure here only ever
+/// means the classic send, whose messages are the ones the flow always had.
 pub(super) struct Direct<'a> {
     client: &'a Client,
     storage: StorageClient,
+    owner: Owner,
     on: bool,
+    /// The upload's one wait is spent.
+    waited: bool,
 }
 
 /// What an address request came to.
@@ -543,136 +572,131 @@ enum Asked {
     Address(PartAddress),
     Held,
     Again,
+    /// Through the site; storage stays on only for a part the site holds already.
     ThroughSite,
 }
 
 impl<'a> Direct<'a> {
-    /// Asks the site once (`GET /api/v1/uploads/direct`) and starts when `wanted` says yes to its
-    /// answer (`media` for images and clips, `steps` for tours). None: everything as before.
-    pub(super) fn start(client: &'a Client, wanted: impl FnOnce(DirectUploads) -> bool) -> Option<Direct<'a>> {
-        wanted(direct_uploads_on(client)).then(|| Direct { client, storage: StorageClient::with_timeouts(client.timeouts), on: true })
+    /// Asks the site once (`GET /api/v1/uploads/direct`, at most [`CAPABILITY_TIMEOUT`]) and
+    /// starts when its answer says yes for `owner`'s kind (`media`, `steps`). None: everything as
+    /// before.
+    pub(super) fn start(client: &'a Client, owner: Owner) -> Option<Direct<'a>> {
+        let site = direct_uploads_on(client);
+        let wanted = match owner {
+            Owner::Media => site.media,
+            Owner::Steps => site.steps,
+        };
+        wanted.then(|| Direct { client, storage: StorageClient::with_timeouts(client.timeouts), owner, on: true, waited: false })
     }
 
     /// Sends the part whose classic path is `part_path` (such as `/api/v1/media/:id/parts/:n`)
-    /// straight to storage: an address from `{part_path}/address`, one PUT, a report to
-    /// `{part_path}/landed`. Anything not listed means: this part through the site.
+    /// and whose SHA-256 is `sum` straight to storage: an address from `{part_path}/address`, one
+    /// PUT, a report to `{part_path}/landed`.
     ///
-    /// - Address request: 200 → the PUT (an answer that cannot be read: storage off for the
-    ///   upload); `part_held` → held; `direct_unavailable` → storage off for the upload;
-    ///   `busy` (429) and `try_later` (503) → wait once if at most a minute and the flow waits,
-    ///   then ask again; no answer, `address_limit`, `too_many_items` and every refusal → through
-    ///   the site.
-    /// - PUT: `Stored` and `MaybeLanded` → the report; `AskAgain` → a new address once per part,
-    ///   then through the site; `Unreachable` → storage off for the upload; `Failed` → through
-    ///   the site.
-    /// - Report: 2xx and `part_held` → held; `bad_checksum`, `labelled`, `direct_unavailable` →
-    ///   storage off for the upload; `checking` (409), `try_later` (503), `too_many_items` (429)
-    ///   → wait once as above and report again, else through the site (maybe held); no answer →
-    ///   report again once, else through the site (maybe held); `not_landed`, `superseded`,
-    ///   `no_address` and every other answer → through the site.
-    pub(super) fn send(&mut self, part_path: &str, data: &[u8], host: &mut dyn Host) -> Result<Sent, Cancelled> {
+    /// - Address request: 200 → the PUT (an answer that cannot be read: off); `part_held` → held
+    ///   for a step, through the site for a media part (the site's own words), storage stays on;
+    ///   `busy` (429), `try_later` (503) → the upload's one wait if at most a minute and the flow
+    ///   waits, then ask again; else, and for no answer, `direct_unavailable`, `address_limit` and
+    ///   every other answer → through the site, off.
+    /// - PUT: `Stored`, `MaybeLanded` → the report; `Unreachable`, `Failed` → through the site,
+    ///   off.
+    /// - Report: 2xx → held; `part_held` → held for a step; a clear refusal ([`REFUSED_REPORTS`]),
+    ///   `direct_unavailable` → through the site, off; `checking` (409), `try_later` (503),
+    ///   `too_many_items` (429) → the one wait as above and report again; else, and for no
+    ///   answer, any 5xx or anything not known → through the site (maybe held), off.
+    pub(super) fn send(&mut self, part_path: &str, data: &[u8], sum: &PartChecksum, host: &mut dyn Host) -> Result<Sent, Cancelled> {
         if !self.on {
-            return Ok(THROUGH_SITE);
+            return Ok(Sent::ThroughSite { maybe_held: false });
         }
-        let body = serde_json::json!({ "bytes": data.len(), "sha256": PartChecksum::of(data).hex() }).to_string().into_bytes();
+        let body = serde_json::json!({ "bytes": data.len(), "sha256": sum.hex() }).to_string().into_bytes();
         let (address_path, landed_path) = (format!("{part_path}/address"), format!("{part_path}/landed"));
-        let (mut asked_again, mut waited) = (false, false);
-        loop {
+        let part = loop {
             if !host.go_on() {
                 return Err(Cancelled);
             }
-            let part = match self.address(&address_path, &body, &mut waited, host)? {
-                Asked::Address(part) => part,
+            match self.address(&address_path, &body, host)? {
+                Asked::Address(part) => break part,
                 Asked::Held => return Ok(Sent::Held),
-                Asked::Again => continue,
-                Asked::ThroughSite => return Ok(THROUGH_SITE),
-            };
-            if !host.go_on() {
-                return Err(Cancelled);
+                Asked::Again => {}
+                Asked::ThroughSite => return Ok(Sent::ThroughSite { maybe_held: false }),
             }
-            match self.storage.put_part(&part, data, &PartChecksum::of(data)) {
-                PutOutcome::Stored | PutOutcome::MaybeLanded(_) => return self.report(&landed_path, &part.address_id, host),
-                // A new address, once per part.
-                PutOutcome::Failed(_) => return Ok(THROUGH_SITE),
-                PutOutcome::Unreachable(_) => {
-                    self.on = false;
-                    return Ok(THROUGH_SITE);
-                }
-            }
+        };
+        if !host.go_on() {
+            return Err(Cancelled);
         }
+        match self.storage.put_part(&part, data, sum) {
+            PutOutcome::Stored | PutOutcome::MaybeLanded(_) => self.report(&landed_path, &part.address_id, host),
+            PutOutcome::Unreachable(_) | PutOutcome::Failed(_) => Ok(self.give_up(false)),
+        }
+    }
+
+    /// Storage off for the rest of the upload; this part through the site.
+    fn give_up(&mut self, maybe_held: bool) -> Sent {
+        self.on = false;
+        Sent::ThroughSite { maybe_held }
     }
 
     /// `POST {part}/address`. The answer holds the address in plain text: it is read here into a
     /// [`PartAddress`] and dropped with the reply, never shown or kept.
-    fn address(&mut self, path: &str, body: &[u8], waited: &mut bool, host: &mut dyn Host) -> Result<Asked, Cancelled> {
+    fn address(&mut self, path: &str, body: &[u8], host: &mut dyn Host) -> Result<Asked, Cancelled> {
         let Ok(reply) = self.client.send(Method::Post, path, Some(("application/json", body))) else {
+            self.on = false;
             return Ok(Asked::ThroughSite);
         };
         if reply.status == 200 {
             return Ok(match reply.json().and_then(|v| PartAddress::from_answer(&v, self.client).ok()) {
                 Some(part) => Asked::Address(part),
-                // An answer that cannot be used will not get better for the next part.
                 None => {
                     self.on = false;
                     Asked::ThroughSite
                 }
             });
         }
-        Ok(match (reply.status, reply.error_code().as_deref()) {
-            (_, Some("part_held")) => Asked::Held,
-            (_, Some("direct_unavailable")) => {
+        let code = reply.error_code();
+        match (reply.status, code.as_deref()) {
+            (_, Some("part_held")) => Ok(match self.owner {
+                Owner::Steps => Asked::Held,
+                Owner::Media => Asked::ThroughSite,
+            }),
+            (429, Some("busy")) | (503, Some("try_later")) if self.wait(reply.retry_after, host)? => Ok(Asked::Again),
+            _ => {
                 self.on = false;
-                Asked::ThroughSite
+                Ok(Asked::ThroughSite)
             }
-            (429, Some("busy")) | (503, Some("try_later")) if self.wait(reply.retry_after, waited, host)? => Asked::Again,
-            _ => Asked::ThroughSite,
-        })
+        }
     }
 
     /// `POST {part}/landed`, after a PUT that stored the part or may have.
     fn report(&mut self, path: &str, address_id: &str, host: &mut dyn Host) -> Result<Sent, Cancelled> {
         let body = serde_json::json!({ "address_id": address_id }).to_string().into_bytes();
-        let (mut resent, mut waited) = (false, false);
         loop {
             if !host.go_on() {
                 return Err(Cancelled);
             }
-            let reply = match self.client.send(Method::Post, path, Some(("application/json", &body))) {
-                Ok(reply) => reply,
-                // No answer: sent again once; a part the first one got taken answers 204.
-                Err(_) if !resent => {
-                    resent = true;
-                    continue;
-                }
-                Err(_) => return Ok(Sent::ThroughSite { maybe_held: true }),
+            let Ok(reply) = self.client.send(Method::Post, path, Some(("application/json", &body))) else {
+                return Ok(self.give_up(true));
             };
             if (200..=299).contains(&reply.status) {
                 return Ok(Sent::Held);
             }
-            match (reply.status, reply.error_code().as_deref()) {
-                (_, Some("part_held")) => return Ok(Sent::Held),
-                // The storage kept something else, or the site cannot confirm what it kept: not again.
-                (_, Some("bad_checksum" | "labelled" | "direct_unavailable")) => {
-                    self.on = false;
-                    return Ok(THROUGH_SITE);
-                }
-                (409, Some("checking")) | (503, Some("try_later")) | (429, Some("too_many_items")) => {
-                    if !self.wait(reply.retry_after, &mut waited, host)? {
-                        return Ok(Sent::ThroughSite { maybe_held: true });
-                    }
-                }
-                // not_landed, superseded, no_address, a refused part, anything else.
-                _ => return Ok(THROUGH_SITE),
+            let code = reply.error_code();
+            match (reply.status, code.as_deref()) {
+                (_, Some("part_held")) if self.owner == Owner::Steps => return Ok(Sent::Held),
+                (_, Some(refused)) if REFUSED_REPORTS.contains(&refused) || refused == "direct_unavailable" => return Ok(self.give_up(false)),
+                (409, Some("checking")) | (503, Some("try_later")) | (429, Some("too_many_items")) if self.wait(reply.retry_after, host)? => {}
+                // No clear refusal (a 5xx, an answer not known): the site may have taken it.
+                _ => return Ok(self.give_up(true)),
             }
         }
     }
 
-    /// Waits as the site asked, once, at most a minute, in a flow that waits: true when waited.
-    fn wait(&mut self, retry_after: Option<u32>, waited: &mut bool, host: &mut dyn Host) -> Result<bool, Cancelled> {
-        let Some(seconds) = retry_after.filter(|s| *s <= MAX_WAIT_SECONDS && !*waited) else {
+    /// Spends the upload's one wait as the site asked, if it is at most a minute and the flow
+    /// waits: true when waited.
+    fn wait(&mut self, retry_after: Option<u32>, host: &mut dyn Host) -> Result<bool, Cancelled> {
+        let Some(seconds) = retry_after.filter(|s| *s <= MAX_WAIT_SECONDS && !self.waited) else {
             return Ok(false);
         };
-        *waited = true;
+        self.waited = true;
         match host.pause(std::time::Duration::from_secs(u64::from(seconds))) {
             None => Ok(false),
             Some(true) => Ok(true),
@@ -691,13 +715,17 @@ pub struct DirectUploads {
     pub steps: bool,
 }
 
-/// Asks the site `GET /api/v1/uploads/direct` with the upload's client and its sign-in.
-/// Anything but a 200 with a JSON object (an older site's 404, a refused token, a redirect, no
-/// answer) is "no" for both, never an error: the upload then goes through the site as always.
-/// One request, never retried, and it leaves the "token refused" record alone (a refusal shows
-/// up on the upload's own requests).
+/// The longest the question about uploads straight to storage may take, all of it: an optional
+/// question must not hold an upload up by the site's whole request timeout.
+pub const CAPABILITY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Asks the site `GET /api/v1/uploads/direct` with the upload's client and its sign-in, within
+/// [`CAPABILITY_TIMEOUT`]. Anything but a 200 with a JSON object (an older site's 404, a refused
+/// token, a redirect, no answer in time) is "no" for both, never an error: the upload then goes
+/// through the site as always. One request, never retried, and it leaves the "token refused"
+/// record alone (a refusal shows up on the upload's own requests).
 pub(super) fn direct_uploads_on(client: &Client) -> DirectUploads {
-    let Ok(reply) = client.send(Method::Get, DIRECT_UPLOADS_PATH, None) else {
+    let Ok(reply) = client.send_within(Method::Get, DIRECT_UPLOADS_PATH, None, CAPABILITY_TIMEOUT.min(client.timeouts.request)) else {
         return DirectUploads::default();
     };
     if reply.status != 200 {
