@@ -420,8 +420,11 @@ fn one(place: &Place<'_>, plan: &Plan, e: &Entry, running: &Running) -> Done {
         return Done::Stop(OTHER_WORKSPACE.to_string());
     }
     // Taken off the list meanwhile (deleted, or settled by another check): left alone.
-    if !place.originals.entries().iter().any(|listed| listed.id == e.id) {
-        return Done::Not(MISSING);
+    match place.originals.try_entries() {
+        Ok(listed) if listed.iter().any(|l| l.id == e.id) => {}
+        Ok(_) => return Done::Not(NOT_CHECKED),
+        // A list that is busy, damaged or newer: nothing more is done with it.
+        Err(_) => return Done::Stop(LIST_UNREADABLE.to_string()),
     }
     match on_this_computer(place.originals, e) {
         Here::Yes => {}

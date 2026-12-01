@@ -624,11 +624,14 @@ impl Sharing<'_> {
         Ok((id, answer))
     }
 
-    /// The item's own read, after a part or the commit was answered 404 or the commit's answer was
-    /// lost: whether the replace took effect (the item online, unmarked, with this file's type and
-    /// size; its details then stand in for the commit's answer). Otherwise it notes why not: a 404
-    /// of this read is the item gone; anything else is [`ReplaceError::Unconfirmed`].
-    fn confirm_replaced(&mut self, target: &str) -> Option<Value> {
+    /// The item's own read, after every commit of a replace (answered, lost or 404) and after a
+    /// part answered 404: the replace `rid` took effect only when the item names it as the replace
+    /// last swapped into it (`last_replace`), and is online with `stamped` present and false. Its
+    /// details then stand in for the commit's answer. Equal size and type prove nothing (another
+    /// client's replace, or an upload whose mark the site never stored). Otherwise it notes why not:
+    /// the site's own "no such item" is the item gone; anything else, a site that does not say
+    /// `last_replace` included, is [`ReplaceError::Unconfirmed`].
+    fn confirm_replaced(&mut self, target: &str, rid: &str) -> Option<Value> {
         self.stop = Some(ReplaceError::Unconfirmed);
         let reply = self.client.send(Method::Get, &format!("/api/v1/media/{target}"), None).ok()?;
         match reply.status {
@@ -647,8 +650,7 @@ impl Sharing<'_> {
         let landed = s("id") == Some(target)
             && s("state") == Some("online")
             && v.get("stamped").and_then(Value::as_bool) == Some(false)
-            && v.get("bytes").and_then(Value::as_u64) == Some(self.total())
-            && s("content_type") == Some(self.item.media.content_type());
+            && s("last_replace") == Some(rid);
         if landed {
             self.stop = None;
         }
@@ -687,7 +689,7 @@ impl Sharing<'_> {
             }
             // A replace's part answered 404: the item's own read says whether the item is gone.
             if let (Some(target), 404) = (self.replacing, reply.status) {
-                if self.confirm_replaced(target).is_some() {
+                if self.confirm_replaced(target, id).is_some() {
                     self.stop = Some(ReplaceError::Unconfirmed);
                 }
                 return Err(ShareError::Failed(format!("{what}: no such replace.")));
@@ -734,7 +736,7 @@ impl Sharing<'_> {
                 // taken, or a refused token, says so itself.)
                 Err(ShareError::Failed(e)) if self.stop.is_none() => {
                     return match self.replacing {
-                        Some(target) => self.confirm_replaced(target).ok_or(ShareError::Failed(e)),
+                        Some(target) => self.confirm_replaced(target, id).ok_or(ShareError::Failed(e)),
                         None => Err(ShareError::Failed(e)),
                     };
                 }
@@ -748,13 +750,17 @@ impl Sharing<'_> {
             // is the last swapped into it; a 404 (overtaken by another replace, the item deleted,
             // the replace aged out) is told apart by the item's own read.
             if let (Some(target), 404) = (self.replacing, reply.status) {
-                return self.confirm_replaced(target).ok_or_else(|| ShareError::Failed(format!("{what}: no such replace.")));
+                return self.confirm_replaced(target, id).ok_or_else(|| ShareError::Failed(format!("{what}: no such replace.")));
             }
             if self.replacing.is_some() && reply.status == 409 && reply.error_code().as_deref() == Some("too_large_to_restrict") {
                 self.stop = Some(ReplaceError::TooLargeToRestrict);
                 return Err(ShareError::Failed(format!("{what}: refused (409).")));
             }
             let reply = self.client.check(what, reply).map_err(ShareError::Failed)?;
+            // A replace's commit answered: still no proof. Only the item's own read is.
+            if let Some(target) = self.replacing {
+                return self.confirm_replaced(target, id).ok_or_else(|| ShareError::Failed(format!("{what}: not confirmed.")));
+            }
             let answer = reply.json().filter(|v| v.get("id").and_then(Value::as_str) == Some(expected)).ok_or_else(|| ShareError::Failed(not_understood(what)))?;
             return Ok(answer);
         }

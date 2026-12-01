@@ -618,7 +618,9 @@ impl Originals {
         }
         let gone = |e: &Entry| match e.kind {
             Kind::Tour => e.project.as_deref().is_some_and(surely_gone),
-            _ => e.files.iter().any(|f| surely_gone(&self.dir.join(f))),
+            // The clean image or clip itself, its first file; a kept preview beside it that is
+            // gone never takes the entry off.
+            _ => e.files.first().is_some_and(|f| surely_gone(&self.dir.join(f))),
         };
         let entries = self
             .change(OnDamage::GiveUp, |list| {
