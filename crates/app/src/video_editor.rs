@@ -5450,6 +5450,9 @@ mod tests {
     /// "Publish to" for a recording: the clip job against a stand-in site.
     mod share_clip;
 
+    /// A stamped tour: published, kept as the clean original, and updated with its pictures held.
+    mod stamp_tour;
+
     /// One real pass against a platform server running on this computer; ignored unless asked for.
     mod e2e_platform;
 

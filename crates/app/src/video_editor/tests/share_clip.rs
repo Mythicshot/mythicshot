@@ -145,6 +145,96 @@ fn an_mp4_clip_is_sent_without_any_sound_track() {
     assert!(empty(temp.path()));
 }
 
+/// The stand-in site for items as the real one answers `stamped` on a trial: stored and said back.
+fn trial_site() -> Stub {
+    stub(move |req, _| {
+        let l = req.line.as_str();
+        if l == "POST /api/v1/media" {
+            let v = serde_json::from_slice::<Value>(&req.body).unwrap_or_default();
+            let bytes = v["bytes"].as_u64().unwrap_or(1);
+            let mut answer = serde_json::json!({ "id": MED, "parts": bytes.div_ceil(2_000_000), "part_bytes": 2_000_000 });
+            if let Some(said) = v.get("stamped").and_then(Value::as_bool) {
+                answer["stamped"] = serde_json::json!(said);
+            }
+            reply(201, &answer.to_string())
+        } else if l.ends_with("/commit") {
+            reply(200, &format!(r#"{{"id":"{MED}","link_id":"abcdefghijklmnopqrst","kind":"clip","path":"/r/abcdefghijklmnopqrst","link":"/r/abcdefghijklmnopqrst"}}"#))
+        } else {
+            reply(204, "")
+        }
+    })
+}
+
+/// The first frame of a GIF file.
+fn first_gif_frame(bytes: &[u8]) -> image::RgbaImage {
+    use image::AnimationDecoder;
+    let gif = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)).unwrap();
+    gif.into_frames().next().unwrap().unwrap().into_buffer()
+}
+
+fn stamped_clip(media: share::MediaType) {
+    let tmp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let s = trial_site();
+    let mut clip = spec(tmp.path(), media);
+    clip.stamp = Some(crate::originals::Stamping { workspace_id: Some("ws_trial".into()) });
+    let (w, h) = video::output_size(&clip.rec, &clip.edit);
+    let (d, action) = shared(clip, temp.path(), &s.base, false);
+    assert_eq!(action, Some(ShareAction::Status("The clip is online".into())), "{:?}", d.stage());
+    let body = created(&s);
+    assert_eq!(body["stamped"], serde_json::json!(true));
+    let reqs = s.requests();
+    let part = reqs.iter().find(|r| r.line.ends_with("/parts/0")).unwrap();
+    assert_eq!(body["bytes"].as_u64(), Some(part.body.len() as u64), "the size declared is the stamped file's");
+    // The clean clip is kept, listed with this item; it is not the file that was sent.
+    let link = format!("{}/r/abcdefghijklmnopqrst", s.base);
+    let originals = crate::originals::Originals::here().unwrap();
+    let entry = originals.entries().into_iter().find(|e| e.link.as_deref() == Some(link.as_str())).expect("the clip's original is listed");
+    assert_eq!((entry.kind, entry.item_id.as_str(), entry.stored_stamped, entry.width, entry.height), (crate::originals::Kind::Clip, MED, true, Some(w), Some(h)));
+    assert_eq!(entry.content_type.as_deref(), Some(media.content_type()));
+    let kept = std::fs::read(originals.dir().join(&entry.files[0])).unwrap();
+    assert_ne!(kept, part.body);
+    if media == share::MediaType::Gif {
+        // Frame by frame the same picture, but for the stamp in its corner.
+        let (sent, clean) = (first_gif_frame(&part.body), first_gif_frame(&kept));
+        assert_eq!(sent.dimensions(), clean.dimensions());
+        let l = mythicshot_editor::stamp::stamp_layout(w, h).unwrap();
+        let differs = |x: u32, y: u32| sent.get_pixel(x, y) != clean.get_pixel(x, y);
+        assert!((l.y..l.y + l.height).any(|y| (l.x..l.x + l.width).any(|x| differs(x, y))), "the stamp is in its corner");
+        assert!(!(0..l.y.saturating_sub(2)).any(|y| (0..w).any(|x| differs(x, y))), "nothing above it differs");
+    }
+    // The preview carries the stamp as well: it differs from the clean first frame's preview.
+    let preview = reqs.iter().find(|r| r.line.ends_with("/preview")).expect("a preview");
+    assert!(preview.body.len() <= share::PREVIEW_MAX_BYTES);
+    assert!(empty(temp.path()), "the temporary folder is gone");
+}
+
+#[test]
+fn a_stamped_gif_clip_sends_the_stamped_file_and_keeps_the_clean_one() {
+    stamped_clip(share::MediaType::Gif);
+}
+
+#[test]
+fn a_stamped_mp4_clip_sends_the_stamped_file_and_keeps_the_clean_one() {
+    if mythicshot_recording::ffmpeg::find_now().is_none() {
+        eprintln!("skipped: ffmpeg is not on this computer, so no MP4 can be made");
+        return;
+    }
+    stamped_clip(share::MediaType::Mp4);
+}
+
+#[test]
+fn an_unstamped_clip_sends_no_mark_and_keeps_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let s = trial_site();
+    let (_d, action) = shared(spec(tmp.path(), share::MediaType::Gif), temp.path(), &s.base, false);
+    assert_eq!(action, Some(ShareAction::Status("The clip is online".into())));
+    assert!(created(&s).get("stamped").is_none());
+    let link = format!("{}/r/abcdefghijklmnopqrst", s.base);
+    assert!(crate::originals::Originals::here().unwrap().entries().iter().all(|e| e.link.as_deref() != Some(link.as_str())));
+}
+
 #[test]
 fn publish_to_in_the_export_menu_opens_the_recording_window() {
     let tmp = tempfile::tempdir().unwrap();

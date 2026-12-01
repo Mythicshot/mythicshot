@@ -2877,6 +2877,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_dialog_says_a_trial_stamps_only_when_the_site_says_so_and_the_upload_takes_it() {
+        let p = Picker::new(String::new(), "Demo");
+        assert_eq!(p.trial_line(), None);
+        assert!(matches!(p.upload(), PickerOutcome::Upload { stamp: None, .. }), "no answer, no stamp");
+        let trial = Stamping { workspace_id: Some("ws_1".into()) };
+        p.set_stamping(Some(trial.clone()));
+        assert_eq!(p.trial_line(), Some(TRIAL_STAMP));
+        assert!(matches!(p.upload(), PickerOutcome::Upload { stamp: Some(ref s), .. } if *s == trial));
+        // It is drawn in the dialog.
+        let ctx = crate::theme::test_context();
+        let mut p = p;
+        let mut drawn: Vec<String> = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let _ = p.show(ui.ctx());
+            });
+            out.textures_delta.clear();
+            fn texts(shape: &egui::Shape, into: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(t) => into.push(t.galley.text().to_string()),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, into)),
+                    _ => {}
+                }
+            }
+            drawn.clear();
+            out.shapes.iter().for_each(|s| texts(&s.shape, &mut drawn));
+        }
+        assert!(drawn.iter().any(|t| t.replace('\n', " ").contains("what you upload carries the Mythicshot stamp")), "the line is drawn: {drawn:?}");
+        p.set_stamping(None);
+        assert_eq!(p.trial_line(), None);
+    }
+
+    #[test]
     fn the_hints_say_what_goes_public() {
         assert_eq!(Mode::PublishNow.hint(Goes::NewTour), "Anyone with the link can view it.");
         assert_eq!(Mode::Draft.hint(Goes::NewTour), "Nothing goes public.");
