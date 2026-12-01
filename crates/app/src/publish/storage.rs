@@ -271,6 +271,10 @@ impl PartChecksum {
     }
 
     /// 64 lower-case hex characters: the `sha256` of the request for an address.
+    pub fn from_hex(_hex: &str) -> Option<PartChecksum> {
+        None
+    }
+
     pub fn hex(&self) -> String {
         super::hex(self.0)
     }
@@ -351,9 +355,6 @@ pub enum PutOutcome {
     /// key, length and checksum are signed), so the answer to an earlier try was lost. The site's
     /// check on the report decides either way.
     Stored,
-    /// The storage refused the address (401, 403: expired or not accepted). Ask the site for a new
-    /// address at most once per part; if that one is refused too, send the part through the site.
-    AskAgain(StorageError),
     /// The request may have been under way when it failed (a timeout after the connect timeout,
     /// the connection broken, the network gone, 408 or 5xx), so the part may be in storage. Report
     /// `landed` first: on success the part is done; on `not_landed` or `bad_checksum` send it
@@ -363,8 +364,10 @@ pub enum PutOutcome {
     /// connect timeout passed, the secure connection failed, or 429. Send the part through the site,
     /// and stop trying storage for this upload.
     Unreachable(StorageError),
-    /// Anything else: a redirect, another status, headers that do not match the part, an address
-    /// this connection will not use. Send the part through the site.
+    /// Anything else: the storage refused the address (401, 403: expired or not accepted; a new
+    /// one cannot be had, as the site holds a part's address for its whole life), a redirect,
+    /// another status, headers that do not match the part, an address this connection will not
+    /// use. Send the part through the site, and stop trying storage for this upload.
     Failed(StorageError),
 }
 
@@ -373,7 +376,6 @@ impl PutOutcome {
         match status {
             200..=299 | 412 => PutOutcome::Stored,
             300..=399 => PutOutcome::Failed(StorageError::Redirect),
-            401 | 403 => PutOutcome::AskAgain(StorageError::Status(status)),
             429 => PutOutcome::Unreachable(StorageError::Status(status)),
             408 | 500..=599 => PutOutcome::MaybeLanded(StorageError::Status(status)),
             _ => PutOutcome::Failed(StorageError::Status(status)),
@@ -445,7 +447,7 @@ impl StorageClient {
     /// One PUT of `body` to the part's address, with exactly the headers the site gave. Never
     /// retried here. Headers that do not match `body` (its length, its SHA-256) send nothing and
     /// answer `Failed(BadHeaders)`.
-    pub fn put_part(&self, part: &PartAddress, body: &[u8]) -> PutOutcome {
+    pub fn put_part(&self, part: &PartAddress, body: &[u8], _sum: &PartChecksum) -> PutOutcome {
         if !part.headers.match_body(body) {
             return PutOutcome::Failed(StorageError::BadHeaders);
         }
@@ -588,11 +590,10 @@ impl<'a> Direct<'a> {
             if !host.go_on() {
                 return Err(Cancelled);
             }
-            match self.storage.put_part(&part, data) {
+            match self.storage.put_part(&part, data, &PartChecksum::of(data)) {
                 PutOutcome::Stored | PutOutcome::MaybeLanded(_) => return self.report(&landed_path, &part.address_id, host),
                 // A new address, once per part.
-                PutOutcome::AskAgain(_) if !asked_again => asked_again = true,
-                PutOutcome::AskAgain(_) | PutOutcome::Failed(_) => return Ok(THROUGH_SITE),
+                PutOutcome::Failed(_) => return Ok(THROUGH_SITE),
                 PutOutcome::Unreachable(_) => {
                     self.on = false;
                     return Ok(THROUGH_SITE);

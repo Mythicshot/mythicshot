@@ -87,7 +87,7 @@ fn short() -> Timeouts {
 fn the_put_carries_exactly_the_given_headers_and_body_and_no_credential() {
     let s = storage(status(200));
     let part = part_on(&s);
-    assert_eq!(StorageClient::new().put_part(&part, BODY), PutOutcome::Stored);
+    assert_eq!(StorageClient::new().put_part(&part, BODY, &PartChecksum::of(BODY)), PutOutcome::Stored);
     let seen = s.seen();
     assert_eq!(seen.len(), 1, "one request, no retry");
     let req = &seen[0];
@@ -116,9 +116,9 @@ fn a_part_whose_body_does_not_match_its_headers_is_never_sent() {
     // Other bytes of the same length: the checksum does not match.
     let mut other = BODY.to_vec();
     other[9] ^= 1;
-    assert_eq!(StorageClient::new().put_part(&part, &other), PutOutcome::Failed(StorageError::BadHeaders));
+    assert_eq!(StorageClient::new().put_part(&part, &other, &PartChecksum::of(&other)), PutOutcome::Failed(StorageError::BadHeaders));
     // Another length.
-    assert_eq!(StorageClient::new().put_part(&part, &BODY[1..]), PutOutcome::Failed(StorageError::BadHeaders));
+    assert_eq!(StorageClient::new().put_part(&part, &BODY[1..], &PartChecksum::of(&BODY[1..])), PutOutcome::Failed(StorageError::BadHeaders));
     assert!(s.seen().is_empty(), "nothing reached the storage");
 }
 
@@ -140,7 +140,8 @@ fn only_the_four_signed_headers_are_taken() {
     a["headers"]["content-type"] = json!("image/png\r\nauthorization: x");
     assert_eq!(PartAddress::from_answer_for(&a, SiteScheme::Https).unwrap_err(), StorageError::BadHeaders);
     // The headers the checks need must be there.
-    for name in ["content-length", "x-amz-checksum-sha256"] {
+    // All four the protocol signs must be there.
+    for name in ["content-length", "content-type", "if-none-match", "x-amz-checksum-sha256"] {
         let mut a = answer_for(url, BODY);
         a["headers"].as_object_mut().unwrap().remove(name);
         assert_eq!(PartAddress::from_answer_for(&a, SiteScheme::Https).unwrap_err(), StorageError::BadHeaders, "{name}");
@@ -273,8 +274,10 @@ fn each_answer_maps_to_its_outcome() {
         (204, PutOutcome::Stored),
         // An object is already at the key: only this address could have written it, and only these bytes.
         (412, PutOutcome::Stored),
-        (401, PutOutcome::AskAgain(StorageError::Status(401))),
-        (403, PutOutcome::AskAgain(StorageError::Status(403))),
+        // An address the storage refuses (expired or not accepted): asking again cannot help, as
+        // the site holds that part's address for its whole life.
+        (401, PutOutcome::Failed(StorageError::Status(401))),
+        (403, PutOutcome::Failed(StorageError::Status(403))),
         (400, PutOutcome::Failed(StorageError::Status(400))),
         (404, PutOutcome::Failed(StorageError::Status(404))),
         (411, PutOutcome::Failed(StorageError::Status(411))),
@@ -286,7 +289,7 @@ fn each_answer_maps_to_its_outcome() {
     ];
     for (code, want) in cases {
         let s = storage(status(code));
-        assert_eq!(StorageClient::new().put_part(&part_on(&s), BODY), want, "HTTP {code}");
+        assert_eq!(StorageClient::new().put_part(&part_on(&s), BODY, &PartChecksum::of(BODY)), want, "HTTP {code}");
         assert_eq!(s.seen().len(), 1, "HTTP {code}: one request, no retry");
     }
 }
@@ -297,7 +300,7 @@ fn a_redirect_is_not_followed() {
     for code in [301, 302, 303, 307, 308] {
         let to = format!("http://127.0.0.1:{}/elsewhere", elsewhere.port);
         let s = storage(Storage::Status(code, vec![("Location", to)], String::new()));
-        assert_eq!(StorageClient::new().put_part(&part_on(&s), BODY), PutOutcome::Failed(StorageError::Redirect), "HTTP {code}");
+        assert_eq!(StorageClient::new().put_part(&part_on(&s), BODY, &PartChecksum::of(BODY)), PutOutcome::Failed(StorageError::Redirect), "HTTP {code}");
         assert_eq!(s.seen().len(), 1);
     }
     assert!(elsewhere.seen().is_empty(), "the redirect was followed");
@@ -307,14 +310,14 @@ fn a_redirect_is_not_followed() {
 fn a_storage_that_does_not_answer_may_have_the_part() {
     let s = storage(Storage::Hang);
     let started = Instant::now();
-    assert_eq!(StorageClient::with_timeouts(short()).put_part(&part_on(&s), BODY), PutOutcome::MaybeLanded(StorageError::Timeout));
+    assert_eq!(StorageClient::with_timeouts(short()).put_part(&part_on(&s), BODY, &PartChecksum::of(BODY)), PutOutcome::MaybeLanded(StorageError::Timeout));
     assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
 }
 
 #[test]
 fn a_connection_closed_after_the_request_may_have_the_part() {
     let s = storage(Storage::Drop);
-    let outcome = StorageClient::new().put_part(&part_on(&s), BODY);
+    let outcome = StorageClient::new().put_part(&part_on(&s), BODY, &PartChecksum::of(BODY));
     assert!(matches!(outcome, PutOutcome::MaybeLanded(_)), "{outcome:?}");
     assert_eq!(s.seen().len(), 1);
 }
@@ -323,7 +326,7 @@ fn a_connection_closed_after_the_request_may_have_the_part() {
 fn nobody_listening_is_unreachable() {
     let closed = closed_port();
     let part = PartAddress::from_answer_for(&answer_for(&format!("http://127.0.0.1:{}/b/{PATH_MARKER}?s={QUERY_MARKER}", closed.port), BODY), LOCAL).unwrap();
-    assert_eq!(StorageClient::new().put_part(&part, BODY), PutOutcome::Unreachable(StorageError::Connection));
+    assert_eq!(StorageClient::new().put_part(&part, BODY, &PartChecksum::of(BODY)), PutOutcome::Unreachable(StorageError::Connection));
 }
 
 #[test]
@@ -380,6 +383,16 @@ fn the_connection_is_built_to_its_rules() {
 }
 
 #[test]
+fn a_checksum_is_read_back_from_its_hex() {
+    let sum = PartChecksum::of(b"abc");
+    assert_eq!(PartChecksum::from_hex(&sum.hex()), Some(sum));
+    assert_eq!(PartChecksum::from_hex(&sum.hex().to_uppercase()), Some(sum));
+    for bad in ["".to_string(), "ab".into(), "g".repeat(64), "a".repeat(63), "a".repeat(65), "\u{e4}".repeat(32)] {
+        assert_eq!(PartChecksum::from_hex(&bad), None, "{bad}");
+    }
+}
+
+#[test]
 fn the_checksum_has_both_forms_the_protocol_uses() {
     // The SHA-256 of "abc", a published test vector.
     let sum = PartChecksum::of(b"abc");
@@ -405,7 +418,7 @@ fn assert_never_printed(case: &str, outcome: &PutOutcome) {
     assert_clean(case, &format!("{outcome:?}"));
     let error = match outcome {
         PutOutcome::Stored => return,
-        PutOutcome::AskAgain(e) | PutOutcome::MaybeLanded(e) | PutOutcome::Unreachable(e) | PutOutcome::Failed(e) => e,
+        PutOutcome::MaybeLanded(e) | PutOutcome::Unreachable(e) | PutOutcome::Failed(e) => e,
     };
     assert_clean(case, &format!("{error}"));
     assert_clean(case, &format!("{error:?}"));
@@ -448,26 +461,26 @@ fn no_failure_ever_prints_the_address() {
     let mut cases: Vec<(String, PutOutcome)> = Vec::new();
 
     let hang = storage(Storage::Hang);
-    cases.push(("timeout".into(), StorageClient::with_timeouts(short()).put_part(&part_on(&hang), BODY)));
+    cases.push(("timeout".into(), StorageClient::with_timeouts(short()).put_part(&part_on(&hang), BODY, &PartChecksum::of(BODY))));
     drop(hang);
 
     let closed = closed_port();
     let refused = PartAddress::from_answer_for(&answer_for(&format!("http://127.0.0.1:{}/b/{PATH_MARKER}/p?X-Amz-Signature={QUERY_MARKER}", closed.port), BODY), LOCAL).unwrap();
-    cases.push(("refused connection".into(), StorageClient::new().put_part(&refused, BODY)));
+    cases.push(("refused connection".into(), StorageClient::new().put_part(&refused, BODY, &PartChecksum::of(BODY))));
 
     let dropped = storage(Storage::Drop);
-    cases.push(("closed after the request".into(), StorageClient::new().put_part(&part_on(&dropped), BODY)));
+    cases.push(("closed after the request".into(), StorageClient::new().put_part(&part_on(&dropped), BODY, &PartChecksum::of(BODY))));
 
     for code in [400, 401, 403, 404, 412, 429, 500, 502, 503] {
         let s = storage(status(code));
-        cases.push((format!("HTTP {code}"), StorageClient::new().put_part(&part_on(&s), BODY)));
+        cases.push((format!("HTTP {code}"), StorageClient::new().put_part(&part_on(&s), BODY, &PartChecksum::of(BODY))));
     }
     for code in [301, 302, 307, 308] {
         let s = storage(Storage::Status(code, vec![("Location", format!("http://127.0.0.1:1/{PATH_MARKER}?{QUERY_MARKER}"))], String::new()));
-        cases.push((format!("redirect {code}"), StorageClient::new().put_part(&part_on(&s), BODY)));
+        cases.push((format!("redirect {code}"), StorageClient::new().put_part(&part_on(&s), BODY, &PartChecksum::of(BODY))));
     }
     let s = storage(status(200));
-    cases.push(("body that does not match".into(), StorageClient::new().put_part(&part_on(&s), b"other")));
+    cases.push(("body that does not match".into(), StorageClient::new().put_part(&part_on(&s), b"other", &PartChecksum::of(b"other"))));
 
     // The cases that must have failed did, so each error variant is covered.
     let kinds: Vec<String> = cases.iter().map(|(_, o)| format!("{o:?}")).collect();

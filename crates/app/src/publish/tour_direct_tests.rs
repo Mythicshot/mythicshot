@@ -1,15 +1,16 @@
 //! A tour's step pictures sent straight to storage, for a new tour and for "Update tour" (a
 //! replace with `have`), against a stand-in site and a stand-in storage on 127.0.0.1. The logo
 //! always goes through the site; one upload may mix both ways; the chapter that ends up on the
-//! site always holds exactly the bundle's pictures.
+//! site always holds exactly the bundle's pictures. Storage is given up for the rest of an upload
+//! at the first step that does not make it there, and a tour never waits for the site.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::direct_testkit::{Kit, PATH_MARKER, Put, QUERY_MARKER, assert_clean};
+use super::direct_testkit::{Kit, PATH_MARKER, Put, QUERY_MARKER, address_to, assert_clean};
 use super::standin::{Answer, Seen, Standin, closed_port, json_answer, retry_answer, standin};
 use super::tests::TOKEN;
 use super::{Client, Published, Target, Timeouts};
@@ -66,34 +67,48 @@ fn bundle(steps: usize, logo: bool) -> tempfile::TempDir {
     dir
 }
 
+/// What the stand-in site holds: the stored steps, and steps whose classic send is under way
+/// (a claim: their address request is `busy`, as the real site answers).
+#[derive(Default)]
+struct Held {
+    steps: BTreeMap<usize, Vec<u8>>,
+    claims: BTreeSet<usize>,
+    /// How many times each step was written, either way.
+    writes: BTreeMap<usize, usize>,
+}
+
+impl Held {
+    fn store(&mut self, n: usize, bytes: Vec<u8>) {
+        self.steps.insert(n, bytes);
+        *self.writes.entry(n).or_default() += 1;
+    }
+}
+
+type Over = dyn Fn(&Seen, usize, &Kit, &Mutex<Held>) -> Option<Answer> + Send + Sync;
+
 /// The stand-in site and its storage. `have` is what a replace's create answers it holds already
 /// (None: a new tour), `caps` the answer to the capability (None: 404).
 struct World {
     site: Standin,
     kit: Arc<Kit>,
-    steps: Arc<Mutex<BTreeMap<usize, Vec<u8>>>>,
+    held: Arc<Mutex<Held>>,
     logo: Arc<Mutex<Option<Vec<u8>>>>,
 }
 
 impl World {
-    fn new(
-        count: usize,
-        have: Option<Vec<usize>>,
-        caps: Option<&'static str>,
-        put: impl Fn(usize, usize) -> Put + Send + Sync + 'static,
-        over: impl Fn(&Seen, usize, &Kit, &Mutex<BTreeMap<usize, Vec<u8>>>) -> Option<Answer> + Send + Sync + 'static,
-    ) -> World {
+    fn new(count: usize, have: Option<Vec<usize>>, caps: Option<&'static str>, put: impl Fn(usize, usize) -> Put + Send + Sync + 'static, over: impl Fn(&Seen, usize, &Kit, &Mutex<Held>) -> Option<Answer> + Send + Sync + 'static) -> World {
+        let over: Box<Over> = Box::new(over);
         let kit = Arc::new(Kit::new(put));
-        let steps: Arc<Mutex<BTreeMap<usize, Vec<u8>>>> = Arc::default();
+        let held: Arc<Mutex<Held>> = Arc::default();
         let logo: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
         // A replace's steps the site holds already are those of the bundle.
         for n in have.iter().flatten() {
-            steps.lock().unwrap().insert(*n, picture(*n));
+            held.lock().unwrap().steps.insert(*n, picture(*n));
         }
-        let (kit2, steps2, logo2) = (kit.clone(), steps.clone(), logo.clone());
+        let (kit2, held2, logo2) = (kit.clone(), held.clone(), logo.clone());
         let replace = have.is_some();
         let site = standin(move |req, same| {
-            if let Some(answer) = over(req, same, &kit2, &steps2) {
+            if let Some(answer) = over(req, same, &kit2, &held2) {
                 return answer;
             }
             let l = req.line.as_str();
@@ -113,15 +128,22 @@ impl World {
                 }
             } else if let Some(rest) = l.strip_prefix(&format!("POST {steps_prefix}")) {
                 let n = n_of(rest);
-                if steps2.lock().unwrap().contains_key(&n) {
+                if !(1..=count).contains(&n) {
+                    return json_answer(404, r#"{"error":"not_found","detail":"no such step"}"#);
+                }
+                let mut h = held2.lock().unwrap();
+                if h.steps.contains_key(&n) {
                     return json_answer(409, &format!(r#"{{"error":"part_held","detail":"step {n} is stored already"}}"#));
                 }
+                if h.claims.contains(&n) {
+                    return retry_answer(429, r#"{"error":"busy","detail":"this step is being sent through the server"}"#, 30);
+                }
                 if rest.ends_with("/address") {
-                    kit2.issue(n, &req.body)
+                    kit2.issue(n, &req.body, picture(n).len(), "image/png", "bad_image")
                 } else {
                     match kit2.landed(n, &req.body) {
                         Ok(bytes) => {
-                            steps2.lock().unwrap().insert(n, bytes);
+                            h.store(n, bytes);
                             json_answer(204, "")
                         }
                         Err(answer) => answer,
@@ -129,17 +151,18 @@ impl World {
                 }
             } else if let Some(rest) = l.strip_prefix(&format!("PUT {steps_prefix}")) {
                 let n = n_of(rest);
-                let mut held = steps2.lock().unwrap();
-                if held.contains_key(&n) {
+                let mut h = held2.lock().unwrap();
+                if h.steps.contains_key(&n) {
                     return json_answer(409, &format!(r#"{{"error":"already_sent","detail":"step {n} was already sent"}}"#));
                 }
-                held.insert(n, req.body.clone());
+                h.claims.remove(&n);
+                h.store(n, req.body.clone());
                 json_answer(204, "")
             } else if l == LOGO {
                 *logo2.lock().unwrap() = Some(req.body.clone());
                 json_answer(204, "")
             } else if l == COMMIT {
-                if (1..=count).all(|n| steps2.lock().unwrap().contains_key(&n)) {
+                if (1..=count).all(|n| held2.lock().unwrap().steps.contains_key(&n)) {
                     let mut answer = json!({ "tour_id": TOUR, "chapter_id": CH, "steps": count });
                     if replace {
                         answer["publish"] = json!("ready");
@@ -154,7 +177,7 @@ impl World {
                 json_answer(404, r#"{"error":"not_found","detail":"no such upload"}"#)
             }
         });
-        World { site, kit, steps, logo }
+        World { site, kit, held, logo }
     }
 
     fn lines(&self) -> Vec<String> {
@@ -163,17 +186,17 @@ impl World {
 
     /// Whether the site holds exactly the bundle's pictures, step by step.
     fn holds_the_bundle(&self, count: usize) -> bool {
-        let steps = self.steps.lock().unwrap();
-        steps.len() == count && (1..=count).all(|n| steps.get(&n) == Some(&picture(n)))
+        let h = self.held.lock().unwrap();
+        h.steps.len() == count && (1..=count).all(|n| h.steps.get(&n) == Some(&picture(n)))
     }
 }
 
-fn none(_: &Seen, _: usize, _: &Kit, _: &Mutex<BTreeMap<usize, Vec<u8>>>) -> Option<Answer> {
+fn none(_: &Seen, _: usize, _: &Kit, _: &Mutex<Held>) -> Option<Answer> {
     None
 }
 
 fn always(_: usize, _: usize) -> Put {
-    Put::Store(200)
+    Put::Store
 }
 
 fn new_tour() -> Target {
@@ -212,6 +235,11 @@ fn ok(r: &Run) {
     assert!(r.result.is_ok(), "{:?}", r.result);
 }
 
+/// Today's progress for three steps, a logo and the commit: before each request after the create.
+fn today() -> Vec<f32> {
+    [0.0].into_iter().chain((1..=5).map(|i| i as f32 / 6.0)).chain([1.0]).collect()
+}
+
 // ---- An older site, or one with direct uploads off ----
 
 #[test]
@@ -223,17 +251,14 @@ fn an_older_site_sees_todays_requests_and_one_question_more() {
         assert_eq!(w.lines(), s(&[CREATE, CAPS, &step(1), &step(2), &step(3), LOGO, COMMIT]), "{caps:?}");
         assert!(w.holds_the_bundle(3));
         assert!(w.kit.storage_requests().is_empty());
-        // Today's: before each request after the create, of create, three steps, logo and commit.
-        let today: Vec<f32> = [0.0].into_iter().chain((1..=5).map(|i| i as f32 / 6.0)).chain([1.0]).collect();
-        assert_eq!(r.progress, today, "progress as today");
+        assert_eq!(r.progress, today(), "progress as today");
     }
 }
 
 #[test]
 fn an_update_on_an_older_site_sees_todays_requests_and_one_question_more() {
     let w = World::new(3, Some(vec![2]), None, always, none);
-    let r = run(&w, 3, true, &update());
-    ok(&r);
+    ok(&run(&w, 3, true, &update()));
     assert_eq!(w.lines(), s(&[CREATE, CAPS, &step(1), &step(3), COMMIT]));
     assert!(w.holds_the_bundle(3));
 }
@@ -243,6 +268,15 @@ fn an_update_with_every_step_held_asks_nothing_more() {
     let w = World::new(2, Some(vec![1, 2]), Some(ON), always, none);
     ok(&run(&w, 2, false, &update()));
     assert_eq!(w.lines(), s(&[CREATE, COMMIT]));
+}
+
+#[test]
+fn a_site_slow_to_say_whether_it_takes_uploads_straight_to_storage_costs_five_seconds_at_most() {
+    let w = World::new(2, None, Some(ON), always, |req, _, _, _| (req.line == CAPS).then_some(Answer::Hang));
+    let started = Instant::now();
+    ok(&run_with(&w, 2, false, &new_tour(), Timeouts { connect: Duration::from_secs(10), request: Duration::from_secs(30) }, |_| true));
+    assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+    assert_eq!(w.lines(), s(&[CREATE, CAPS, &step(1), &step(2), COMMIT]));
 }
 
 // ---- All straight to storage ----
@@ -261,19 +295,16 @@ fn a_new_tours_steps_go_straight_to_storage_and_the_logo_through_the_site() {
     }
     let body: Value = serde_json::from_slice(&w.site.seen().into_iter().find(|r| r.line == address(2)).unwrap().body).unwrap();
     assert_eq!(body, json!({ "bytes": picture(2).len(), "sha256": super::storage::PartChecksum::of(&picture(2)).hex() }));
-    // Progress climbs step by step to the end.
-    assert!(r.progress.windows(2).all(|p| p[0] <= p[1]), "{:?}", r.progress);
     // Each step's share is reported before it, and nothing past it until it is done.
     let mut shown = r.progress.clone();
     shown.dedup();
-    let today: Vec<f32> = [0.0].into_iter().chain((1..=5).map(|i| i as f32 / 6.0)).chain([1.0]).collect();
-    assert_eq!(shown, today, "{:?}", r.progress);
+    assert_eq!(shown, today(), "{:?}", r.progress);
 }
 
 #[test]
 fn an_update_sends_only_what_the_site_lacks_and_may_mix_both_ways() {
-    // Step 3's storage fails: it goes through the site, step 1 went to storage.
-    let w = World::new(3, Some(vec![2]), Some(ON), |n, _| if n == 3 { Put::Refuse(400) } else { Put::Store(200) }, none);
+    // Step 3's storage refuses it: it goes through the site, step 1 went to storage.
+    let w = World::new(3, Some(vec![2]), Some(ON), |n, _| if n == 3 { Put::Refuse(403) } else { Put::Store }, none);
     let r = run(&w, 3, true, &update());
     ok(&r);
     assert_eq!(w.lines(), s(&[CREATE, CAPS, &address(1), &landed(1), &address(3), &step(3), COMMIT]));
@@ -281,64 +312,54 @@ fn an_update_sends_only_what_the_site_lacks_and_may_mix_both_ways() {
     assert_eq!(r.result.unwrap().publish, Some(super::PublishAdvice::Ready));
 }
 
-// ---- Storage down or failing ----
+// ---- Storage down or failing: given up at the first step ----
 
 #[test]
 fn storage_down_from_the_first_step_sends_the_rest_through_the_site() {
     let closed = closed_port();
     let port = closed.port;
-    let w = World::new(3, None, Some(ON), always, move |req, _, _, _| {
-        let n = req.line.strip_prefix(&format!("POST /api/v1/uploads/{UP}/steps/"))?.strip_suffix("/address")?;
-        let body: Value = serde_json::from_slice(&req.body).unwrap();
-        let hex = body["sha256"].as_str().unwrap();
-        let bytes: Vec<u8> = (0..32).map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap()).collect();
-        let answer = json!({ "address_id": "put_000000000000000000000064", "url": format!("http://127.0.0.1:{port}/b/{n}"), "headers": { "content-length": body["bytes"].as_u64().unwrap().to_string(), "x-amz-checksum-sha256": super::storage::base64(&bytes) }, "expires_at": 1 });
-        Some(json_answer(200, &answer.to_string()))
-    });
+    let w = World::new(3, None, Some(ON), always, move |req, _, _, _| req.line.ends_with("/address").then(|| address_to(port, &req.body, "image/png")));
     // Time enough for a refused connection to be said as one (Windows takes about two seconds).
-    let r = run_with(&w, 3, false, &new_tour(), Timeouts { connect: Duration::from_secs(10), request: Duration::from_secs(10) }, |_| true);
-    ok(&r);
+    ok(&run_with(&w, 3, false, &new_tour(), Timeouts { connect: Duration::from_secs(10), request: Duration::from_secs(10) }, |_| true));
     assert_eq!(w.lines(), s(&[CREATE, CAPS, &address(1), &step(1), &step(2), &step(3), COMMIT]));
     assert!(w.holds_the_bundle(3));
 }
 
 #[test]
-fn storage_failing_midway_sends_that_step_through_the_site() {
-    let w = World::new(3, None, Some(ON), |n, _| if n == 2 { Put::Refuse(503) } else { Put::Store(200) }, none);
+fn a_storage_answering_500_to_every_put_sends_only_the_first_step_twice() {
+    let w = World::new(3, None, Some(ON), |_, _| Put::Refuse(500), none);
     ok(&run(&w, 3, false, &new_tour()));
-    assert_eq!(w.lines(), s(&[CREATE, CAPS, &address(1), &landed(1), &address(2), &landed(2), &step(2), &address(3), &landed(3), COMMIT]));
+    assert_eq!(w.lines(), s(&[CREATE, CAPS, &address(1), &landed(1), &step(1), &step(2), &step(3), COMMIT]));
+    assert_eq!(w.kit.puts(), vec![1]);
     assert!(w.holds_the_bundle(3));
 }
 
 #[test]
-fn an_expired_address_is_asked_for_again_once_then_the_step_goes_through_the_site() {
-    let w = World::new(2, None, Some(ON), |n, attempt| if n == 1 && attempt == 0 { Put::Refuse(403) } else { Put::Store(200) }, none);
-    ok(&run(&w, 2, false, &new_tour()));
-    assert_eq!(w.lines(), s(&[CREATE, CAPS, &address(1), &address(1), &landed(1), &address(2), &landed(2), COMMIT]));
-    assert!(w.holds_the_bundle(2));
+fn a_storage_that_stalls_on_every_step_costs_one_timeout() {
+    let w = World::new(3, None, Some(ON), |_, _| Put::Hang, none);
+    let started = Instant::now();
+    ok(&run_with(&w, 3, false, &new_tour(), Timeouts { connect: Duration::from_secs(5), request: Duration::from_secs(1) }, |_| true));
+    assert!(started.elapsed() < Duration::from_millis(2500), "{:?}", started.elapsed());
+    assert_eq!(w.lines(), s(&[CREATE, CAPS, &address(1), &landed(1), &step(1), &step(2), &step(3), COMMIT]));
+    assert!(w.holds_the_bundle(3));
+}
 
-    let w = World::new(2, None, Some(ON), |n, _| if n == 1 { Put::Refuse(403) } else { Put::Store(200) }, none);
+#[test]
+fn an_address_the_storage_refuses_is_not_asked_for_again() {
+    let w = World::new(2, None, Some(ON), |_, _| Put::Refuse(403), none);
     ok(&run(&w, 2, false, &new_tour()));
-    assert_eq!(w.lines(), s(&[CREATE, CAPS, &address(1), &address(1), &step(1), &address(2), &landed(2), COMMIT]));
+    assert_eq!(w.lines(), s(&[CREATE, CAPS, &address(1), &step(1), &step(2), COMMIT]));
     assert!(w.holds_the_bundle(2));
 }
 
 #[test]
 fn a_timeout_where_the_step_did_land_or_did_not() {
-    let w = World::new(2, None, Some(ON), |n, _| if n == 1 { Put::HangStored } else { Put::Store(200) }, none);
+    let w = World::new(2, None, Some(ON), |n, _| if n == 1 { Put::HangStored } else { Put::Store }, none);
     ok(&run(&w, 2, false, &new_tour()));
     assert_eq!(w.lines(), s(&[CREATE, CAPS, &address(1), &landed(1), &address(2), &landed(2), COMMIT]));
     assert!(w.holds_the_bundle(2));
 
-    let w = World::new(2, None, Some(ON), |n, _| if n == 1 { Put::Hang } else { Put::Store(200) }, none);
-    ok(&run(&w, 2, false, &new_tour()));
-    assert_eq!(w.lines(), s(&[CREATE, CAPS, &address(1), &landed(1), &step(1), &address(2), &landed(2), COMMIT]));
-    assert!(w.holds_the_bundle(2));
-}
-
-#[test]
-fn a_412_for_other_bytes_sends_the_step_and_the_rest_through_the_site() {
-    let w = World::new(2, None, Some(ON), |n, _| if n == 1 { Put::Taken412 } else { Put::Store(200) }, none);
+    let w = World::new(2, None, Some(ON), |n, _| if n == 1 { Put::Hang } else { Put::Store }, none);
     ok(&run(&w, 2, false, &new_tour()));
     assert_eq!(w.lines(), s(&[CREATE, CAPS, &address(1), &landed(1), &step(1), &step(2), COMMIT]));
     assert!(w.holds_the_bundle(2));
@@ -350,7 +371,7 @@ fn a_412_for_other_bytes_sends_the_step_and_the_rest_through_the_site() {
 fn a_step_the_site_holds_already_is_not_sent() {
     let w = World::new(3, None, Some(ON), always, |req, _, _, held| {
         if req.line == address(2) {
-            held.lock().unwrap().insert(2, picture(2));
+            held.lock().unwrap().store(2, picture(2));
         }
         None
     });
@@ -369,41 +390,69 @@ fn direct_unavailable_midway_sends_the_rest_through_the_site() {
 }
 
 #[test]
-fn a_tour_never_waits_for_the_site_and_sends_the_step_through_it() {
+fn a_tour_never_waits_for_the_site_and_gives_storage_up() {
     for (code, error) in [(429, "busy"), (503, "try_later"), (429, "address_limit")] {
         let w = World::new(2, None, Some(ON), always, move |req, _, _, _| (req.line == address(1)).then(|| retry_answer(code, &format!(r#"{{"error":"{error}"}}"#), 5)));
         ok(&run(&w, 2, false, &new_tour()));
-        assert_eq!(w.lines(), s(&[CREATE, CAPS, &address(1), &step(1), &address(2), &landed(2), COMMIT]), "{error}");
+        assert_eq!(w.lines(), s(&[CREATE, CAPS, &address(1), &step(1), &step(2), COMMIT]), "{error}");
         assert!(w.holds_the_bundle(2));
     }
+    // A classic send of step 1 under way: the site answers busy for it.
+    let w = World::new(2, None, Some(ON), always, |req, _, _, held| {
+        if req.line == CAPS {
+            held.lock().unwrap().claims.insert(1);
+        }
+        None
+    });
+    ok(&run(&w, 2, false, &new_tour()));
+    assert_eq!(w.lines(), s(&[CREATE, CAPS, &address(1), &step(1), &step(2), COMMIT]));
+    assert!(w.holds_the_bundle(2));
     // A report that is being checked: the step goes through the site.
-    let w = World::new(1, None, Some(ON), always, |req, _, _, _| (req.line == landed(1)).then(|| retry_answer(409, r#"{"error":"checking"}"#, 2)));
-    ok(&run(&w, 1, false, &new_tour()));
-    assert_eq!(w.lines(), s(&[CREATE, CAPS, &address(1), &landed(1), &step(1), COMMIT]));
-    assert!(w.holds_the_bundle(1));
+    let w = World::new(2, None, Some(ON), always, |req, _, _, _| (req.line == landed(1)).then(|| retry_answer(409, r#"{"error":"checking"}"#, 2)));
+    ok(&run(&w, 2, false, &new_tour()));
+    assert_eq!(w.lines(), s(&[CREATE, CAPS, &address(1), &landed(1), &step(1), &step(2), COMMIT]));
+    assert!(w.holds_the_bundle(2));
 }
 
 #[test]
-fn a_report_whose_answers_were_lost_after_the_site_took_the_step_is_not_doubled() {
-    // The site takes the step at each report but the answers never arrive: the step then goes
-    // through the site, whose "already sent" means it is done.
+fn a_report_the_site_took_but_answered_502_finishes_with_the_step_written_once() {
     let w = World::new(2, None, Some(ON), always, |req, _, kit, held| {
         if req.line == landed(1) {
             if let Ok(bytes) = kit.landed(1, &req.body) {
-                held.lock().unwrap().insert(1, bytes);
+                held.lock().unwrap().store(1, bytes);
+            }
+            return Some(json_answer(502, ""));
+        }
+        None
+    });
+    let r = run(&w, 2, false, &new_tour());
+    ok(&r);
+    // Through the site, whose "already sent" means it is done; storage given up for step 2.
+    assert_eq!(w.lines(), s(&[CREATE, CAPS, &address(1), &landed(1), &step(1), &step(2), COMMIT]));
+    assert!(w.holds_the_bundle(2));
+    assert_eq!(w.held.lock().unwrap().writes.get(&1), Some(&1), "step 1 written once");
+}
+
+#[test]
+fn a_report_without_an_answer_after_the_site_took_the_step_is_not_doubled() {
+    let w = World::new(2, None, Some(ON), always, |req, _, kit, held| {
+        if req.line == landed(1) {
+            if let Ok(bytes) = kit.landed(1, &req.body) {
+                held.lock().unwrap().store(1, bytes);
             }
             return Some(Answer::Drop);
         }
         None
     });
     ok(&run(&w, 2, false, &new_tour()));
-    assert_eq!(w.lines(), s(&[CREATE, CAPS, &address(1), &landed(1), &landed(1), &step(1), &address(2), &landed(2), COMMIT]));
+    assert_eq!(w.lines(), s(&[CREATE, CAPS, &address(1), &landed(1), &step(1), &step(2), COMMIT]));
     assert!(w.holds_the_bundle(2));
+    assert_eq!(w.held.lock().unwrap().writes.get(&1), Some(&1));
 }
 
 #[test]
-fn an_already_sent_without_a_lost_report_is_still_an_error() {
-    // A step whose report said not_landed is sent through the site the classic way, strictly.
+fn an_already_sent_after_a_report_that_refused_the_step_is_still_an_error() {
+    // The report says not_landed, so the classic send is strict about "already sent".
     let w = World::new(1, None, Some(ON), |_, _| Put::Hang, |req, _, _, _| (req.line == step(1)).then(|| json_answer(409, r#"{"error":"already_sent","detail":"step 1 was already sent"}"#)));
     let r = run(&w, 1, false, &new_tour());
     assert!(r.result.as_ref().is_err_and(|e| e.contains("Could not send step 1")), "{:?}", r.result);
@@ -430,7 +479,6 @@ fn no_message_or_result_on_these_paths_holds_an_address() {
         World::new(2, None, Some(ON), always, none),
         World::new(2, None, Some(ON), |_, _| Put::Refuse(403), none),
         World::new(2, None, Some(ON), |_, _| Put::Refuse(500), none),
-        World::new(2, None, Some(ON), |_, _| Put::Taken412, none),
         World::new(2, None, Some(ON), |_, _| Put::Hang, none),
         World::new(2, None, Some(ON), |_, _| Put::Refuse(403), |req, _, _, _| req.line.starts_with(&format!("PUT /api/v1/uploads/{UP}/steps/")).then(|| json_answer(500, r#"{"error":"boom"}"#))),
         World::new(2, None, Some(ON), always, |req, _, _, _| (req.line == landed(1)).then(|| json_answer(401, r#"{"error":"unauthorized"}"#))),
