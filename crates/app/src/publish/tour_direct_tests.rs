@@ -223,7 +223,9 @@ fn an_older_site_sees_todays_requests_and_one_question_more() {
         assert_eq!(w.lines(), s(&[CREATE, CAPS, &step(1), &step(2), &step(3), LOGO, COMMIT]), "{caps:?}");
         assert!(w.holds_the_bundle(3));
         assert!(w.kit.storage_requests().is_empty());
-        assert_eq!(r.progress, vec![0.0, 0.2, 0.4, 0.6, 0.8, 1.0], "progress as today");
+        // Today's: before each request after the create, of create, three steps, logo and commit.
+        let today: Vec<f32> = [0.0].into_iter().chain((1..=5).map(|i| i as f32 / 6.0)).chain([1.0]).collect();
+        assert_eq!(r.progress, today, "progress as today");
     }
 }
 
@@ -261,9 +263,11 @@ fn a_new_tours_steps_go_straight_to_storage_and_the_logo_through_the_site() {
     assert_eq!(body, json!({ "bytes": picture(2).len(), "sha256": super::storage::PartChecksum::of(&picture(2)).hex() }));
     // Progress climbs step by step to the end.
     assert!(r.progress.windows(2).all(|p| p[0] <= p[1]), "{:?}", r.progress);
-    for edge in [0.0, 0.2, 0.4, 0.6, 0.8, 1.0] {
-        assert!(r.progress.contains(&edge), "{:?}", r.progress);
-    }
+    // Each step's share is reported before it, and nothing past it until it is done.
+    let mut shown = r.progress.clone();
+    shown.dedup();
+    let today: Vec<f32> = [0.0].into_iter().chain((1..=5).map(|i| i as f32 / 6.0)).chain([1.0]).collect();
+    assert_eq!(shown, today, "{:?}", r.progress);
 }
 
 #[test]

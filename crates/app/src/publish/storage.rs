@@ -43,7 +43,7 @@
 //!   (`network_library_refuses` in `crash_log`, applied whatever the max level); keep it that way.
 //!
 //! [`Direct`] drives one upload's parts through all of this; the image and clip flow
-//! ([`super::share`]) uses it.
+//! ([`super::share`]) and the tour flow (its step pictures; the logo stays on the site) use it.
 
 use std::fmt;
 use std::io::ErrorKind;
