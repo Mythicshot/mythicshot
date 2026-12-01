@@ -397,11 +397,63 @@ mod tests {
     }
 
     /// A mark in the top left corner, as a stamp would be drawn.
-    fn mark(img: &mut RgbaImage) {
+    fn mark(img: &mut RgbaImage) -> Result<(), String> {
         for y in 0..4 {
             for x in 0..4 {
                 img.put_pixel(x, y, image::Rgba([250, 180, 60, 255]));
             }
+        }
+        Ok(())
+    }
+
+    fn rec_in(dir: &Path, w: u32, h: u32) -> Arc<Recording> {
+        let rec_dir = dir.join("rec");
+        std::fs::create_dir(&rec_dir).unwrap();
+        Arc::new(Recording::synthetic_in(&rec_dir, w, h, &[0, 100, 200, 300], 400).unwrap())
+    }
+
+    #[test]
+    fn the_clean_gif_of_one_pass_is_the_plain_export_byte_for_byte() {
+        let dir = tempfile::Builder::new().prefix("mythicshot-test-").tempdir().unwrap();
+        let rec = rec_in(dir.path(), 32, 24);
+        let job = job_of(&rec, Format::Gif);
+        let plain = dir.path().join("plain.gif");
+        export(rec.clone(), &job, &plain, |_, img| img, |_| true).unwrap();
+        let (clean, marked) = (dir.path().join("clean.gif"), dir.path().join("marked.gif"));
+        export_with_altered_copy(rec, &job, &clean, &marked, |_, img| img, mark, |_| true).unwrap();
+        assert_eq!(std::fs::read(&clean).unwrap(), std::fs::read(&plain).unwrap());
+    }
+
+    #[test]
+    fn an_alteration_that_fails_fails_the_export_of_both_files() {
+        let dir = tempfile::Builder::new().prefix("mythicshot-test-").tempdir().unwrap();
+        let rec = rec_in(dir.path(), 32, 24);
+        for format in [Format::Gif, Format::Apng, Format::Mp4] {
+            if format.needs_ffmpeg() && crate::ffmpeg::find_now().is_none() {
+                continue;
+            }
+            let job = job_of(&rec, format);
+            let n = std::sync::atomic::AtomicUsize::new(0);
+            let failing = |img: &mut RgbaImage| {
+                if n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2 { Err("the stamp could not be drawn".to_string()) } else { mark(img) }
+            };
+            let e = export_with_altered_copy(rec.clone(), &job, &dir.path().join(format!("a.{}", format.extension())), &dir.path().join(format!("b.{}", format.extension())), |_, img| img, failing, |_| true).unwrap_err();
+            assert!(e.contains("the stamp could not be drawn"), "{format:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn one_encoder_that_cannot_write_fails_the_export() {
+        let dir = tempfile::Builder::new().prefix("mythicshot-test-").tempdir().unwrap();
+        let rec = rec_in(dir.path(), 32, 24);
+        let nowhere = dir.path().join("no such folder").join("b");
+        for format in [Format::Gif, Format::Apng, Format::Mp4] {
+            if format.needs_ffmpeg() && crate::ffmpeg::find_now().is_none() {
+                continue;
+            }
+            let job = job_of(&rec, format);
+            let r = export_with_altered_copy(rec.clone(), &job, &dir.path().join(format!("a.{}", format.extension())), &nowhere.with_extension(format.extension()), |_, img| img, mark, |_| true);
+            assert!(r.is_err(), "{format:?}");
         }
     }
 
