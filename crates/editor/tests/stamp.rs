@@ -44,7 +44,7 @@ fn shot(w: u32, h: u32, ground: [u8; 3], surface: [u8; 3], border: [u8; 3], text
         let c = if y < bar {
             if x > w - bar * 4 && x < w - bar * 3 { accent } else { surface }
         } else if x < side {
-            if (y / (u * 2)) % 3 == 0 && x > u && x < side - u * 2 { text } else { border }
+            if (y / (u * 2)).is_multiple_of(3) && x > u && x < side - u * 2 { text } else { border }
         } else {
             let cx = (x - side) % (w / 3).max(1);
             let cy = (y - bar) % (h / 3).max(1);
@@ -256,6 +256,12 @@ fn prepared_matches_one_shot() {
         // Applied again to a fresh frame: the prepared stamp is not used up.
         assert_eq!(prepared.apply(&clean).unwrap().as_raw(), one.as_raw());
     }
+}
+
+#[test]
+fn a_prepared_stamp_can_be_shared_by_the_frames_of_a_clip() {
+    fn shared<T: Send + Sync>() {}
+    shared::<PreparedStamp>();
 }
 
 #[test]
