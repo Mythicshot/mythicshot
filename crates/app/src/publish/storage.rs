@@ -59,6 +59,19 @@ const CHECKSUM_HEADER: &str = "x-amz-checksum-sha256";
 
 // ---- The address ----
 
+/// Skeleton.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SiteScheme {
+    Https,
+    LoopbackHttp,
+}
+
+impl SiteScheme {
+    pub fn of_base(_base: &str) -> SiteScheme {
+        SiteScheme::Https
+    }
+}
+
 /// A signed storage address. It prints only as [`ADDRESS_PLACEHOLDER`] and gives its text to
 /// nothing but the PUT in this module. Not `Clone`, not `Serialize`, no `AsRef<str>`.
 pub struct StorageAddress(String);
@@ -67,7 +80,7 @@ impl StorageAddress {
     /// Takes `raw` when it is an `https://` address with a host and no user name or `#` (or
     /// `http://` to 127.0.0.1, `[::1]` or localhost), printable ASCII without spaces, at most
     /// [`MAX_ADDRESS_CHARS`] long. The error never holds `raw`.
-    pub fn parse(raw: &str) -> Result<StorageAddress, StorageError> {
+    pub fn parse(raw: &str, _site: SiteScheme) -> Result<StorageAddress, StorageError> {
         if raw.is_empty() || raw.len() > MAX_ADDRESS_CHARS || !raw.bytes().all(|b| b.is_ascii_graphic()) || raw.contains(['#', '\\']) {
             return Err(StorageError::BadAddress);
         }
@@ -190,11 +203,11 @@ impl PartAddress {
     /// Reads the site's answer. An answer that is not exactly this shape is refused: `BadAnswer`
     /// for the id or the time, `BadAddress` for the address, `BadHeaders` for the headers. The
     /// error never holds any of it.
-    pub fn from_answer(answer: &Value) -> Result<PartAddress, StorageError> {
+    pub fn from_answer(answer: &Value, site: SiteScheme) -> Result<PartAddress, StorageError> {
         let address_id = answer.get("address_id").and_then(Value::as_str).filter(|id| is_id(id, "put_")).ok_or(StorageError::BadAnswer)?;
         let url = answer.get("url").and_then(Value::as_str).ok_or(StorageError::BadAnswer)?;
         let expires_at_ms = answer.get("expires_at").and_then(Value::as_i64).filter(|ms| *ms > 0).ok_or(StorageError::BadAnswer)?;
-        let address = StorageAddress::parse(url)?;
+        let address = StorageAddress::parse(url, site)?;
         let headers = PutHeaders::from_answer(answer.get("headers").unwrap_or(&Value::Null))?;
         Ok(PartAddress { address_id: address_id.to_string(), address, headers, expires_at_ms })
     }
@@ -301,6 +314,8 @@ pub enum PutOutcome {
     /// 5xx). Send the part through the site, and stop trying storage for this upload. After a
     /// timeout the bytes may have landed: a report to the site settles it (`not_landed` if not).
     Unreachable(StorageError),
+    /// Skeleton.
+    MaybeLanded(StorageError),
     /// Anything else: a redirect, another status, headers that do not match the part, an address
     /// this connection will not use. Send the part through the site.
     Failed(StorageError),
