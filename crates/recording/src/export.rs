@@ -132,7 +132,7 @@ pub fn export_with_altered_copy(
     path: &Path,
     altered_path: &Path,
     decorate: impl Fn(usize, RgbaImage) -> RgbaImage + Sync,
-    alter: impl Fn(&mut RgbaImage) + Sync,
+    alter: impl Fn(&mut RgbaImage) -> Result<(), String> + Sync,
     mut progress: impl FnMut(f32) -> bool + Send,
 ) -> Result<(u64, u64), String> {
     if job.frames.is_empty() {
@@ -150,15 +150,15 @@ pub fn export_with_altered_copy(
 
 type Decorate<'a> = &'a (dyn Fn(usize, RgbaImage) -> RgbaImage + Sync);
 type Progress<'a> = &'a mut (dyn FnMut(f32) -> bool + Send);
-type Alter<'a> = &'a (dyn Fn(&mut RgbaImage) + Sync);
+type Alter<'a> = &'a (dyn Fn(&mut RgbaImage) -> Result<(), String> + Sync);
 /// A second file made from the same frames after `alter`.
 type Copy<'a> = Option<(&'a Path, Alter<'a>)>;
 
-/// `img` after `alter`, on a copy.
-fn altered(img: &RgbaImage, alter: Alter) -> RgbaImage {
+/// `img` after `alter`, on a copy; `alter`'s failure is the export's.
+fn altered(img: &RgbaImage, alter: Alter) -> Result<RgbaImage, String> {
     let mut out = img.clone();
-    alter(&mut out);
-    out
+    alter(&mut out)?;
+    Ok(out)
 }
 
 struct GifProgress<'a> {
@@ -212,7 +212,7 @@ fn gif(rec: Arc<Recording>, job: &Job, path: &Path, copy: Copy, decorate: Decora
                 let img = decorate(f.src, reader.get(f.src)?);
                 let at = f.t_ms as f64 / 1000.0;
                 if let Some((c, alter)) = &second_collector {
-                    c.add_frame_rgba(i, gif_frame(altered(&img, *alter)), at).map_err(|e| e.to_string())?;
+                    c.add_frame_rgba(i, gif_frame(altered(&img, *alter)?), at).map_err(|e| e.to_string())?;
                 }
                 collector.add_frame_rgba(i, gif_frame(img), at).map_err(|e| e.to_string())?;
             }
@@ -253,7 +253,7 @@ fn apng(rec: Arc<Recording>, job: &Job, path: &Path, copy: Copy, decorate: Decor
         let img = decorate(f.src, reader.get(f.src)?);
         if let Some((w, alter)) = second.as_mut() {
             w.set_frame_delay(delay, 1000).map_err(|e| e.to_string())?;
-            w.write_image_data(altered(&img, *alter).as_raw()).map_err(|e| e.to_string())?;
+            w.write_image_data(altered(&img, *alter)?.as_raw()).map_err(|e| e.to_string())?;
         }
         writer.write_image_data(img.as_raw()).map_err(|e| e.to_string())?;
         if !progress((i + 1) as f32 / job.frames.len() as f32) {
@@ -350,7 +350,13 @@ fn video(rec: Arc<Recording>, job: &Job, path: &Path, copy: Copy, decorate: Deco
                 }
             };
             let img = decorate(f.src, frame);
-            let copy = alter.map(|a| altered(&img, a));
+            let copy = match alter.map(|a| altered(&img, a)).transpose() {
+                Ok(copy) => copy,
+                Err(e) => {
+                    kill_all(&mut child, &mut second);
+                    return Err(e);
+                }
+            };
             last = Some((cursor, img, copy));
         }
         let (_, img, copy) = last.as_ref().expect("frame");

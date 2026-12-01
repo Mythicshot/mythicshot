@@ -187,6 +187,13 @@ impl ExportJob {
     }
 
     /// For a publish: who can view the tour, as far as it went.
+    fn stamp_note(&self) -> publish_ui::StampNote {
+        match self {
+            ExportJob::Publish(_, run, ..) => run.stamp_note(),
+            _ => publish_ui::StampNote::default(),
+        }
+    }
+
     fn viewing(&self) -> publish_ui::Viewing {
         match self {
             ExportJob::Publish(_, run, ..) => run.viewing(),
@@ -322,28 +329,74 @@ impl KeepingFor<'_> {
     }
 }
 
-/// A stamped upload keeps its project as the clean original even when "keep recordings" is off;
-/// the answer's flag says it is kept only for that. Any other upload keeps as `given` says.
-pub(crate) fn keeping_for_stamp(given: &Keeping, stamped: bool) -> (KeepingFor<'_>, bool) {
-    match given {
-        Keeping::Off if stamped => (KeepingFor::Own(keeping(true, Store::default_root())), true),
-        _ => (KeepingFor::Given(given), false),
+impl PublishState {
+    /// Where this upload's clean original is listed: the one given, or this user's own.
+    fn originals(&self) -> Option<crate::originals::Originals> {
+        self.originals.clone().or_else(crate::originals::Originals::here)
+    }
+
+    /// The saved recordings beside those originals.
+    fn projects_root(&self) -> Option<PathBuf> {
+        match &self.originals {
+            Some(o) => o.dir().parent().map(|d| d.join("projects")),
+            None => Store::default_root(),
+        }
     }
 }
 
-/// The stamped upload `up` was committed and its project saved: it goes on the list of clean
-/// originals. A project that was not saved has its reason said by the result already; a list
-/// that cannot be written is noted in the log, without any name or address.
-fn note_tour_original(keeping: &Keeping, only_for_this: bool, server: &str, up: &Published, state: &PublishState, kept: &Kept) {
-    use crate::originals::{Draft, Kind, Originals};
-    let (Keeping::In(store), Kept::Saved { .. }, Some(stamp)) = (keeping, kept, &state.stamp) else { return };
-    let Ok(server) = crate::publish::check_server(server) else { return };
-    let key = ProjectKey { server: server.clone(), tour_id: up.tour_id.clone(), chapter_id: up.chapter_id.clone() };
-    let (Some(dir), Some(originals)) = (store.dir_for(&key), Originals::here()) else { return };
+/// A stamped upload keeps its project as the clean original even when "keep recordings" is off,
+/// in the saved recordings beside its originals. Any other upload keeps as `given` says.
+pub(crate) fn keeping_for_stamp<'a>(given: &'a Keeping, stamped: bool, state: &PublishState) -> KeepingFor<'a> {
+    match given {
+        Keeping::Off if stamped => KeepingFor::Own(keeping(true, state.projects_root())),
+        _ => KeepingFor::Given(given),
+    }
+}
+
+/// Whether a project is saved at `up`'s place already, before this upload's save.
+fn project_there(keeping: &Keeping, server: &str, up: &Published) -> bool {
+    let (Keeping::In(store), Ok(server)) = (keeping, crate::publish::check_server(server)) else { return false };
+    let key = ProjectKey { server, tour_id: up.tour_id.clone(), chapter_id: up.chapter_id.clone() };
+    store.dir_for(&key).is_some_and(|dir| dir.join("project.json").is_file())
+}
+
+/// After the save of an upload's project, what the list of clean originals is told, and what the
+/// result says about it.
+///
+/// - A stamped upload's project goes on the list. It is marked as kept only for this upload when
+///   no project was there before the save and the user does not keep recordings (`user_keeps`:
+///   the setting is on, or the project is one the user opened and updated): only such a project
+///   is ever deleted with the clean copies. A project that could not be saved or listed is said
+///   once ("could not keep a clean copy"), as is a mark the site did not store.
+/// - Any upload the user keeps takes the mark off a project listed at its place: the user has
+///   kept it on purpose now.
+#[allow(clippy::too_many_arguments)]
+fn after_keep(keeping: &Keeping, user_keeps: bool, existed: bool, stamping: Option<&crate::originals::Stamping>, server: &str, up: &Published, state: &PublishState, kept: &Kept) -> publish_ui::StampNote {
+    use crate::originals::{Draft, Kind};
+    let mut note = publish_ui::StampNote::default();
+    let place = match (keeping, kept, crate::publish::check_server(server)) {
+        (Keeping::In(store), Kept::Saved { .. }, Ok(server)) => {
+            let key = ProjectKey { server: server.clone(), tour_id: up.tour_id.clone(), chapter_id: up.chapter_id.clone() };
+            store.dir_for(&key).map(|dir| (server, dir))
+        }
+        _ => None,
+    };
+    let Some(stamping) = stamping else {
+        if let (true, Some((_, dir)), Some(o)) = (user_keeps, &place, state.originals()) {
+            let _ = o.unflag(dir);
+        }
+        return note;
+    };
+    note.unmarked = up.stamped == Some(false);
+    let Some((server, dir)) = place else {
+        note.clean_not_kept = true;
+        return note;
+    };
+    let only_for_this = !user_keeps && !existed;
     let bytes = Store::project_bytes(&dir);
     let draft = Draft {
         server,
-        workspace_id: stamp.workspace_id.clone(),
+        workspace_id: stamping.workspace_id.clone(),
         kind: Kind::Tour,
         item_id: up.tour_id.clone(),
         chapter_id: Some(up.chapter_id.clone()),
@@ -354,8 +407,47 @@ fn note_tour_original(keeping: &Keeping, only_for_this: bool, server: &str, up: 
         height: None,
         duration_ms: None,
     };
-    if originals.add_tour(draft, dir, only_for_this, bytes).is_err() {
-        eprintln!("Clean originals: the list could not be written (1 tour).");
+    match state.originals().map(|o| o.add_tour(draft, dir, only_for_this, bytes)) {
+        Some(Ok(_)) => note.kept_for_stamp = only_for_this,
+        _ => {
+            eprintln!("Clean originals: the list could not be written (1 tour).");
+            note.clean_not_kept = true;
+        }
+    }
+    note
+}
+
+/// Asked right before the create, with the job's own token, when the bundle was written stamped:
+/// whether the workspace's uploads still carry the stamp. A yes keeps the stamped bundle; any other
+/// answer (an upgrade meanwhile, a failure) writes the clean bundle beside it and sends that. The
+/// folder to send, whether its pictures are stamped, and for which workspace.
+#[allow(clippy::too_many_arguments)]
+fn confirm_stamp(state: &PublishState, title: &str, worker: &Arc<Run>, progress: &dyn Fn(f32), dir: &Path, stamped: bool, server: &str, token: &str) -> Result<(PathBuf, Option<crate::originals::Stamping>), String> {
+    if !stamped {
+        return Ok((dir.to_path_buf(), None));
+    }
+    if let Some(stamping) = crate::originals::Stamping::now(server, token) {
+        return Ok((dir.to_path_buf(), Some(stamping)));
+    }
+    let clean = dir.with_file_name("tour-clean");
+    let mut reader = FrameReader::new(state.rec.clone())?;
+    tour::write_bundle(&state.rec, &state.items, &state.events, &state.edit, title, &clean, |i| reader.get(i), |f| {
+        progress(f * PUBLISH_WRITE_SHARE);
+        !worker.is_cancelled()
+    })?;
+    if worker.is_cancelled() {
+        return Err(crate::publish::CANCELLED.to_string());
+    }
+    Ok((clean, None))
+}
+
+/// `progress` that never goes back: a bundle written again reports from where it stood.
+fn onward(progress: &dyn Fn(f32)) -> impl Fn(f32) + '_ {
+    let last = std::cell::Cell::new(0.0f32);
+    move |f: f32| {
+        let f = f.max(last.get());
+        last.set(f);
+        progress(f);
     }
 }
 
@@ -412,6 +504,9 @@ pub(crate) struct PublishState {
     /// The workspace's uploads carry the Mythicshot stamp (the dialog's account answer said so):
     /// the step pictures are stamped, the create says so, and the project is kept as the clean original.
     pub(crate) stamp: Option<crate::originals::Stamping>,
+    /// Where a stamped upload's clean original is listed, its project kept beside it in
+    /// `projects`: None for this user's own folders (a test gives its own).
+    pub(crate) originals: Option<crate::originals::Originals>,
 }
 
 /// Keep the recording of an upload the site has just committed, as the project of exactly the
@@ -586,15 +681,19 @@ fn publish_job_full(
 ) -> Result<PublishDone, String> {
     let restricted = publish_now && !access.is_public();
     worker.set_viewing(publish_ui::Viewing { restricted, granted: None, left: None });
+    let progress = &onward(progress);
     with_bundle(state, title, worker, progress, |dir, stamped| {
         let token = token()?;
+        let (dir, stamping) = confirm_stamp(state, title, worker, progress, dir, stamped, server, &token)?;
+        let stamped = stamping.is_some();
         let mut kept = Kept::Off;
+        let user_keeps = matches!(keeping, Keeping::In(_));
         // A stamped upload keeps its project as the clean original, whatever the setting says.
-        let (keeping, only_for_this) = keeping_for_stamp(keeping, stamped);
+        let keeping = keeping_for_stamp(keeping, stamped, state);
         let (finished, first) = crate::publish::upload_and_publish_as(
             server,
             &token,
-            dir,
+            &dir,
             target,
             publish_now,
             access,
@@ -612,10 +711,9 @@ fn publish_job_full(
                 if restricted {
                     publish_ui::note_unfinished_restriction(&up.tour_id);
                 }
+                let existed = project_there(keeping.as_ref(), server, up);
                 kept = keep_recording(keeping.as_ref(), save, Some(limit), &|| !worker.is_cancelled(), server, up, state, title, tour_title);
-                if stamped {
-                    note_tour_original(keeping.as_ref(), only_for_this, server, up, state, &kept);
-                }
+                worker.set_stamp_note(after_keep(keeping.as_ref(), user_keeps, existed, stamping.as_ref(), server, up, state, &kept));
             },
             |images| {
                 worker.set_publishing(images);
@@ -696,15 +794,19 @@ fn update_job_with(
     progress: &dyn Fn(f32),
     save: &SaveFn<'_>,
 ) -> Result<PublishDone, String> {
+    let progress = &onward(progress);
     with_bundle(state, title, worker, progress, |dir, stamped| {
         let token = token()?;
+        let (dir, stamping) = confirm_stamp(state, title, worker, progress, dir, stamped, server, &token)?;
+        let stamped = stamping.is_some();
         // Until the save has answered, the saved project is not known to match the site.
         let mut kept = Kept::Failed(publish_ui::KEEPING_BROKE_OFF.to_string());
-        let (keeping, only_for_this) = keeping_for_stamp(keeping, stamped);
+        let user_keeps = matches!(keeping, Keeping::In(_));
+        let keeping = keeping_for_stamp(keeping, stamped, state);
         let finished = crate::publish::update_tour(
             server,
             &token,
-            dir,
+            &dir,
             &target.tour_id,
             &target.chapter_id,
             stamped,
@@ -713,10 +815,9 @@ fn update_job_with(
                 !worker.is_cancelled()
             },
             |up| {
+                let existed = project_there(keeping.as_ref(), server, up);
                 kept = keep_recording(keeping.as_ref(), save, None, &|| true, server, up, state, title, &target.tour_title);
-                if stamped {
-                    note_tour_original(keeping.as_ref(), only_for_this, server, up, state, &kept);
-                }
+                worker.set_stamp_note(after_keep(keeping.as_ref(), user_keeps, existed, stamping.as_ref(), server, up, state, &kept));
             },
             |images| {
                 worker.set_publishing(images);
@@ -742,6 +843,8 @@ pub(crate) struct ClipSpec {
     /// The workspace's uploads carry the stamp: set when Publish is pressed, from the window's
     /// account answer. The uploaded clip and its preview are stamped, and the clean clip is kept.
     pub stamp: Option<crate::originals::Stamping>,
+    /// Where its clean original is kept: None for this user's own folder (a test gives its own).
+    pub originals: Option<crate::originals::Originals>,
 }
 
 /// A shared clip is an MP4 when ffmpeg is there, else a GIF.
@@ -787,49 +890,51 @@ fn prepare_and_share(clip: &ClipSpec, dir: &Path, server: &str, title: String, a
     let job = Job { frames, end_ms, width, height, format, quality: clip.quality, loop_forever: true, video_fps: clip.fps };
     let (rec, items, events, edit) = (&clip.rec, &clip.items, &clip.events, &clip.edit);
     let decorate = |src: usize, img: image::RgbaImage| video::decorate(rec, src, img, items, events, edit, true);
-    // A stamped upload: the stamp prepared once for the frame size, the clean clip and the stamped
-    // one made in one pass. A frame too small for the stamp means no stamp at all, as before.
-    let stamp = clip.stamp.as_ref().zip(mythicshot_editor::stamp::PreparedStamp::new(width, height).ok());
+    // The window said the workspace's uploads carry the stamp: the stamp prepared once for the
+    // frame size, and the clean clip and the stamped one made in one pass. A frame too small for
+    // the stamp means no stamp at all. A frame the stamp cannot be drawn on fails the export.
+    let prepared = clip.stamp.as_ref().and(mythicshot_editor::stamp::PreparedStamp::new(width, height).ok());
     let clean_path = dir.join(format!("clean.{}", format.extension()));
-    let exported = match &stamp {
-        Some((_, prepared)) => export::export_with_altered_copy(
-            clip.rec.clone(),
-            &job,
-            &clean_path,
-            &path,
-            decorate,
-            |img| {
-                // Every frame is the job's size, so this never refuses.
-                let _ = prepared.apply_in_place(img);
-            },
-            |f| r.preparing(f),
-        )
-        .map(|(_, stamped)| stamped),
-        None => export::export(clip.rec.clone(), &job, &path, decorate, |f| r.preparing(f)),
+    let exported = match &prepared {
+        Some(prepared) => export::export_with_altered_copy(clip.rec.clone(), &job, &clean_path, &path, decorate, |img| prepared.apply_in_place(img).map_err(|e| e.to_string()), |f| r.preparing(f)).map(|_| ()),
+        None => export::export(clip.rec.clone(), &job, &path, decorate, |f| r.preparing(f)).map(|_| ()),
     };
     if r.cancelled() {
         return Err(ShareError::Cancelled);
     }
-    let bytes = exported.map_err(|e| ShareError::Failed(format!("Could not prepare the clip: {e}")))?;
-    if let Some(t) = share::too_large(share::Kind::Clip, Some(bytes), true, width, height, Some(duration_ms)) {
+    exported.map_err(|e| ShareError::Failed(format!("Could not prepare the clip: {e}")))?;
+    let token = token().map_err(ShareError::Failed)?;
+    // Decided now, by the job's own token, right before the create: the workspace this clip goes
+    // to, as it is now. No yes (an upgrade meanwhile, a failure): the clean clip goes, unmarked.
+    let stamping = prepared.as_ref().and_then(|_| crate::originals::Stamping::now(server, &token));
+    let sent_path = if prepared.is_some() && stamping.is_none() { &clean_path } else { &path };
+    let data = std::fs::read(sent_path).map_err(|_| ShareError::Failed("Could not read the prepared clip.".to_string()))?;
+    if let Some(t) = share::too_large(share::Kind::Clip, Some(data.len() as u64), true, width, height, Some(duration_ms)) {
         return Err(ShareError::TooLarge(t));
     }
-    let data = std::fs::read(&path).map_err(|_| ShareError::Failed("Could not read the prepared clip.".to_string()))?;
-    // The preview is the clip's first frame as it plays, stamped when the clip is; a clip without one goes without.
-    let preview = first.and_then(|src| {
-        let mut reader = FrameReader::new(rec.clone()).ok()?;
-        let mut img = video::decorate(rec, src, reader.get(src).ok()?, items, events, edit, true);
-        if let Some((_, prepared)) = &stamp {
-            prepared.apply_in_place(&mut img).ok()?;
+    // The preview is the clip's first frame as it plays, stamped when the clip is; a clip without
+    // a first frame goes without. A preview the stamp cannot be drawn on fails the share.
+    let preview = match first {
+        Some(src) => {
+            let frame = FrameReader::new(rec.clone()).and_then(|mut reader| reader.get(src));
+            match frame {
+                Ok(frame) => {
+                    let mut img = video::decorate(rec, src, frame, items, events, edit, true);
+                    if let (Some(prepared), Some(_)) = (&prepared, &stamping) {
+                        prepared.apply_in_place(&mut img).map_err(|_| ShareError::Failed("Could not prepare the clip's preview.".to_string()))?;
+                    }
+                    share::preview_of(&img)
+                }
+                Err(_) => None,
+            }
         }
-        share::preview_of(&img)
-    });
-    let token = token().map_err(ShareError::Failed)?;
+        None => None,
+    };
     let item = share::Item { media: clip.media, data, width, height, duration_ms: Some(duration_ms), title, preview };
-    match &stamp {
-        Some((stamping, _)) => {
+    match &stamping {
+        Some(stamping) => {
             // The clean clip goes into the originals' folder now and is listed once the site has it.
-            let originals = crate::originals::Originals::here();
+            let originals = clip.originals.clone().or_else(crate::originals::Originals::here);
             let clean = match &originals {
                 Some(o) => o.adopt(&clean_path, format.extension()),
                 None => Err(std::io::Error::other("no folder for clean originals")),
@@ -1571,6 +1676,7 @@ impl Editor {
         let Some(v) = self.video.as_mut() else { return };
         let finished = v.job.as_ref().and_then(|j| j.take_result());
         let viewing = v.job.as_ref().map(|j| j.viewing()).unwrap_or_default();
+        let stamp_note = v.job.as_ref().map(|j| j.stamp_note()).unwrap_or_default();
         let progress = v.job.as_ref().map(|j| j.progress());
         let is_tour = v.job.as_ref().is_some_and(|j| j.is_tour());
         let is_site = v.job.as_ref().is_some_and(|j| j.is_site());
@@ -1661,7 +1767,7 @@ impl Editor {
                                         v.remembered = Some(r);
                                     }
                                 }
-                                v.publish_result = Some(if update { ResultDialog::after_update(title, before, done) } else { ResultDialog::new(title, before, done) }.with_viewing(viewing));
+                                v.publish_result = Some(if update { ResultDialog::after_update(title, before, done) } else { ResultDialog::new(title, before, done) }.with_viewing(viewing).with_stamp(stamp_note));
                             }
                         }
                     }
@@ -1903,7 +2009,7 @@ impl Editor {
         let (width, height) = video::output_size(&v.rec, &v.edit);
         let (frames, end_ms) = video::plan(&v.rec, &v.edit);
         let duration_ms = clip_duration_ms(&frames, end_ms);
-        let mut clip = ClipSpec { rec: v.rec.clone(), items: self.doc.items().to_vec(), events: v.events.clone(), edit: v.edit.clone(), media, quality: v.quality, fps: v.fps, stamp: None };
+        let mut clip = ClipSpec { rec: v.rec.clone(), items: self.doc.items().to_vec(), events: v.events.clone(), edit: v.edit.clone(), media, quality: v.quality, fps: v.fps, stamp: None, originals: None };
         let starter: crate::share_ui::Starter = Box::new(move |server, title, access, stamping| {
             clip.stamp = stamping;
             // The job keeps the profile it starts with, whatever is switched to meanwhile.
@@ -1969,7 +2075,7 @@ impl Editor {
         if r.gone || !on_this_site(&r.key, &server) || !is_chapter(&target, &r.key) || !owned_by(&r, book) {
             return;
         }
-        let state = PublishState { profile: pin.profile.clone().unwrap_or_default(), rec: v.rec.clone(), items: self.doc.items().to_vec(), events: v.events.clone(), edit: v.edit.clone(), stamp };
+        let state = PublishState { profile: pin.profile.clone().unwrap_or_default(), rec: v.rec.clone(), items: self.doc.items().to_vec(), events: v.events.clone(), edit: v.edit.clone(), stamp, originals: None };
         // A recording opened from a project is read from the project's folder, and may be saved
         // over it in place: the job holds the project open for as long as it runs, also past
         // this editor.
@@ -2008,7 +2114,7 @@ impl Editor {
         let pin = publish_ui::pin();
         let pin_kept = pin.clone();
         let server = pin.server.clone();
-        let state = PublishState { profile: pin.profile.clone().unwrap_or_default(), rec: v.rec.clone(), items: self.doc.items().to_vec(), events: v.events.clone(), edit: v.edit.clone(), stamp };
+        let state = PublishState { profile: pin.profile.clone().unwrap_or_default(), rec: v.rec.clone(), items: self.doc.items().to_vec(), events: v.events.clone(), edit: v.edit.clone(), stamp, originals: None };
         // A recording opened from a saved project is read from that project's folder.
         let open = v.origin.as_ref().map(|o| o.open.clone());
         let keeping = keeping_now();
@@ -2834,7 +2940,7 @@ mod tests {
             Item { id: 1, shape: Shape::Rect(Bounds::new(pt(30.0, 20.0), pt(90.0, 70.0))), style: Style::default(), frames: Some((1, 3)), pin: None },
             Item { id: 2, shape: Shape::Text { at: pt(40.0, 80.0), text: "Mind the gap".into() }, style: Style::default(), frames: None, pin: Some(steps[0].src as u32) },
         ];
-        PublishState { profile: String::new(), rec, items, events, edit, stamp: None }
+        PublishState { profile: String::new(), rec, items, events, edit, stamp: None, originals: None }
     }
 
     fn store_in(root: &Path) -> Store {
@@ -4550,7 +4656,7 @@ mod tests {
     /// What an update started now in `ed` would send and save, as `start_update` takes it.
     fn state_of(ed: &Editor) -> PublishState {
         let v = ed.video.as_ref().unwrap();
-        PublishState { profile: String::new(), rec: v.rec.clone(), items: ed.doc.items().to_vec(), events: v.events.clone(), edit: v.edit.clone(), stamp: None }
+        PublishState { profile: String::new(), rec: v.rec.clone(), items: ed.doc.items().to_vec(), events: v.events.clone(), edit: v.edit.clone(), stamp: None, originals: None }
     }
 
     /// Run the update job against `stub`, as the editor's job thread does, with the test token.

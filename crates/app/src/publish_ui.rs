@@ -222,7 +222,11 @@ pub fn tidy_saved_recordings(store: &Store) {
 /// The setting "keep the recording when I publish a tour": set at start-up and whenever the
 /// settings change.
 pub fn set_keep_recordings(keep: bool) {
-    config().keep_recordings = keep;
+    let was = std::mem::replace(&mut config().keep_recordings, keep);
+    // Turned on: the recordings kept only for stamped uploads are the user's saved recordings now.
+    if keep && !was {
+        crate::originals::keep_turned_on();
+    }
 }
 
 /// Whether an upload keeps its recording on this computer.
@@ -661,6 +665,35 @@ pub struct Run {
     publishing: Mutex<Option<Option<Images>>>,
     /// Who can view the tour, as far as this publish goes.
     viewing: Mutex<Viewing>,
+    /// What the result says about a stamped upload.
+    stamp: Mutex<StampNote>,
+}
+
+/// What a tour's result says about its stamp, each once: the recording was kept only so the
+/// tour can be replaced with a clean copy (`keep recordings` is off), the clean copy could not
+/// be kept, or the upload carries the stamp although the site stored no mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StampNote {
+    pub kept_for_stamp: bool,
+    pub clean_not_kept: bool,
+    pub unmarked: bool,
+}
+
+impl StampNote {
+    /// The result's lines, in the order they show.
+    pub fn lines(self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.clean_not_kept {
+            out.push(CLEAN_NOT_KEPT);
+        }
+        if self.kept_for_stamp {
+            out.push(KEPT_FOR_STAMP);
+        }
+        if self.unmarked {
+            out.push(STAMPED_UNMARKED);
+        }
+        out
+    }
 }
 
 /// Who can view a tour after a publish: whether the publish asked for a restriction, and what
@@ -762,6 +795,16 @@ impl Run {
 
     pub fn viewing(&self) -> Viewing {
         self.viewing.lock().map(|v| *v).unwrap_or_default()
+    }
+
+    pub fn set_stamp_note(&self, note: StampNote) {
+        if let Ok(mut s) = self.stamp.lock() {
+            *s = note;
+        }
+    }
+
+    pub fn stamp_note(&self) -> StampNote {
+        self.stamp.lock().map(|s| *s).unwrap_or_default()
     }
 
     pub fn set_dir(&self, dir: Option<PathBuf>) {
@@ -922,6 +965,12 @@ pub fn tour_row_label(t: &RemoteTour) -> String {
 pub const TRIAL_STAMP: &str = "On a trial, what you upload carries the Mythicshot stamp. Your copy on this computer stays clean.";
 /// Under the link of a stamped upload whose clean copy could not be kept. Proposed, for approval.
 pub const CLEAN_NOT_KEPT: &str = "Mythicshot could not keep a clean copy of this upload on this computer. The upload itself worked.";
+/// Under the link or on the result of an upload that carries the stamp although the site stored no
+/// mark for it (the workspace left its trial meanwhile). Proposed, for approval.
+pub const STAMPED_UNMARKED: &str = "This upload carries the Mythicshot stamp. Mythicshot kept a clean copy, so it can be replaced later.";
+/// On a tour's result when `keep recordings` is off and the recording was kept only because the
+/// upload was stamped. Proposed, for approval.
+pub const KEPT_FOR_STAMP: &str = "The recording is kept on this computer so the tour can be replaced with a clean copy later. Preferences shows how much space clean copies take.";
 
 /// The size of what is saved on this computer, as the Tours page and Preferences both write
 /// it: KB under a megabyte, MB with one decimal, whole megabytes from a hundred up, and GB
@@ -1313,6 +1362,8 @@ pub struct ResultDialog {
     clock: Box<dyn Fn() -> Instant + Send>,
     /// Who can view the tour, as this publish left it.
     viewing: Viewing,
+    /// What this upload's stamp leaves to say.
+    stamp: StampNote,
 }
 
 /// The result line's last words for a tour that went public restricted.
@@ -1325,13 +1376,24 @@ fn restricted_words(granted: Granted) -> &'static str {
 
 impl ResultDialog {
     pub fn new(title: String, before: Before, done: PublishDone) -> ResultDialog {
-        ResultDialog { title, before, done: done.finished, kept: done.kept, update: false, copied: None, clock: Box::new(Instant::now), viewing: Viewing::default() }
+        ResultDialog { title, before, done: done.finished, kept: done.kept, update: false, copied: None, clock: Box::new(Instant::now), viewing: Viewing::default(), stamp: StampNote::default() }
     }
 
     /// The screen of a publish that set who can view (see [`Viewing`]).
     pub fn with_viewing(mut self, viewing: Viewing) -> ResultDialog {
         self.viewing = viewing;
         self
+    }
+
+    /// The screen of a stamped upload (see [`StampNote`]).
+    pub fn with_stamp(mut self, stamp: StampNote) -> ResultDialog {
+        self.stamp = stamp;
+        self
+    }
+
+    /// The lines about the stamp, each said once.
+    pub(crate) fn stamp_lines(&self) -> Vec<&'static str> {
+        self.stamp.lines()
     }
 
     /// Who can open the tour now, when the site said it is restricted and the tour went public.
@@ -1409,6 +1471,11 @@ impl ResultDialog {
 
     /// The sentence about the recording on this computer, when the screen has one.
     fn kept_line(&self) -> Option<String> {
+        // A stamped upload's recording is its clean copy: that it could not be kept is said once,
+        // by the stamp's own line, not by the setting's.
+        if self.stamp.clean_not_kept && matches!(self.kept, Kept::Failed(_)) {
+            return None;
+        }
         kept_note(&self.kept, self.update)
     }
 
@@ -1459,6 +1526,10 @@ impl ResultDialog {
             if let Some(note) = self.kept_line() {
                 ui.add_space(theme::SPACE_2);
                 ui.add(egui::Label::new(RichText::new(note).color(theme::MUTED)).wrap());
+            }
+            for line in self.stamp_lines() {
+                ui.add_space(theme::SPACE_2);
+                ui.add(egui::Label::new(RichText::new(line).color(theme::MUTED)).wrap());
             }
             // A line of its own under it: the recording was kept, and nothing is removed.
             if let Some(note) = self.over_line() {

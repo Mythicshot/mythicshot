@@ -272,7 +272,8 @@ fn output_tab(ui: &mut egui::Ui, view: View<'_>, saved: &mut SavedRecordings, cl
     saved.drawn_in = Some(pass);
     // Everything the disk is asked happens here, before anything is drawn, and on other threads.
     saved.refresh(hooks.epoch, opened, hooks.list);
-    clean.refresh(hooks.epoch, opened, hooks.read_clean);
+    // A project saved or removed, or an original kept or taken off the list, reads them again.
+    clean.refresh(hooks.epoch.wrapping_add(crate::originals::epoch()), opened, hooks.read_clean);
     saved.build(view.settings.store_recordings_as_video, hooks.ffmpeg, &chrono::Local::now());
     // The search for ffmpeg ends on another thread, which does not know this page: look again
     // shortly, so the line and the rows settle without the mouse being moved.
