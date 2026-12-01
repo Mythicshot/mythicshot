@@ -292,6 +292,7 @@ impl CleanCopies {
     }
 
     /// Whether a run is under way.
+    #[cfg(test)]
     pub fn replacing_now(&self) -> bool {
         matches!(self.replacing, Replacing::Running { .. })
     }
