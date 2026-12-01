@@ -7,11 +7,12 @@
 //! 1. Ask the site for an address: `POST .../parts/:n/address` (or `.../steps/:n/address`) with
 //!    `{bytes, sha256}`, the SHA-256 as 64 hex characters ([`PartChecksum::hex`]), through the
 //!    site's own client with its sign-in. Read the answer with [`PartAddress::from_answer`],
-//!    passing [`SiteScheme::of_client`] for that client.
+//!    passing that client: which addresses are taken follows from the client's own address.
 //! 2. Send the bytes with [`StorageClient::put_part`]: one PUT, the headers exactly as the site's
 //!    answer gave them, nothing else.
-//! 3. Act on the [`PutOutcome`]; on `Stored` (or `MaybeLanded`) report it to the site:
-//!    `POST .../landed` with `{address_id}`, through the site's client.
+//! 3. Act on the [`PutOutcome`]; on `Stored` or `MaybeLanded` report it to the site:
+//!    `POST .../landed` with `{address_id}`, through the site's client. For both, a `not_landed`
+//!    or `bad_checksum` answer to the report means: send the part through the site.
 //!
 //! A rule for the code that drives this: the site's raw answer to the address request (the reply
 //! body and the JSON value parsed from it) holds the address in plain text. Drop it straight after
@@ -70,9 +71,11 @@ const CHECKSUM_HEADER: &str = "x-amz-checksum-sha256";
 
 // ---- The address ----
 
-/// Which storage addresses a site may hand out: what its own address says about it.
+/// Which storage addresses a site may hand out: what its own address says about it. Private to
+/// this module, so no caller can claim a loopback site for an https one: it is always derived
+/// from the site's client ([`SiteScheme::of_client`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SiteScheme {
+enum SiteScheme {
     /// Every real site: storage addresses must be `https://`.
     Https,
     /// A site at `http://` on this computer (127.0.0.1, [::1] or localhost), which only tests and
@@ -82,8 +85,9 @@ pub enum SiteScheme {
 
 impl SiteScheme {
     /// The rule for a site at `base` (as the site's client holds it). Anything that is not
-    /// plainly a loopback `http://` address is `Https`.
-    pub fn of_base(base: &str) -> SiteScheme {
+    /// plainly a loopback `http://` address is `Https`: a user name, a port that is not 1 to 5
+    /// digits in 1..=65535, or anything but ASCII.
+    fn of_base(base: &str) -> SiteScheme {
         let Some(rest) = base.get(..7).filter(|s| s.eq_ignore_ascii_case("http://")).and_then(|_| base.get(7..)) else {
             return SiteScheme::Https;
         };
@@ -91,14 +95,17 @@ impl SiteScheme {
             return SiteScheme::Https;
         }
         let authority = rest.split(['/', '?', '#']).next().unwrap_or_default().to_ascii_lowercase();
+        if authority.contains('@') {
+            return SiteScheme::Https;
+        }
         match split_host_port(&authority) {
-            Some(("127.0.0.1" | "[::1]" | "localhost", _)) => SiteScheme::LoopbackHttp,
+            Some(("127.0.0.1" | "[::1]" | "localhost", port)) if port.is_none_or(valid_port) => SiteScheme::LoopbackHttp,
             _ => SiteScheme::Https,
         }
     }
 
     /// The rule for the site this client talks to.
-    pub(super) fn of_client(client: &Client) -> SiteScheme {
+    fn of_client(client: &Client) -> SiteScheme {
         SiteScheme::of_base(&client.base)
     }
 }
@@ -107,12 +114,22 @@ impl SiteScheme {
 /// nothing but the PUT in this module. Not `Clone`, not `Serialize`, no `AsRef<str>`.
 pub struct StorageAddress(String);
 
+/// A port as an address may give it: 1 to 5 digits, 1..=65535.
+fn valid_port(p: &str) -> bool {
+    !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()) && (1..=65535).contains(&p.parse::<u32>().unwrap_or(0))
+}
+
 impl StorageAddress {
     /// Takes `raw` when it is an `https://` address with a host and no user name or `#`, printable
-    /// ASCII without spaces, at most [`MAX_ADDRESS_CHARS`] long. `http://` is taken only when the
-    /// site is [`SiteScheme::LoopbackHttp`], and then only to the IP literals 127.0.0.1 and [::1]
-    /// (never a name such as localhost). The error never holds `raw`.
-    pub fn parse(raw: &str, site: SiteScheme) -> Result<StorageAddress, StorageError> {
+    /// ASCII without spaces, at most [`MAX_ADDRESS_CHARS`] long. The error never holds `raw`.
+    pub fn parse(raw: &str) -> Result<StorageAddress, StorageError> {
+        Self::parse_for(raw, SiteScheme::Https)
+    }
+
+    /// [`parse`](Self::parse), where `http://` is also taken when the site is
+    /// [`SiteScheme::LoopbackHttp`], and then only to the IP literals 127.0.0.1 and [::1] (never a
+    /// name such as localhost).
+    fn parse_for(raw: &str, site: SiteScheme) -> Result<StorageAddress, StorageError> {
         if raw.is_empty() || raw.len() > MAX_ADDRESS_CHARS || !raw.bytes().all(|b| b.is_ascii_graphic()) || raw.contains(['#', '\\']) {
             return Err(StorageError::BadAddress);
         }
@@ -129,9 +146,7 @@ impl StorageAddress {
             return Err(StorageError::BadAddress);
         }
         let (host, port) = split_host_port(&authority).ok_or(StorageError::BadAddress)?;
-        if let Some(p) = port
-            && (p.is_empty() || p.len() > 5 || !p.bytes().all(|b| b.is_ascii_digit()) || !(1..=65535).contains(&p.parse::<u32>().unwrap_or(0)))
-        {
+        if port.is_some_and(|p| !valid_port(p)) {
             return Err(StorageError::BadAddress);
         }
         if plain && !matches!(host, "127.0.0.1" | "[::1]") {
@@ -144,7 +159,7 @@ impl StorageAddress {
         Ok(StorageAddress(raw.to_string()))
     }
 
-    /// Plain HTTP, which [`parse`](Self::parse) takes only to a loopback IP for a loopback site.
+    /// Plain HTTP, which [`parse_for`](Self::parse_for) takes only to a loopback IP for a loopback site.
     fn is_loopback_http(&self) -> bool {
         self.0.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"))
     }
@@ -232,15 +247,20 @@ pub struct PartAddress {
 }
 
 impl PartAddress {
-    /// Reads the site's answer; `site` is [`SiteScheme::of_client`] of the client that asked. An
-    /// answer that is not exactly this shape is refused: `BadAnswer` for the id or the time,
-    /// `BadAddress` for the address, `BadHeaders` for the headers. The error never holds any of
-    /// it. Drop the answer straight after this (see the module doc).
-    pub fn from_answer(answer: &Value, site: SiteScheme) -> Result<PartAddress, StorageError> {
+    /// Reads the answer `site` (the client that asked) got. An answer that is not exactly this
+    /// shape is refused: `BadAnswer` for the id or the time, `BadAddress` for the address (an
+    /// `http://` one only from a loopback `http://` site, see [`StorageAddress::parse`]),
+    /// `BadHeaders` for the headers. The error never holds any of it. Drop the answer straight
+    /// after this (see the module doc).
+    pub(super) fn from_answer(answer: &Value, site: &Client) -> Result<PartAddress, StorageError> {
+        Self::from_answer_for(answer, SiteScheme::of_client(site))
+    }
+
+    fn from_answer_for(answer: &Value, site: SiteScheme) -> Result<PartAddress, StorageError> {
         let address_id = answer.get("address_id").and_then(Value::as_str).filter(|id| is_id(id, "put_")).ok_or(StorageError::BadAnswer)?;
         let url = answer.get("url").and_then(Value::as_str).ok_or(StorageError::BadAnswer)?;
         let expires_at_ms = answer.get("expires_at").and_then(Value::as_i64).filter(|ms| *ms > 0).ok_or(StorageError::BadAnswer)?;
-        let address = StorageAddress::parse(url, site)?;
+        let address = StorageAddress::parse_for(url, site)?;
         let headers = PutHeaders::from_answer(answer.get("headers").unwrap_or(&Value::Null))?;
         Ok(PartAddress { address_id: address_id.to_string(), address, headers, expires_at_ms })
     }
@@ -343,12 +363,13 @@ pub enum PutOutcome {
     /// The storage refused the address (401, 403: expired or not accepted). Ask the site for a new
     /// address at most once per part; if that one is refused too, send the part through the site.
     AskAgain(StorageError),
-    /// The request was under way when it failed (a timeout once connected, the connection broken
-    /// after it began, 408 or 5xx), so the part may be in storage. Report `landed` first: on
-    /// success the part is done; on `not_landed` or `bad_checksum` send it through the site.
+    /// The request may have been under way when it failed (a timeout after the connect timeout,
+    /// the connection broken, the network gone, 408 or 5xx), so the part may be in storage. Report
+    /// `landed` first: on success the part is done; on `not_landed` or `bad_checksum` send it
+    /// through the site.
     MaybeLanded(StorageError),
-    /// Nothing can have been stored: the name was not found, the connection was refused or timed
-    /// out while connecting, the secure connection failed, or 429. Send the part through the site,
+    /// Nothing can have been stored: the name was not found, the connection was refused, the
+    /// connect timeout passed, the secure connection failed, or 429. Send the part through the site,
     /// and stop trying storage for this upload.
     Unreachable(StorageError),
     /// Anything else: a redirect, another status, headers that do not match the part, an address
@@ -390,8 +411,9 @@ impl PutOutcome {
 }
 
 /// I/O failures that can only happen while connecting, before a byte of the request was sent.
+/// The network becoming unreachable or down can also happen mid-request, so it is not here.
 fn before_sending(kind: ErrorKind) -> bool {
-    matches!(kind, ErrorKind::ConnectionRefused | ErrorKind::AddrNotAvailable | ErrorKind::AddrInUse | ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable | ErrorKind::NetworkDown)
+    matches!(kind, ErrorKind::ConnectionRefused | ErrorKind::AddrNotAvailable | ErrorKind::AddrInUse)
 }
 
 // ---- The connection ----

@@ -147,12 +147,13 @@ pub fn warning_wanted(target: &str) -> bool {
     ["eframe", "egui", "winit"].iter().any(|t| target == *t || target.starts_with(&format!("{t}::")) || target.starts_with(&format!("{t}_")))
 }
 
-/// Whether a line is from a network library (`ureq`, its `ureq_proto`, `rustls`) and below an
+/// Whether a line is from a network library (`ureq`, its `ureq_proto`, `rustls`, the platform
+/// certificate check `rustls_platform_verifier`) and below an
 /// error. Such lines are never written, whatever the max level or the other rules say: their debug
 /// and trace lines can hold a request's address, a signed storage address included, which must
 /// never reach the log (see `publish::storage`). Their errors are written, as from any library.
 pub fn network_library_refuses(level: log::Level, target: &str) -> bool {
-    let network = ["ureq", "ureq_proto", "rustls"].iter().any(|t| target == *t || target.starts_with(&format!("{t}::")));
+    let network = ["ureq", "ureq_proto", "rustls", "rustls_platform_verifier"].iter().any(|t| target == *t || target.starts_with(&format!("{t}::")));
     network && level > log::Level::Error
 }
 
@@ -424,7 +425,7 @@ mod tests {
     #[test]
     fn the_network_libraries_lines_below_error_are_never_written() {
         for level in [log::Level::Warn, log::Level::Info, log::Level::Debug, log::Level::Trace] {
-            for target in ["ureq", "ureq::unversioned", "ureq::unversioned::transport::tcp", "ureq_proto::client", "rustls", "rustls::client::hs"] {
+            for target in ["ureq", "ureq::unversioned", "ureq::unversioned::transport::tcp", "ureq_proto::client", "rustls", "rustls::client::hs", "rustls_platform_verifier", "rustls_platform_verifier::windows"] {
                 assert!(network_library_refuses(level, target), "{level} {target}");
             }
         }

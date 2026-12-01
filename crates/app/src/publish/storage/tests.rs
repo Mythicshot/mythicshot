@@ -3,16 +3,12 @@
 //! redirect that is never followed, and that no error, outcome or log line can ever print the
 //! signed address. Also the site's answer about uploads straight to storage.
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
 
 use super::*;
+use crate::publish::standin::{Answer, Standin, closed_port, standin};
 use crate::publish::tests::TOKEN;
 
 /// In the path and in the query of every address the leak test uses: never to be printed.
@@ -39,150 +35,26 @@ const _: () = {
 
 // ---- The stand-ins ----
 
-/// One request as the stand-in saw it: the request line, every header as sent (names in lower
-/// case, in order) and the body.
-#[derive(Debug, Clone)]
-struct Seen {
-    line: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-}
-
-impl Seen {
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
-    }
-}
-
-/// What the stand-in answers.
-#[derive(Clone)]
-enum Storage {
-    /// A status, headers and a body.
-    Status(u16, Vec<(&'static str, String)>, String),
-    /// Reads the request, then says nothing until the stand-in is stopped.
-    Hang,
-    /// Reads the request, then closes the connection without a word.
-    Drop,
-}
+type Storage = Answer;
 
 fn status(code: u16) -> Storage {
-    Storage::Status(code, vec![], String::new())
+    Answer::Status(code, vec![], String::new())
 }
 
-/// A stand-in on 127.0.0.1 that records each request in full. Dropping it stops its thread and
-/// closes its socket, so nothing outlives the test.
-struct StorageStub {
-    port: u16,
-    seen: Arc<Mutex<Vec<Seen>>>,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+/// A storage stand-in that gives every request the same answer.
+fn storage(answer: Storage) -> Standin {
+    standin(move |_, _| answer.clone())
 }
 
-impl StorageStub {
-    fn seen(&self) -> Vec<Seen> {
-        self.seen.lock().unwrap().clone()
-    }
-    fn base(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
-    }
+trait OnStandin {
     /// An address on this stand-in, with both markers in it.
+    fn address(&self) -> String;
+}
+
+impl OnStandin for Standin {
     fn address(&self) -> String {
         format!("http://127.0.0.1:{}/bucket/m/{PATH_MARKER}/part-001.claim?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature={QUERY_MARKER}", self.port)
     }
-}
-
-impl Drop for StorageStub {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        // Wakes the accept; the thread sees the stop and ends, closing the listener.
-        let _ = TcpStream::connect(("127.0.0.1", self.port));
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-    }
-}
-
-fn storage(answer: Storage) -> StorageStub {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let stop = Arc::new(AtomicBool::new(false));
-    let (seen2, stop2) = (seen.clone(), stop.clone());
-    let thread = std::thread::spawn(move || {
-        for conn in listener.incoming() {
-            if stop2.load(Ordering::SeqCst) {
-                break;
-            }
-            let Ok(mut conn) = conn else { continue };
-            let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
-            let Some(req) = read_full(&conn) else { continue };
-            seen2.lock().unwrap().push(req);
-            match &answer {
-                Storage::Status(code, headers, body) => {
-                    let mut out = format!("HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
-                    for (k, v) in headers {
-                        out.push_str(&format!("{k}: {v}\r\n"));
-                    }
-                    out.push_str("\r\n");
-                    out.push_str(body);
-                    let _ = conn.write_all(out.as_bytes());
-                    let _ = conn.flush();
-                }
-                Storage::Hang => {
-                    let until = Instant::now() + Duration::from_secs(10);
-                    while !stop2.load(Ordering::SeqCst) && Instant::now() < until {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                }
-                Storage::Drop => drop(conn),
-            }
-        }
-    });
-    StorageStub { port, seen, stop, thread: Some(thread) }
-}
-
-fn read_full(conn: &TcpStream) -> Option<Seen> {
-    let mut r = BufReader::new(conn.try_clone().ok()?);
-    let mut line = String::new();
-    r.read_line(&mut line).ok()?;
-    let line = line.trim_end().to_string();
-    if line.is_empty() {
-        return None;
-    }
-    let mut headers = Vec::new();
-    let mut len = 0usize;
-    loop {
-        let mut h = String::new();
-        r.read_line(&mut h).ok()?;
-        let h = h.trim_end();
-        if h.is_empty() {
-            break;
-        }
-        let (k, v) = h.split_once(':')?;
-        let (k, v) = (k.trim().to_ascii_lowercase(), v.trim().to_string());
-        if k == "content-length" {
-            len = v.parse().ok()?;
-        }
-        headers.push((k, v));
-    }
-    let mut body = vec![0; len];
-    r.read_exact(&mut body).ok()?;
-    Some(Seen { line, headers, body })
-}
-
-/// A port on 127.0.0.1 where nobody listens, held for as long as this lives: it is the local end
-/// of a live connection, so no listener (of this test run or anyone else's) can take it meanwhile,
-/// and a connection to it is refused.
-struct ClosedPort {
-    port: u16,
-    _hold: (TcpListener, TcpStream, TcpStream),
-}
-
-fn closed_port() -> ClosedPort {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (server, _) = listener.accept().unwrap();
-    ClosedPort { port: client.local_addr().unwrap().port(), _hold: (listener, client, server) }
 }
 
 /// The site's answer for one part, as `POST .../address` gives it, with `url` as the address.
@@ -201,8 +73,8 @@ fn answer_for(url: &str, body: &[u8]) -> Value {
     })
 }
 
-fn part_on(s: &StorageStub) -> PartAddress {
-    PartAddress::from_answer(&answer_for(&s.address(), BODY), LOCAL).expect("a good answer")
+fn part_on(s: &Standin) -> PartAddress {
+    PartAddress::from_answer_for(&answer_for(&s.address(), BODY), LOCAL).expect("a good answer")
 }
 
 fn short() -> Timeouts {
@@ -256,32 +128,32 @@ fn only_the_four_signed_headers_are_taken() {
     for name in ["authorization", "Authorization", "cookie", "proxy-authorization", "host", "transfer-encoding", "connection", "cache-control", "content-encoding", "content-disposition", "x-amz-meta-a", "x-amz-acl", "expect", "bad name", ""] {
         let mut a = answer_for(url, BODY);
         a["headers"][name] = json!("x");
-        assert_eq!(PartAddress::from_answer(&a, SiteScheme::Https).unwrap_err(), StorageError::BadHeaders, "{name:?}");
+        assert_eq!(PartAddress::from_answer_for(&a, SiteScheme::Https).unwrap_err(), StorageError::BadHeaders, "{name:?}");
     }
     // Names in another case are the same names.
     let mut a = answer_for(url, BODY);
     let ct = a["headers"].as_object_mut().unwrap().remove("content-type").unwrap();
     a["headers"]["Content-Type"] = ct;
-    assert_eq!(PartAddress::from_answer(&a, SiteScheme::Https).unwrap().headers.get("content-type"), Some("image/png"));
+    assert_eq!(PartAddress::from_answer_for(&a, SiteScheme::Https).unwrap().headers.get("content-type"), Some("image/png"));
     // A value with a line break could add a header of its own.
     let mut a = answer_for(url, BODY);
     a["headers"]["content-type"] = json!("image/png\r\nauthorization: x");
-    assert_eq!(PartAddress::from_answer(&a, SiteScheme::Https).unwrap_err(), StorageError::BadHeaders);
+    assert_eq!(PartAddress::from_answer_for(&a, SiteScheme::Https).unwrap_err(), StorageError::BadHeaders);
     // The headers the checks need must be there.
     for name in ["content-length", "x-amz-checksum-sha256"] {
         let mut a = answer_for(url, BODY);
         a["headers"].as_object_mut().unwrap().remove(name);
-        assert_eq!(PartAddress::from_answer(&a, SiteScheme::Https).unwrap_err(), StorageError::BadHeaders, "{name}");
+        assert_eq!(PartAddress::from_answer_for(&a, SiteScheme::Https).unwrap_err(), StorageError::BadHeaders, "{name}");
     }
     // A header that is not text.
     let mut a = answer_for(url, BODY);
     a["headers"]["if-none-match"] = json!(1);
-    assert_eq!(PartAddress::from_answer(&a, SiteScheme::Https).unwrap_err(), StorageError::BadHeaders);
+    assert_eq!(PartAddress::from_answer_for(&a, SiteScheme::Https).unwrap_err(), StorageError::BadHeaders);
 }
 
 #[test]
 fn the_headers_print_their_names_only() {
-    let part = PartAddress::from_answer(&answer_for("https://storage.example/b/k", BODY), SiteScheme::Https).unwrap();
+    let part = PartAddress::from_answer_for(&answer_for("https://storage.example/b/k", BODY), SiteScheme::Https).unwrap();
     let text = format!("{:?} {:#?}", part.headers, part.headers);
     assert!(text.contains("content-type") && text.contains("x-amz-checksum-sha256"), "{text}");
     for value in ["image/png", PartChecksum::of(BODY).base64().as_str(), &BODY.len().to_string()] {
@@ -292,7 +164,7 @@ fn the_headers_print_their_names_only() {
 #[test]
 fn the_sites_answer_is_read_strictly() {
     let url = "https://storage.example/b/k?X-Amz-Signature=abc";
-    let good = PartAddress::from_answer(&answer_for(url, BODY), SiteScheme::Https).unwrap();
+    let good = PartAddress::from_answer_for(&answer_for(url, BODY), SiteScheme::Https).unwrap();
     assert_eq!(good.address_id, "put_0123456789abcdef01234567");
     assert_eq!(good.expires_at_ms, 1_790_000_000_000);
     assert_eq!(good.headers.get("content-type"), Some("image/png"));
@@ -300,7 +172,7 @@ fn the_sites_answer_is_read_strictly() {
     for (key, value) in [("address_id", json!("put_xyz")), ("address_id", json!(5)), ("expires_at", json!("soon")), ("headers", json!([])), ("url", json!(7))] {
         let mut a = answer_for(url, BODY);
         a[key] = value;
-        assert!(PartAddress::from_answer(&a, SiteScheme::Https).is_err(), "{key}");
+        assert!(PartAddress::from_answer_for(&a, SiteScheme::Https).is_err(), "{key}");
     }
 }
 
@@ -309,7 +181,7 @@ fn the_sites_answer_is_read_strictly() {
 #[test]
 fn an_https_site_takes_only_https_addresses() {
     for good in ["https://storage.example/b/k?X-Amz-Signature=a", "https://storage.example:8443/b/k", "HTTPS://storage.example/b"] {
-        assert!(StorageAddress::parse(good, SiteScheme::Https).is_ok(), "{good}");
+        assert!(StorageAddress::parse_for(good, SiteScheme::Https).is_ok(), "{good}");
     }
     for bad in [
         "http://127.0.0.1:9/b/k",
@@ -327,26 +199,26 @@ fn an_https_site_takes_only_https_addresses() {
         "https://storage.example\\b",
         "https://stor\u{e4}ge.example/b",
     ] {
-        assert_eq!(StorageAddress::parse(bad, SiteScheme::Https).unwrap_err(), StorageError::BadAddress, "{bad:?}");
+        assert_eq!(StorageAddress::parse_for(bad, SiteScheme::Https).unwrap_err(), StorageError::BadAddress, "{bad:?}");
     }
     let long = format!("https://storage.example/{}", "a".repeat(MAX_ADDRESS_CHARS));
-    assert_eq!(StorageAddress::parse(&long, SiteScheme::Https).unwrap_err(), StorageError::BadAddress);
+    assert_eq!(StorageAddress::parse_for(&long, SiteScheme::Https).unwrap_err(), StorageError::BadAddress);
 }
 
 #[test]
 fn an_http_address_from_an_https_site_sends_nothing() {
     let s = storage(status(200));
-    assert_eq!(PartAddress::from_answer(&answer_for(&s.address(), BODY), SiteScheme::Https).unwrap_err(), StorageError::BadAddress);
+    assert_eq!(PartAddress::from_answer_for(&answer_for(&s.address(), BODY), SiteScheme::Https).unwrap_err(), StorageError::BadAddress);
     assert!(s.seen().is_empty());
 }
 
 #[test]
 fn a_loopback_http_site_also_takes_http_to_the_loopback_ip_literals_only() {
     for good in ["http://127.0.0.1:9/b/k?x=1", "http://[::1]:9/b", "https://storage.example/b"] {
-        assert!(StorageAddress::parse(good, LOCAL).is_ok(), "{good}");
+        assert!(StorageAddress::parse_for(good, LOCAL).is_ok(), "{good}");
     }
     for bad in ["http://localhost:9/b", "http://LOCALHOST/b", "http://127.0.0.2/b", "http://10.0.0.1/b", "http://storage.example/b", "http://127.0.0.1.example/b"] {
-        assert_eq!(StorageAddress::parse(bad, LOCAL).unwrap_err(), StorageError::BadAddress, "{bad}");
+        assert_eq!(StorageAddress::parse_for(bad, LOCAL).unwrap_err(), StorageError::BadAddress, "{bad}");
     }
 }
 
@@ -361,10 +233,33 @@ fn the_sites_own_address_says_which_rule_applies() {
         ("http://x.dev", SiteScheme::Https),
         ("http://127.0.0.1.x.dev", SiteScheme::Https),
         ("not an address", SiteScheme::Https),
+        ("http://127.0.0.1:x@evil.example", SiteScheme::Https),
+        ("http://user@127.0.0.1:8787", SiteScheme::Https),
+        ("http://127.0.0.1:0", SiteScheme::Https),
+        ("http://127.0.0.1:65536", SiteScheme::Https),
+        ("http://127.0.0.1:123456", SiteScheme::Https),
+        ("http://127.0.0.1:", SiteScheme::Https),
+        ("http://127.0.0.1:65535", SiteScheme::LoopbackHttp),
         ("", SiteScheme::Https),
     ] {
         assert_eq!(SiteScheme::of_base(base), want, "{base}");
     }
+}
+
+#[test]
+fn the_public_parse_takes_https_only() {
+    assert!(StorageAddress::parse("https://storage.example/b").is_ok());
+    assert_eq!(StorageAddress::parse("http://127.0.0.1:9/b").unwrap_err(), StorageError::BadAddress);
+}
+
+#[test]
+fn an_answer_is_read_by_the_rule_of_the_client_that_asked() {
+    let http = answer_for("http://127.0.0.1:9/b/k", BODY);
+    let real = Client::new("https://x.dev", TOKEN, Timeouts::default()).unwrap();
+    assert_eq!(PartAddress::from_answer(&http, &real).unwrap_err(), StorageError::BadAddress);
+    assert!(PartAddress::from_answer(&answer_for("https://storage.example/b", BODY), &real).is_ok());
+    let local = Client::new("http://127.0.0.1:8787", TOKEN, Timeouts::default()).unwrap();
+    assert!(PartAddress::from_answer(&http, &local).is_ok());
 }
 
 #[test]
@@ -434,7 +329,7 @@ fn a_connection_closed_after_the_request_may_have_the_part() {
 #[test]
 fn nobody_listening_is_unreachable() {
     let closed = closed_port();
-    let part = PartAddress::from_answer(&answer_for(&format!("http://127.0.0.1:{}/b/{PATH_MARKER}?s={QUERY_MARKER}", closed.port), BODY), LOCAL).unwrap();
+    let part = PartAddress::from_answer_for(&answer_for(&format!("http://127.0.0.1:{}/b/{PATH_MARKER}?s={QUERY_MARKER}", closed.port), BODY), LOCAL).unwrap();
     assert_eq!(StorageClient::new().put_part(&part, BODY), PutOutcome::Unreachable(StorageError::Connection));
 }
 
@@ -455,6 +350,10 @@ fn library_errors_map_by_when_they_happened() {
         (E::HostNotFound, un(StorageError::Connection)),
         (E::ConnectionFailed, un(StorageError::Connection)),
         (E::Io(IoError::from(ErrorKind::ConnectionRefused)), un(StorageError::Connection)),
+        (E::Io(IoError::from(ErrorKind::AddrNotAvailable)), un(StorageError::Connection)),
+        (E::Io(IoError::from(ErrorKind::NetworkUnreachable)), maybe(StorageError::Connection)),
+        (E::Io(IoError::from(ErrorKind::HostUnreachable)), maybe(StorageError::Connection)),
+        (E::Io(IoError::from(ErrorKind::NetworkDown)), maybe(StorageError::Connection)),
         (E::Io(IoError::from(ErrorKind::ConnectionReset)), maybe(StorageError::Connection)),
         (E::Io(IoError::from(ErrorKind::UnexpectedEof)), maybe(StorageError::Connection)),
         (E::Tls("x"), un(StorageError::Tls)),
@@ -560,7 +459,7 @@ fn no_failure_ever_prints_the_address() {
     drop(hang);
 
     let closed = closed_port();
-    let refused = PartAddress::from_answer(&answer_for(&format!("http://127.0.0.1:{}/b/{PATH_MARKER}/p?X-Amz-Signature={QUERY_MARKER}", closed.port), BODY), LOCAL).unwrap();
+    let refused = PartAddress::from_answer_for(&answer_for(&format!("http://127.0.0.1:{}/b/{PATH_MARKER}/p?X-Amz-Signature={QUERY_MARKER}", closed.port), BODY), LOCAL).unwrap();
     cases.push(("refused connection".into(), StorageClient::new().put_part(&refused, BODY)));
 
     let dropped = storage(Storage::Drop);
@@ -588,9 +487,9 @@ fn no_failure_ever_prints_the_address() {
 
     // Addresses refused before anything is sent.
     for bad in [format!("http://storage.example/{PATH_MARKER}?X-Amz-Signature={QUERY_MARKER}"), format!("https://u:p@storage.example/{PATH_MARKER}?X-Amz-Signature={QUERY_MARKER}"), format!("ftp://x/{PATH_MARKER}?{QUERY_MARKER}")] {
-        let e = StorageAddress::parse(&bad, LOCAL).unwrap_err();
+        let e = StorageAddress::parse_for(&bad, LOCAL).unwrap_err();
         assert_never_printed("bad address", &PutOutcome::Failed(e));
-        let e = PartAddress::from_answer(&answer_for(&bad, BODY), LOCAL).unwrap_err();
+        let e = PartAddress::from_answer_for(&answer_for(&bad, BODY), LOCAL).unwrap_err();
         assert_never_printed("bad address in an answer", &PutOutcome::Failed(e));
     }
 
@@ -603,11 +502,11 @@ fn no_failure_ever_prints_the_address() {
 #[test]
 fn the_address_and_what_holds_it_print_only_a_placeholder() {
     let raw = format!("https://storage.example/b/{PATH_MARKER}/p?X-Amz-Signature={QUERY_MARKER}");
-    let address = StorageAddress::parse(&raw, SiteScheme::Https).unwrap();
+    let address = StorageAddress::parse_for(&raw, SiteScheme::Https).unwrap();
     for text in [format!("{address}"), format!("{address:?}"), format!("{address:#?}"), address.to_string()] {
         assert_eq!(text, ADDRESS_PLACEHOLDER);
     }
-    let part = PartAddress::from_answer(&answer_for(&raw, BODY), SiteScheme::Https).unwrap();
+    let part = PartAddress::from_answer_for(&answer_for(&raw, BODY), SiteScheme::Https).unwrap();
     assert_clean("PartAddress", &format!("{part:?} {part:#?}"));
     assert!(format!("{part:?}").contains(ADDRESS_PLACEHOLDER));
 }
@@ -672,7 +571,7 @@ mod not_implemented {
 
 // ---- Whether the site takes uploads straight to storage ----
 
-fn site(code: u16, body: &str) -> StorageStub {
+fn site(code: u16, body: &str) -> Standin {
     storage(Storage::Status(code, vec![("Content-Type", "application/json".into())], body.to_string()))
 }
 
@@ -682,7 +581,7 @@ fn the_site_is_asked_once_with_its_sign_in() {
     assert_eq!(direct_uploads(&s.base(), TOKEN), DirectUploads { media: true, steps: true });
     let seen = s.seen();
     assert_eq!(seen.len(), 1);
-    assert!(seen[0].line.starts_with("GET /api/v1/uploads/direct "), "{}", seen[0].line);
+    assert_eq!(seen[0].line, "GET /api/v1/uploads/direct");
     assert_eq!(seen[0].header("authorization"), Some(format!("Bearer {TOKEN}").as_str()));
 }
 
