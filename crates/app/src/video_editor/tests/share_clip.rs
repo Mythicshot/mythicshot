@@ -216,6 +216,8 @@ struct StampedRun {
     sent: Vec<u8>,
     kept: Vec<u8>,
     preview: Vec<u8>,
+    /// The clean preview kept beside the clean clip, as its second file.
+    kept_preview: Option<Vec<u8>>,
     w: u32,
     h: u32,
     body: Value,
@@ -240,8 +242,9 @@ fn stamped_clip(media: share::MediaType) -> StampedRun {
     assert_eq!((entry.kind, entry.item_id.as_str(), entry.stored_stamped, entry.width, entry.height), (crate::originals::Kind::Clip, MED, true, Some(w), Some(h)));
     assert_eq!(entry.content_type.as_deref(), Some(media.content_type()));
     let kept = std::fs::read(originals.dir().join(&entry.files[0])).unwrap();
+    let kept_preview = entry.files.get(1).map(|f| std::fs::read(originals.dir().join(f)).unwrap());
     assert!(empty(temp.path()), "the temporary folder is gone");
-    StampedRun { sent, kept, preview, w, h, body: created(&s), lines: s.lines() }
+    StampedRun { sent, kept, preview, kept_preview, w, h, body: created(&s), lines: s.lines() }
 }
 
 /// First, middle and last frames of the stamped and the clean clip: the stamp in its corner of
@@ -255,6 +258,22 @@ fn every_frame_carries_the_stamp(sent: &[image::RgbaImage], kept: &[image::RgbaI
         assert!(inside > 20.0, "frame {i}: the stamp is in its corner ({inside:.1})");
         assert!(outside <= outside_max, "frame {i}: nothing else differs ({outside:.2})");
     }
+}
+
+#[test]
+fn a_stamped_clip_keeps_its_clean_preview_beside_the_clean_clip_for_a_later_replace() {
+    let r = stamped_clip(share::MediaType::Gif);
+    let kept_preview = r.kept_preview.expect("the clean preview is kept as the entry's second file");
+    let kept = image::load_from_memory(&kept_preview).unwrap().to_rgba8();
+    let stamped = image::load_from_memory(&r.preview).unwrap().to_rgba8();
+    // The clean first frame (the GIF's own is that frame in its palette), and the stamp only on the uploaded one.
+    let clean_first = &gif_frames(&r.kept)[0];
+    assert_eq!((kept.width(), kept.height()), (clean_first.width(), clean_first.height()));
+    let l = mythicshot_editor::stamp::stamp_layout(r.w, r.h).unwrap();
+    let (inside, outside) = differences(&kept, clean_first, l);
+    assert!(inside < 12.0 && outside < 12.0, "the kept preview is the clean first frame ({inside:.1}, {outside:.1})");
+    let (inside, outside) = differences(&stamped, &kept, l);
+    assert!(inside > 20.0 && outside < 1.0, "the uploaded preview carries the stamp and the kept one does not ({inside:.1}, {outside:.1})");
 }
 
 #[test]

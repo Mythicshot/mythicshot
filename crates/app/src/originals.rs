@@ -115,12 +115,41 @@ pub struct Entry {
     pub height: Option<u32>,
     #[serde(default)]
     pub duration_ms: Option<u64>,
+    /// What "Replace stamped uploads with clean copies" last found for certain about this upload,
+    /// when it could not be replaced: it stays listed, with its files, until the user deletes the
+    /// clean copies. Left out when there is nothing, so a list without it is the list of before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<Seen>,
+}
+
+/// What a replace run found for certain about an upload it could not replace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SeenWhy {
+    /// The site answered that it has no such item.
+    Gone,
+    /// The site stored the mark for it once, and its item reads unmarked now.
+    Clean,
+    /// Its clean file is surely not in the folder.
+    Missing,
+}
+
+/// [`SeenWhy`], and when it was found, in milliseconds since 1970.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Seen {
+    pub why: SeenWhy,
+    pub at_ms: u64,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct List {
     version: u32,
     entries: Vec<Entry>,
+    /// The sites and workspaces whose windows have pointed to "Replace stamped uploads with clean
+    /// copies" once already: `<site> <workspace id>`. Left out while empty, so a list without it
+    /// is the list of before; an older version reads past it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    nudged: Vec<String>,
 }
 
 /// Why the list could not be used. It is never written over in any of these.
@@ -299,7 +328,7 @@ impl Originals {
                     bytes = Some(b);
                     break;
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(List { version: VERSION, entries: Vec::new() }),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(List { version: VERSION, ..Default::default() }),
                 Err(_) => std::thread::sleep(Duration::from_millis(50)),
             }
         }
@@ -354,7 +383,7 @@ impl Originals {
         let _between = self.lock()?;
         let mut list = match self.read_list(true) {
             Ok(list) => list,
-            Err(ListError::Damaged(Some(_))) if on_damage == OnDamage::StartAfresh => List { version: VERSION, entries: Vec::new() },
+            Err(ListError::Damaged(Some(_))) if on_damage == OnDamage::StartAfresh => List { version: VERSION, ..Default::default() },
             Err(e) => return Err(e),
         };
         let (out, write) = change(&mut list);
@@ -377,7 +406,6 @@ impl Originals {
     }
 
     /// Writes a clean file of `bytes` into the folder, not yet an original.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn put_bytes(&self, ext: &str, bytes: &[u8]) -> io::Result<Pending> {
         self.put_with(ext, |path| std::fs::write(path, bytes))
     }
@@ -452,6 +480,113 @@ impl Originals {
         })?)
     }
 
+    /// [`Originals::commit`] for a clip whose clean preview picture is kept beside it, as its
+    /// second file (named `<entry id>-preview.<ext>`): what a later replace sends as the item's
+    /// preview. A preview that cannot be named is left out, and the entry is kept all the same.
+    pub fn commit_with(&self, pending: Pending, preview: Option<Pending>, draft: Draft) -> io::Result<Entry> {
+        let Some(mut preview) = preview else { return self.commit(pending, draft) };
+        let mut pending = pending;
+        let out = self.change(OnDamage::StartAfresh, |list| {
+            let id = fresh_id();
+            let name = format!("{id}.{}", pending.ext);
+            let target = self.dir.join(&name);
+            if std::fs::rename(&pending.path, &target).is_err() {
+                return (None, false);
+            }
+            pending.path = target;
+            let mut files = vec![name];
+            let preview_name = format!("{id}-preview.{}", preview.ext);
+            if std::fs::rename(&preview.path, self.dir.join(&preview_name)).is_ok() {
+                preview.path = self.dir.join(&preview_name);
+                preview.kept = true;
+                files.push(preview_name);
+            }
+            let bytes = pending.bytes + if preview.kept { preview.bytes } else { 0 };
+            let entry = Self::entry_of(id, draft, files, None, bytes);
+            list.entries.push(entry.clone());
+            (Some(entry), true)
+        });
+        let entry = match out {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return Err(io::Error::other("the clean copy could not be named")),
+            Err(e) => {
+                // The preview may have been named, but the list was not written: it goes with the clip.
+                preview.kept = false;
+                return Err(e.into());
+            }
+        };
+        pending.kept = true;
+        Ok(entry)
+    }
+
+    /// The stamped upload of entry `id` was replaced online by its clean original, as the site
+    /// confirmed: the entry leaves the list and, for an image or a clip, the files it names in this
+    /// folder are deleted (only names the app gives, `o-…`, with no folder in them). A tour's
+    /// recording is a saved recording and is never deleted here. A file that cannot be deleted is
+    /// left as a stray copy, which "Delete clean copies" removes; the entry goes either way, since
+    /// what is online is clean now. Nothing about the entry is logged beyond a count.
+    pub fn finish_replaced(&self, id: &str) -> io::Result<()> {
+        if !self.list_path().exists() {
+            return Ok(());
+        }
+        let left = self.change(OnDamage::GiveUp, |list| {
+            let Some(at) = list.entries.iter().position(|e| e.id == id) else { return (false, false) };
+            let e = list.entries.remove(at);
+            let mut left = false;
+            if e.kind != Kind::Tour {
+                for f in e.files.iter().filter(|f| f.starts_with(ORIGINAL) && !f.contains(['/', '\\']) && !f.contains("..")) {
+                    let path = self.dir.join(f);
+                    if std::fs::remove_file(&path).is_err() && !surely_gone(&path) {
+                        left = true;
+                    }
+                }
+            }
+            (left, true)
+        })?;
+        if left {
+            eprintln!("Clean originals: a replaced copy could not be deleted (1 item).");
+        }
+        Ok(())
+    }
+
+    /// Notes on entry `id` what a replace run found for certain (None takes the note off). Only
+    /// the list changes: no file is touched.
+    pub fn mark_seen(&self, id: &str, why: Option<SeenWhy>) -> io::Result<()> {
+        if !self.list_path().exists() {
+            return Ok(());
+        }
+        self.change(OnDamage::GiveUp, |list| match list.entries.iter_mut().find(|e| e.id == id) {
+            Some(e) if e.seen.map(|s| s.why) != why => {
+                e.seen = why.map(|why| Seen { why, at_ms: now_ms() });
+                ((), true)
+            }
+            _ => ((), false),
+        })?;
+        Ok(())
+    }
+
+    /// Whether a share or publish window that just heard `ws` from `server` points, this once, to
+    /// "Replace stamped uploads with clean copies": the site says the workspace's uploads are not
+    /// stamped, and the list holds a stamped upload of this site and workspace that it has not
+    /// pointed to before. A yes is noted in the list, so it is said once per site and workspace.
+    /// No list, or one that cannot be changed, is a no.
+    pub fn nudge_once(&self, server: &str, ws: &crate::publish::Workspace) -> bool {
+        let (Some(id), false) = (ws.id.as_deref(), ws.stamp_uploads) else { return false };
+        let Ok(server) = crate::publish::check_server(server) else { return false };
+        if !self.list_path().exists() || !self.entries().iter().any(|e| e.server == server && e.workspace_id.as_deref() == Some(id)) {
+            return false;
+        }
+        let key = format!("{server} {id}");
+        self.change(OnDamage::GiveUp, |list| {
+            let fresh = !list.nudged.contains(&key) && list.entries.iter().any(|e| e.server == server && e.workspace_id.as_deref() == Some(id));
+            if fresh {
+                list.nudged.push(key.clone());
+            }
+            (fresh, fresh)
+        })
+        .unwrap_or(false)
+    }
+
     fn entry_of(id: String, d: Draft, files: Vec<String>, project: Option<PathBuf>, bytes: u64) -> Entry {
         Entry {
             id,
@@ -470,6 +605,7 @@ impl Originals {
             width: d.width,
             height: d.height,
             duration_ms: d.duration_ms,
+            seen: None,
         }
     }
 
@@ -482,7 +618,9 @@ impl Originals {
         }
         let gone = |e: &Entry| match e.kind {
             Kind::Tour => e.project.as_deref().is_some_and(surely_gone),
-            _ => e.files.iter().any(|f| surely_gone(&self.dir.join(f))),
+            // The clean image or clip itself, its first file; a kept preview beside it that is
+            // gone never takes the entry off.
+            _ => e.files.first().is_some_and(|f| surely_gone(&self.dir.join(f))),
         };
         let entries = self
             .change(OnDamage::GiveUp, |list| {
@@ -577,7 +715,8 @@ impl Originals {
 /// Shares the stamped `item` (its file and preview carry the stamp) and keeps `clean`, its clean
 /// original already written into the folder, once the site has committed the item. A clean copy
 /// that could not be written or kept never fails the share: [`crate::publish::share::Shared::kept_clean`]
-/// says so, and the window tells it once. A share that fails leaves no original behind.
+/// says so, and the window tells it once. A share that fails leaves no original behind. A clip's
+/// clean preview picture (`clean_preview`) is kept beside it, for the replace to send.
 #[allow(clippy::too_many_arguments)]
 pub fn share_and_keep(
     server: &str,
@@ -587,6 +726,7 @@ pub fn share_and_keep(
     stamping: &Stamping,
     originals: Option<&Originals>,
     clean: io::Result<Pending>,
+    clean_preview: Option<Pending>,
     progress: impl FnMut(u64, u64) -> bool,
 ) -> Result<crate::publish::share::Shared, crate::publish::share::ShareError> {
     use crate::publish::share::{self, Kind as ItemKind};
@@ -609,7 +749,7 @@ pub fn share_and_keep(
         duration_ms: item.duration_ms,
     };
     let kept = match (originals, clean) {
-        (Some(o), Ok(pending)) => o.commit(pending, draft).is_ok(),
+        (Some(o), Ok(pending)) => o.commit_with(pending, clean_preview, draft).is_ok(),
         _ => false,
     };
     if !kept {
@@ -627,6 +767,8 @@ pub const LIST_UNREADABLE: &str = "Mythicshot could not read its list of clean c
 pub const LIST_UNCHANGEABLE: &str = "Mythicshot could not change its list of clean copies, so nothing was deleted.";
 /// Said when the list was written by a newer version of the app, so nothing was deleted. Proposed, for approval.
 pub const LIST_NEWER: &str = "This list of clean copies was written by a newer Mythicshot, so nothing was deleted.";
+
+pub mod replace;
 
 #[cfg(test)]
 mod tests;

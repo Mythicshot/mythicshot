@@ -917,7 +917,9 @@ fn prepare_and_share(clip: &ClipSpec, dir: &Path, server: &str, title: String, a
         return Err(ShareError::TooLarge(t));
     }
     // The preview is the clip's first frame as it plays, stamped when the clip is; a clip without
-    // a first frame goes without. A preview the stamp cannot be drawn on fails the share.
+    // a first frame goes without. A preview the stamp cannot be drawn on fails the share. The
+    // clean preview of a stamped clip is kept with it, for "Replace stamped uploads with clean copies".
+    let mut clean_preview = None;
     let preview = match first {
         Some(src) => {
             let frame = FrameReader::new(rec.clone()).and_then(|mut reader| reader.get(src));
@@ -925,6 +927,7 @@ fn prepare_and_share(clip: &ClipSpec, dir: &Path, server: &str, title: String, a
                 Ok(frame) => {
                     let mut img = video::decorate(rec, src, frame, items, events, edit, true);
                     if let (Some(prepared), Some(_)) = (&prepared, &stamping) {
+                        clean_preview = share::preview_of(&img);
                         let drawn = if preview_breaks(dir) { Err(mythicshot_editor::stamp::NotStamped::TooLarge { width, height }) } else { prepared.apply_in_place(&mut img) };
                         drawn.map_err(|_| ShareError::Failed("Could not prepare the clip's preview.".to_string()))?;
                     }
@@ -944,7 +947,10 @@ fn prepare_and_share(clip: &ClipSpec, dir: &Path, server: &str, title: String, a
                 Some(o) => o.adopt(&clean_path, format.extension()),
                 None => Err(std::io::Error::other("no folder for clean originals")),
             };
-            crate::originals::share_and_keep(server, &token, &item, access, stamping, originals.as_ref(), clean, |sent, total| r.uploading(sent, total))
+            // A preview that cannot be kept never fails the share: the replace goes without one then.
+            let ext = |p: &[u8]| if p.starts_with(b"\x89PNG") { "png" } else { "jpg" };
+            let clean_preview = originals.as_ref().zip(clean_preview).and_then(|(o, p)| o.put_bytes(ext(&p), &p).ok());
+            crate::originals::share_and_keep(server, &token, &item, access, stamping, originals.as_ref(), clean, clean_preview, |sent, total| r.uploading(sent, total))
         }
         None => share::share(server, &token, &item, access, |sent, total| r.uploading(sent, total)),
     }

@@ -2,6 +2,15 @@
 
 Every merged fix or update gets the next version number (0.2.1, 0.2.2, and so on) and one entry here, newest first. The version shows in Mythicshot under Preferences.
 
+## 0.2.51 (2026-12-01)
+
+- Once your workspace is no longer on a trial, Preferences › Output offers "Replace stamped uploads with clean copies". It replaces each stamped image and clip online with the clean copy kept on this computer, and every link stays the same.
+- Before anything is sent, it shows how many images and clips will be replaced, and which cannot be and why. Nothing changes until you choose Replace.
+- Uploads go one at a time, with progress and Cancel. Mythicshot checks your workspace before each one and stops if the stamp is back, you signed in elsewhere, or the site cannot replace uploads.
+- A clean copy on this computer is deleted only once the site confirms that upload was replaced. Copies that could not be used stay until you choose Delete clean copies.
+- Tours are not replaced in bulk: on the Tours page, choose Edit on the tour, then Update tour.
+- The share and publish windows tell you once when your uploads no longer carry the stamp.
+
 ## 0.2.50 (2026-12-01)
 
 - On a trial, what you upload with a link (an image, a clip, or a tour's step pictures) carries the Mythicshot stamp in the file. Your copy on this computer stays clean.
