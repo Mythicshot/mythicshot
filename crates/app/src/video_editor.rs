@@ -359,8 +359,9 @@ pub(crate) fn keeping_for_stamp<'a>(given: &'a Keeping, stamped: bool, state: &P
 /// - A stamped upload's project goes on the list as its clean original. It is an ordinary saved
 ///   recording; when the user does not keep recordings (`user_keeps` false: the setting is off and
 ///   the project is not one the user opened and updated), the result says once where it can be
-///   removed. A project that could not be saved or listed is said once ("could not keep a clean
-///   copy"); a mark the site did not store is said only when the clean copy was kept.
+///   removed, whether or not its entry could be listed. Only a project that could not be saved is
+///   said once ("could not keep a clean copy"); a mark the site did not store is said only when
+///   the clean copy was kept and listed.
 /// - An unstamped upload or update takes the chapter's entry off the list: what is online is newer
 ///   than the listed original. The recording stays.
 fn after_keep(keeping: &Keeping, user_keeps: bool, stamping: Option<&crate::originals::Stamping>, server: &str, up: &Published, state: &PublishState, kept: &Kept) -> publish_ui::StampNote {
@@ -402,9 +403,10 @@ fn after_keep(keeping: &Keeping, user_keeps: bool, stamping: Option<&crate::orig
             note.kept_for_stamp = !user_keeps;
             note.unmarked = up.stamped == Some(false);
         }
+        // The recording is saved all the same: the result says where it is, as when it is listed.
         _ => {
             eprintln!("Clean originals: the list could not be written (1 tour).");
-            note.clean_not_kept = true;
+            note.kept_for_stamp = !user_keeps;
         }
     }
     note

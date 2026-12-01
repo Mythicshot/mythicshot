@@ -133,7 +133,7 @@ pub enum ListError {
     Damaged(Option<String>),
     /// It is of a newer format than this version of the app knows.
     Newer(u32),
-    /// The lock could not be had, or the new list not written.
+    /// The lock could not be had or made, or the new list not written.
     Unwritable,
 }
 
@@ -271,7 +271,13 @@ impl Originals {
     /// The system lock on the lock file, had within [`LOCK_WAIT`] or not at all.
     fn lock(&self) -> Result<Locked, ListError> {
         std::fs::create_dir_all(&self.dir).map_err(|_| ListError::Unwritable)?;
-        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(self.dir.join(LOCK_FILE)).map_err(|_| ListError::Unwritable)?;
+        let path = self.dir.join(LOCK_FILE);
+        // Read access is enough for the lock: a lock file made read-only still locks.
+        let file = match std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => std::fs::File::open(&path).map_err(|_| ListError::Unwritable)?,
+            Err(_) => return Err(ListError::Unwritable),
+        };
         let until = Instant::now() + LOCK_WAIT;
         loop {
             match file.try_lock() {
@@ -562,6 +568,7 @@ impl Originals {
             }
             Ok((_, true)) => Err(NOT_ALL_DELETED.to_string()),
             Err(ListError::Newer(_)) => Err(LIST_NEWER.to_string()),
+            Err(ListError::Unwritable) => Err(LIST_UNCHANGEABLE.to_string()),
             Err(_) => Err(LIST_UNREADABLE.to_string()),
         }
     }
@@ -616,6 +623,8 @@ pub fn share_and_keep(
 pub const NOT_ALL_DELETED: &str = "Some clean copies could not be deleted. Close anything that has them open and try again.";
 /// Said when the list of clean copies cannot be read, so nothing was deleted. Proposed, for approval.
 pub const LIST_UNREADABLE: &str = "Mythicshot could not read its list of clean copies, so nothing was deleted. Try again in a moment.";
+/// Said when the list's lock cannot be had or made, or the folder cannot be written, so nothing was deleted. Proposed, for approval.
+pub const LIST_UNCHANGEABLE: &str = "Mythicshot could not change its list of clean copies, so nothing was deleted.";
 /// Said when the list was written by a newer version of the app, so nothing was deleted. Proposed, for approval.
 pub const LIST_NEWER: &str = "This list of clean copies was written by a newer Mythicshot, so nothing was deleted.";
 
