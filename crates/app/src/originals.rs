@@ -180,6 +180,7 @@ impl Originals {
         Self::default_dir().map(Originals::at)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -387,6 +388,7 @@ impl Originals {
 /// original already written into the folder, once the site has committed the item. A clean copy
 /// that could not be written or kept never fails the share: [`crate::publish::share::Shared::kept_clean`]
 /// says so, and the window tells it once. A share that fails leaves no original behind.
+#[allow(clippy::too_many_arguments)]
 pub fn share_and_keep(
     server: &str,
     token: &str,

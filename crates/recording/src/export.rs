@@ -357,10 +357,10 @@ fn video(rec: Arc<Recording>, job: &Job, path: &Path, copy: Copy, decorate: Deco
         if stdin.write_all(img.as_raw()).is_err() {
             break;
         }
-        if let (Some(s), Some(c)) = (stdin2.as_mut(), copy) {
-            if s.write_all(c.as_raw()).is_err() {
-                break;
-            }
+        if let (Some(s), Some(c)) = (stdin2.as_mut(), copy)
+            && s.write_all(c.as_raw()).is_err()
+        {
+            break;
         }
         if !progress((tick + 1) as f32 / ticks as f32) {
             kill_all(&mut child, &mut second);
@@ -489,6 +489,30 @@ mod tests {
         assert!(a > 0 && b > 0);
         assert_eq!(std::fs::read(&clean).unwrap(), std::fs::read(&plain).unwrap(), "the clean file is the plain export, byte for byte");
         assert_ne!(std::fs::read(&clean).unwrap(), std::fs::read(&marked).unwrap());
+    }
+
+    /// What the second file costs on a clip of a realistic size: `cargo test -p mythicshot-recording
+    /// --release --lib export_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn export_cost_of_the_second_file() {
+        let dir = tempfile::Builder::new().prefix("mythicshot-test-").tempdir().unwrap();
+        let rec_dir = dir.path().join("rec");
+        std::fs::create_dir(&rec_dir).unwrap();
+        let times: Vec<u64> = (0..60).map(|i| i * 100).collect();
+        let rec = Arc::new(Recording::synthetic_in(&rec_dir, 1280, 720, &times, 6000).unwrap());
+        for format in [Format::Gif, Format::Mp4] {
+            if format.needs_ffmpeg() && crate::ffmpeg::find_now().is_none() {
+                continue;
+            }
+            let job = job_of(&rec, format);
+            let t = std::time::Instant::now();
+            export(rec.clone(), &job, &dir.path().join(format!("one.{}", format.extension())), |_, img| img, |_| true).unwrap();
+            let one = t.elapsed();
+            let t = std::time::Instant::now();
+            export_with_altered_copy(rec.clone(), &job, &dir.path().join(format!("a.{}", format.extension())), &dir.path().join(format!("b.{}", format.extension())), |_, img| img, mark, |_| true).unwrap();
+            println!("{}: one file {one:?}; clean and altered in one pass {:?}", format.label(), t.elapsed());
+        }
     }
 
     #[test]

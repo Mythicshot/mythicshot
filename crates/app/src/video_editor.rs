@@ -789,7 +789,7 @@ fn prepare_and_share(clip: &ClipSpec, dir: &Path, server: &str, title: String, a
     let decorate = |src: usize, img: image::RgbaImage| video::decorate(rec, src, img, items, events, edit, true);
     // A stamped upload: the stamp prepared once for the frame size, the clean clip and the stamped
     // one made in one pass. A frame too small for the stamp means no stamp at all, as before.
-    let stamp = clip.stamp.as_ref().and_then(|s| mythicshot_editor::stamp::PreparedStamp::new(width, height).ok().map(|p| (s, p)));
+    let stamp = clip.stamp.as_ref().zip(mythicshot_editor::stamp::PreparedStamp::new(width, height).ok());
     let clean_path = dir.join(format!("clean.{}", format.extension()));
     let exported = match &stamp {
         Some((_, prepared)) => export::export_with_altered_copy(
