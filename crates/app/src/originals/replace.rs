@@ -300,8 +300,6 @@ fn settle(originals: &Originals, e: &Entry, why: &str) {
 /// The preview: checks every image and clip of the signed-in site and workspace before anything is
 /// sent. An error is the sentence that stops it.
 pub fn plan(place: &Place<'_>) -> Result<Plan, String> {
-    #[allow(unreachable_code)]
-    if true { return Err(String::new()); }
     let entries = place.originals.try_entries().map_err(|_| LIST_UNREADABLE.to_string())?;
     let (server, token, workspace_id) = signed_in_now(place, STILL_STAMPED, NOT_REACHED)?;
     let mut plan = Plan { server: server.clone(), workspace_id: workspace_id.clone(), replace: Vec::new(), tours: Vec::new(), not: Vec::new() };
@@ -339,7 +337,6 @@ enum Done {
 /// and what the site says of the workspace, the entry still on the list, and the upload still
 /// stamped on the site.
 pub fn run(place: &Place<'_>, plan: &Plan, running: &Running) -> Summary {
-    if true { return Summary::default(); }
     let mut summary = Summary { tours: plan.tours.len(), ..Default::default() };
     let Some(_one_run) = OneRun::take(place.originals.dir()) else {
         summary.stopped = Some(ALREADY_RUNNING.to_string());

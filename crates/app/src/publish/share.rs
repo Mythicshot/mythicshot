@@ -478,12 +478,8 @@ impl Sharing<'_> {
                     }
                 }
                 Ok(reply) => {
-                    if self.replacing.is_some() {
-                        match reply.status {
-                            401 => self.stop = Some(ReplaceError::SignedOut),
-                            404 => self.stop = Some(ReplaceError::Gone),
-                            _ => {}
-                        }
+                    if self.replacing.is_some() && reply.status == 401 {
+                        self.stop = Some(ReplaceError::SignedOut);
                     }
                     return Ok(reply);
                 }
@@ -592,21 +588,20 @@ impl Sharing<'_> {
         }
         let body = serde_json::to_vec(&body).map_err(|_| ShareError::Failed(not_understood(what)))?;
         let reply = self.send(what, Method::Post, &format!("/api/v1/media/{target}/replace"), Some(("application/json", &body)), false)?;
-        if reply.status == 413 {
-            match reply.error_code().as_deref() {
-                Some("media_too_large") => {
-                    if let Some(t) = self.over_the_sites_limit(&reply) {
-                        return Err(ShareError::TooLarge(t));
-                    }
-                }
-                Some("storage_full") => {
-                    if let Some((needed, left, allowance)) = Client::room(&reply) {
-                        self.stop = Some(ReplaceError::Full { needed, left, allowance });
-                        return Err(ShareError::Full { needed, left, allowance });
-                    }
-                }
-                _ => {}
-            }
+        // Every refusal of the create by what it means; nothing was created on any of them. A 404
+        // here, before the body is read, is the item gone (or another workspace's).
+        let stop = match (reply.status, reply.error_code().as_deref()) {
+            (404, _) => Some(ReplaceError::Gone),
+            (409, Some("replace_unavailable")) => Some(ReplaceError::Unavailable),
+            (409, Some("too_many_replaces")) => Some(ReplaceError::TooManyOpen),
+            (409, Some("too_large_to_restrict")) => Some(ReplaceError::TooLargeToRestrict),
+            (413, Some("media_too_large")) => Some(ReplaceError::TooLarge),
+            (413, Some("storage_full")) => Client::room(&reply).map(|(needed, left, allowance)| ReplaceError::Full { needed, left, allowance }),
+            _ => None,
+        };
+        if let Some(stop) = stop {
+            self.stop = Some(stop);
+            return Err(ShareError::Failed(format!("{what}: refused ({}).", reply.status)));
         }
         let reply = self.client.check(what, reply).map_err(ShareError::Failed)?;
         let answer = reply.json().ok_or_else(|| ShareError::Failed(not_understood(what)))?;
@@ -620,14 +615,23 @@ impl Sharing<'_> {
         Ok((id, answer))
     }
 
-    /// Whether a replace's commit took effect although its answer was lost or was 404 (the
-    /// replace is gone once committed): the item online, unmarked, with this file's type and size.
-    /// Its details stand in for the commit's answer then. A 404 says the item is gone.
+    /// The item's own read, after a part or the commit was answered 404 or the commit's answer was
+    /// lost: whether the replace took effect (the item online, unmarked, with this file's type and
+    /// size; its details then stand in for the commit's answer). Otherwise it notes why not: a 404
+    /// of this read is the item gone; anything else is [`ReplaceError::Unconfirmed`].
     fn confirm_replaced(&mut self, target: &str) -> Option<Value> {
+        self.stop = Some(ReplaceError::Unconfirmed);
         let reply = self.client.send(Method::Get, &format!("/api/v1/media/{target}"), None).ok()?;
-        if reply.status == 404 {
-            self.stop = Some(ReplaceError::Gone);
-            return None;
+        match reply.status {
+            404 => {
+                self.stop = Some(ReplaceError::Gone);
+                return None;
+            }
+            401 => {
+                self.stop = Some(ReplaceError::SignedOut);
+                return None;
+            }
+            _ => {}
         }
         let v = reply.json().filter(|_| reply.status == 200)?;
         let s = |k: &str| v.get(k).and_then(Value::as_str);
@@ -636,8 +640,9 @@ impl Sharing<'_> {
             && v.get("stamped").and_then(Value::as_bool) == Some(false)
             && v.get("bytes").and_then(Value::as_u64) == Some(self.total())
             && s("content_type") == Some(self.item.media.content_type());
-        // The item is there either way: whatever a 404 of the commit noted, it is not gone.
-        self.stop = None;
+        if landed {
+            self.stop = None;
+        }
         landed.then_some(v)
     }
 
@@ -670,6 +675,13 @@ impl Sharing<'_> {
                     return Err(ShareError::Cancelled);
                 }
                 continue;
+            }
+            // A replace's part answered 404: the item's own read says whether the item is gone.
+            if let (Some(target), 404) = (self.replacing, reply.status) {
+                if self.confirm_replaced(target).is_some() {
+                    self.stop = Some(ReplaceError::Unconfirmed);
+                }
+                return Err(ShareError::Failed(format!("{what}: no such replace.")));
             }
             return self.client.check(&what, reply).map(drop).map_err(ShareError::Failed);
         }
@@ -722,10 +734,15 @@ impl Sharing<'_> {
                 again = false;
                 continue;
             }
-            // A replace's commit repeated after a lost answer, or about an item deleted meanwhile,
-            // is 404: the item's details tell the two apart.
+            // A replace's commit sent again after a lost answer answers the item while that replace
+            // is the last swapped into it; a 404 (overtaken by another replace, the item deleted,
+            // the replace aged out) is told apart by the item's own read.
             if let (Some(target), 404) = (self.replacing, reply.status) {
-                return self.confirm_replaced(target).ok_or_else(|| ShareError::Failed(format!("{what}: the item is no longer on the site.")));
+                return self.confirm_replaced(target).ok_or_else(|| ShareError::Failed(format!("{what}: no such replace.")));
+            }
+            if self.replacing.is_some() && reply.status == 409 && reply.error_code().as_deref() == Some("too_large_to_restrict") {
+                self.stop = Some(ReplaceError::TooLargeToRestrict);
+                return Err(ShareError::Failed(format!("{what}: refused (409).")));
             }
             let reply = self.client.check(what, reply).map_err(ShareError::Failed)?;
             let answer = reply.json().filter(|v| v.get("id").and_then(Value::as_str) == Some(expected)).ok_or_else(|| ShareError::Failed(not_understood(what)))?;
@@ -774,12 +791,18 @@ pub enum ReplaceError {
     /// The site refused the token.
     SignedOut,
     Cancelled,
+    /// The site cannot replace an item's file yet (409 `replace_unavailable`).
     Unavailable,
+    /// The item has as many replaces open as the site allows (409 `too_many_replaces`); they age out.
     TooManyOpen,
+    /// Only some people may view the item, and the file is larger than such an item may be (409 `too_large_to_restrict`).
     TooLargeToRestrict,
+    /// The file is larger than the site takes (413 `media_too_large`).
     TooLarge,
+    /// Whether the replace took effect cannot be told: a part or the commit was answered 404, or
+    /// the commit's answer was lost, and the item's own read does not show the new file.
     Unconfirmed,
-    /// Anything else, as a sentence of Mythicshot's.
+    /// Anything else. The text is for the log only and is never shown.
     Failed(String),
 }
 
@@ -811,6 +834,7 @@ fn replace_with(client: &Client, item_id: &str, item: &Item, progress: &mut dyn 
         (Err(ShareError::Cancelled), _) => Err(ReplaceError::Cancelled),
         (Err(_), Some(stop)) => Err(stop),
         (Err(ShareError::Full { needed, left, allowance }), None) => Err(ReplaceError::Full { needed, left, allowance }),
+        (Err(ShareError::TooLarge(_)), None) => Err(ReplaceError::TooLarge),
         (Err(e), None) => Err(ReplaceError::Failed(e.refusal(item.media.kind()).map_or_else(String::new, |r| r.text))),
     }
 }
