@@ -387,7 +387,9 @@ fn a_checksum_is_read_back_from_its_hex() {
     let sum = PartChecksum::of(b"abc");
     assert_eq!(PartChecksum::from_hex(&sum.hex()), Some(sum));
     assert_eq!(PartChecksum::from_hex(&sum.hex().to_uppercase()), Some(sum));
-    for bad in ["".to_string(), "ab".into(), "g".repeat(64), "a".repeat(63), "a".repeat(65), "\u{e4}".repeat(32)] {
+    let plus = format!("+{}", &sum.hex()[1..]);
+    let inner_plus = format!("{}+a{}", &sum.hex()[..10], &sum.hex()[12..]);
+    for bad in ["".to_string(), "ab".into(), "g".repeat(64), "a".repeat(63), "a".repeat(65), "\u{e4}".repeat(32), plus, inner_plus, " ".repeat(64)] {
         assert_eq!(PartChecksum::from_hex(&bad), None, "{bad}");
     }
 }
@@ -524,7 +526,9 @@ fn the_address_and_what_holds_it_print_only_a_placeholder() {
 #[test]
 fn tripwire_the_module_has_no_unwrap_panic_or_logging_of_its_own() {
     let source = include_str!("../storage.rs");
-    let code = source.split("#[cfg(test)]").next().unwrap();
+    // The one debug check, which compares two hashes and holds nothing else.
+    let code = source.split("#[cfg(test)]").next().unwrap().replace("debug_assert_eq!(PartChecksum::of(body), *sum);", "");
+    assert_eq!(source.matches("debug_assert_eq!").count(), 1, "one debug check only");
     for banned in [".unwrap()", ".expect(", "panic!", "unreachable!", "todo!", "unimplemented!", "assert!", "assert_eq!", "dbg!", "println!", "eprintln!", "log::", "tracing::"] {
         assert!(!code.contains(banned), "storage.rs uses {banned}");
     }

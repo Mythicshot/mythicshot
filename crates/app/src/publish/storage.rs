@@ -270,10 +270,9 @@ impl PartChecksum {
         PartChecksum(sha2::Sha256::digest(bytes).into())
     }
 
-    /// 64 lower-case hex characters: the `sha256` of the request for an address.
-    /// From 64 hex characters in either case, as the tour flow holds a step's hash.
+    /// From exactly 64 ASCII hex digits in either case, as the tour flow holds a step's hash.
     pub fn from_hex(hex: &str) -> Option<PartChecksum> {
-        if hex.len() != 64 || !hex.is_ascii() {
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         let mut out = [0u8; 32];
@@ -283,6 +282,7 @@ impl PartChecksum {
         Some(PartChecksum(out))
     }
 
+    /// 64 lower-case hex characters: the `sha256` of the request for an address.
     pub fn hex(&self) -> String {
         super::hex(self.0)
     }
@@ -457,6 +457,9 @@ impl StorageClient {
     /// retried here. Headers that do not match (the length, the SHA-256) send nothing and answer
     /// `Failed(BadHeaders)`.
     pub fn put_part(&self, part: &PartAddress, body: &[u8], sum: &PartChecksum) -> PutOutcome {
+        // Test and debug builds only: the caller's hash is this body's. Its message would hold two
+        // hashes, never the address.
+        debug_assert_eq!(PartChecksum::of(body), *sum);
         if !part.headers.match_body(body.len(), sum) {
             return PutOutcome::Failed(StorageError::BadHeaders);
         }
