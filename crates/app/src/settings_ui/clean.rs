@@ -60,16 +60,12 @@ pub const CANCELLING: &str = "Cancelling…";
 /// The heading over what was not replaced, in the summary. Proposed, for approval.
 pub const NOT_REPLACED: &str = "Not replaced:";
 
-/// What the preview says will happen: how many images, clips and tours. Proposed, for approval.
+/// What the preview says will happen: how many images and clips. Proposed, for approval.
 pub fn preview_line(counts: crate::originals::replace::Counts) -> String {
     let count = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
-    let parts: Vec<String> = [(counts.images, "image", "images"), (counts.clips, "clip", "clips"), (counts.tours, "tour", "tours")].into_iter().filter(|(n, _, _)| *n > 0).map(|(n, one, many)| count(n, one, many)).collect();
-    let what = match parts.as_slice() {
-        [] => String::new(),
-        [one] => one.clone(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-    };
-    if counts.images + counts.clips + counts.tours == 1 {
+    let parts: Vec<String> = [(counts.images, "image", "images"), (counts.clips, "clip", "clips")].into_iter().filter(|(n, _, _)| *n > 0).map(|(n, one, many)| count(n, one, many)).collect();
+    let what = parts.join(" and ");
+    if counts.images + counts.clips == 1 {
         format!("This replaces {what} online with its clean copy. Its link stays the same.")
     } else {
         format!("This replaces {what} online with their clean copies. Their links stay the same.")
@@ -194,8 +190,7 @@ impl CleanCopies {
 
     /// The button: its question shows. Nothing is deleted yet; nothing to delete asks nothing.
     pub fn ask(&mut self) {
-        let replace_open = matches!(self.replacing, Replacing::Checking(_) | Replacing::Preview(_) | Replacing::Running { .. });
-        if self.deleting.is_none() && !replace_open && self.usage.is_some_and(|u| u.count > 0) {
+        if self.deleting.is_none() && !self.replace_open() && self.usage.is_some_and(|u| u.count > 0) {
             self.asking = true;
             self.note = None;
         }
@@ -241,12 +236,12 @@ impl CleanCopies {
             Replacing::Checking(rx) => match rx.try_recv() {
                 Ok(Ok(plan)) => Some(Replacing::Preview(plan)),
                 Ok(Err(why)) => Some(Replacing::Refused(why)),
-                Err(TryRecvError::Disconnected) => Some(Replacing::Refused(crate::originals::replace::BUSY.to_string())),
+                Err(TryRecvError::Disconnected) => Some(Replacing::Refused(crate::originals::replace::SOMETHING_WRONG.to_string())),
                 Err(TryRecvError::Empty) => None,
             },
             Replacing::Running { done, .. } => match done.try_recv() {
                 Ok(summary) => Some(Replacing::Done(summary)),
-                Err(TryRecvError::Disconnected) => Some(Replacing::Done(Summary { stopped: Some(crate::originals::replace::STOPPED.to_string()), ..Default::default() })),
+                Err(TryRecvError::Disconnected) => Some(Replacing::Done(Summary { stopped: Some(crate::originals::replace::SOMETHING_WRONG.to_string()), ..Default::default() })),
                 Err(TryRecvError::Empty) => None,
             },
             _ => None,
@@ -301,6 +296,11 @@ impl CleanCopies {
         matches!(self.replacing, Replacing::Running { .. })
     }
 
+    /// Whether a check, a preview or a run of the action is showing: Delete clean copies waits.
+    fn replace_open(&self) -> bool {
+        matches!(self.replacing, Replacing::Checking(_) | Replacing::Preview(_) | Replacing::Running { .. })
+    }
+
     /// Whether the section has anything of the action to show.
     fn replace_shown(&self) -> bool {
         !matches!(self.replacing, Replacing::Idle | Replacing::Asking(_))
@@ -331,16 +331,36 @@ pub fn delete_in_background(dir: &Path, ctx: egui::Context) -> Receiver<Deleted>
     rx
 }
 
-/// Ask, on a thread of its own with the active profile's token, whether to offer the action: the
-/// account answer, only when the list holds something. Draws again when done.
-pub fn offer_in_background(ctx: egui::Context) -> Receiver<bool> {
+/// Where the background work gets what it needs: the clean copies' folder, who is signed in now
+/// (the active profile's site and token, asked each time, so a sign-out or a switch of profile
+/// counts at once), and the ffmpeg that takes an old clip's first frame. A test hands in its own.
+#[derive(Clone)]
+pub struct Source {
+    pub originals: Option<Originals>,
+    pub signed_in: Arc<dyn Fn() -> Result<(String, String), String> + Send + Sync>,
+    pub ffmpeg: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+}
+
+impl Source {
+    /// This user's folder, the active profile's token through the credential store, the ffmpeg found.
+    pub fn app() -> Source {
+        Source {
+            originals: Originals::here(),
+            signed_in: Arc::new(|| {
+                let pin = crate::publish_ui::pin();
+                crate::publish_ui::token_for_pin(&pin).map(|token| (pin.server, token))
+            }),
+            ffmpeg: Arc::new(|| mythicshot_recording::ffmpeg::find_now().map(|f| f.exe().to_path_buf())),
+        }
+    }
+}
+
+/// Ask, on a thread of its own with the active profile's token, whether to offer the action.
+/// Draws again when done. Nothing is asked when the list holds no image or clip.
+pub fn offer_in_background(source: Source, ctx: egui::Context) -> Receiver<bool> {
     let (tx, rx) = std::sync::mpsc::channel();
-    // Pinned to the active profile on the page's thread: a switch meanwhile changes nothing for it.
-    let pin = crate::publish_ui::pin();
     std::thread::spawn(move || {
-        let offered = Originals::here().is_some_and(|o| {
-            !o.entries().is_empty() && crate::publish_ui::token_for_pin(&pin).ok().is_some_and(|token| crate::originals::replace::offer_now(&o, &pin.server, &token).unwrap_or(false))
-        });
+        let offered = source.originals.as_ref().is_some_and(|o| (source.signed_in)().ok().is_some_and(|(server, token)| crate::originals::replace::offer_now(o, &server, &token).unwrap_or(false)));
         let _ = tx.send(offered);
         ctx.request_repaint();
     });
@@ -348,27 +368,23 @@ pub fn offer_in_background(ctx: egui::Context) -> Receiver<bool> {
 }
 
 /// The preview, on a thread of its own with the active profile's token. Draws again when done.
-pub fn plan_in_background(ctx: egui::Context) -> Receiver<Result<Plan, String>> {
+pub fn plan_in_background(source: Source, ctx: egui::Context) -> Receiver<Result<Plan, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let pin = crate::publish_ui::pin();
     std::thread::spawn(move || {
-        let planned = (|| {
-            let token = crate::publish_ui::token_for_pin(&pin)?;
-            let originals = Originals::here().ok_or_else(|| crate::originals::replace::LIST_UNREADABLE.to_string())?;
-            let temp = std::env::temp_dir();
-            crate::originals::replace::plan(&crate::originals::replace::Place { originals: &originals, server: &pin.server, token: &token, temp: &temp, codec: None })
-        })();
+        let planned = match &source.originals {
+            Some(originals) => crate::originals::replace::plan(&crate::originals::replace::Place { originals, signed_in: &*source.signed_in, ffmpeg: None }),
+            None => Err(crate::originals::replace::LIST_UNREADABLE.to_string()),
+        };
         let _ = tx.send(planned);
         ctx.request_repaint();
     });
     rx
 }
 
-/// The run of `plan`, on a thread of its own with the active profile's token, which `running`
-/// follows and cancels. Draws again while it goes, and when done.
-pub fn run_in_background(plan: Plan, running: Arc<Running>, ctx: egui::Context) -> Receiver<Summary> {
+/// The run of `plan`, on a thread of its own, which `running` follows and cancels; who is signed
+/// in is asked before each upload. Draws again while it goes, and when done.
+pub fn run_in_background(plan: Plan, running: Arc<Running>, source: Source, ctx: egui::Context) -> Receiver<Summary> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let pin = crate::publish_ui::pin();
     std::thread::spawn(move || {
         // The page shows which upload is in flight: drawn again while the run goes.
         let (stop, ticker) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), ctx.clone());
@@ -379,14 +395,12 @@ pub fn run_in_background(plan: Plan, running: Arc<Running>, ctx: egui::Context) 
                 std::thread::sleep(std::time::Duration::from_millis(250));
             }
         });
-        let summary = match (crate::publish_ui::token_for_pin(&pin), Originals::here()) {
-            (Ok(token), Some(originals)) => {
-                let temp = std::env::temp_dir();
-                let codec = mythicshot_recording::ffmpeg::find_now().filter(|f| f.can_archive()).map(|f| f as &dyn mythicshot_recording::VideoCodec);
-                crate::originals::replace::run(&crate::originals::replace::Place { originals: &originals, server: &pin.server, token: &token, temp: &temp, codec }, &plan, &running)
+        let summary = match &source.originals {
+            Some(originals) => {
+                let ffmpeg = (source.ffmpeg)();
+                crate::originals::replace::run(&crate::originals::replace::Place { originals, signed_in: &*source.signed_in, ffmpeg: ffmpeg.as_deref() }, &plan, &running)
             }
-            (Err(why), _) => Summary { stopped: Some(why), ..Default::default() },
-            (_, None) => Summary { stopped: Some(crate::originals::replace::LIST_UNREADABLE.to_string()), ..Default::default() },
+            None => Summary { stopped: Some(crate::originals::replace::LIST_UNREADABLE.to_string()), ..Default::default() },
         };
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = tick.join();
@@ -395,7 +409,6 @@ pub fn run_in_background(plan: Plan, running: Arc<Running>, ctx: egui::Context) 
     });
     rx
 }
-
 /// What a click in the action's part of the section asks for.
 enum ReplaceClick {
     Press,
@@ -425,8 +438,8 @@ fn replace_part(ui: &mut egui::Ui, clean: &CleanCopies) -> Option<ReplaceClick> 
                 if let Some(stopped) = &summary.stopped {
                     theme::caution_line(ui, stopped, theme::BODY_SIZE, theme::Fit::Wrap);
                 }
-                if summary.unpublished > 0 {
-                    muted(ui, replace::PUBLISH_TOURS);
+                if summary.tours > 0 {
+                    muted(ui, &replace::tours_line(summary.tours));
                 }
                 ui.add_space(theme::SPACE_1);
             }
@@ -454,6 +467,10 @@ fn replace_part(ui: &mut egui::Ui, clean: &CleanCopies) -> Option<ReplaceClick> 
                     for (e, why) in &plan.not {
                         muted(ui, &why_line(&label(e), why));
                     }
+                }
+                if !plan.tours.is_empty() {
+                    ui.add_space(theme::SPACE_1);
+                    muted(ui, &replace::tours_line(plan.tours.len()));
                 }
                 ui.add_space(theme::SPACE_1);
                 ui.horizontal(|ui| {
@@ -535,7 +552,7 @@ pub fn section(ui: &mut egui::Ui, clean: &mut CleanCopies, delete: &mut dyn FnMu
         });
     } else {
         let some = usage.count > 0;
-        if ui.add_enabled(some && !clean.busy() && !clean.replacing_now(), egui::Button::new(DELETE)).clicked() {
+        if ui.add_enabled(some && !clean.busy() && !clean.replace_open(), egui::Button::new(DELETE)).clicked() {
             click = Some(Click::Ask);
         }
     }
@@ -685,7 +702,7 @@ mod tests {
     }
 
     fn a_plan() -> Plan {
-        Plan { workspace_id: "ws_1".into(), replace: vec![entry(Kind::Image, "a"), entry(Kind::Image, "b"), entry(Kind::Clip, "c"), entry(Kind::Tour, "tour_1")], not: vec![(entry(Kind::Image, "d"), replace::MISSING)] }
+        Plan { server: "https://demo.example.com".into(), workspace_id: "ws_1".into(), replace: vec![entry(Kind::Image, "a"), entry(Kind::Image, "b"), entry(Kind::Clip, "c")], tours: vec![entry(Kind::Tour, "tour_1")], not: vec![(entry(Kind::Image, "d"), replace::MISSING)] }
     }
 
     /// Hooks that answer at once: the offer as `offer` says, the preview with `plan`, a run with
@@ -790,7 +807,7 @@ mod tests {
     #[test]
     fn the_summary_follows_the_run_and_the_usage_is_read_again() {
         let fake = Fake::new(true);
-        fake.borrow_mut().summary = Some(Summary { replaced: 3, not: vec![("Image of 1 Nov 2026".into(), replace::GONE_ON_SITE.into())], stopped: None, unpublished: 0 });
+        fake.borrow_mut().summary = Some(Summary { replaced: 3, not: vec![("Image of 1 Nov 2026".into(), replace::GONE_ON_SITE.into())], tours: 0, stopped: None });
         let mut c = CleanCopies::at(Some(PathBuf::from("C:/o")));
         c.refresh(1, true, &mut |_| ready(Usage { bytes: 10, count: 2 }));
         c.refresh(1, false, &mut |_| unreachable!());
@@ -823,9 +840,9 @@ mod tests {
 
     #[test]
     fn the_lines_count_and_name_plainly() {
-        assert_eq!(preview_line(Counts { images: 2, clips: 1, tours: 1 }), "This replaces 2 images, 1 clip and 1 tour online with their clean copies. Their links stay the same.");
-        assert_eq!(preview_line(Counts { images: 1, clips: 0, tours: 0 }), "This replaces 1 image online with its clean copy. Its link stays the same.");
-        assert_eq!(preview_line(Counts { images: 0, clips: 2, tours: 3 }), "This replaces 2 clips and 3 tours online with their clean copies. Their links stay the same.");
+        assert_eq!(preview_line(Counts { images: 2, clips: 1 }), "This replaces 2 images and 1 clip online with their clean copies. Their links stay the same.");
+        assert_eq!(preview_line(Counts { images: 1, clips: 0 }), "This replaces 1 image online with its clean copy. Its link stays the same.");
+        assert_eq!(preview_line(Counts { images: 0, clips: 2 }), "This replaces 2 clips online with their clean copies. Their links stay the same.");
         assert_eq!(running_line(2, 5, "Clip of 1 Nov 2026"), "Replacing 2 of 5: Clip of 1 Nov 2026");
         assert_eq!(replaced_line(0), "Nothing was replaced.");
         assert_eq!(replaced_line(1), "1 upload was replaced with its clean copy.");
@@ -855,7 +872,7 @@ mod tests {
     #[test]
     fn the_section_draws_the_action_the_preview_the_progress_and_the_summary() {
         let fake = Fake::new(true);
-        // Only tours are kept: no clean copies to count, but the action shows.
+        // No clean copies to count (the list holds only what the offer found), but the action shows.
         let mut c = CleanCopies::at(Some(PathBuf::from("C:/o")));
         c.refresh(1, true, &mut |_| ready(Usage::default()));
         c.refresh(1, false, &mut |_| unreachable!());
@@ -865,7 +882,7 @@ mod tests {
         with_hooks(&fake, |h| c.press_replace(h));
         with_hooks(&fake, |h| c.refresh_replace(false, h));
         let page = page_of(&mut c, &fake);
-        for want in [preview_line(a_plan().counts()), CANNOT.to_string(), why_line(&replace::label(&a_plan().not[0].0), replace::MISSING), REPLACE_YES.to_string(), NOT_NOW.to_string()] {
+        for want in [preview_line(a_plan().counts()), CANNOT.to_string(), why_line(&replace::label(&a_plan().not[0].0), replace::MISSING), replace::tours_line(1), REPLACE_YES.to_string(), NOT_NOW.to_string()] {
             assert!(page.contains(&want), "{want} in {page}");
         }
         with_hooks(&fake, |h| c.confirm_replace(h));
@@ -877,7 +894,7 @@ mod tests {
         assert!(page_of(&mut c, &fake).contains(CANCELLING));
         // A preview with nothing to replace.
         let fake = Fake::new(true);
-        fake.borrow_mut().plan = Ok(Plan { workspace_id: "ws_1".into(), replace: vec![], not: vec![(entry(Kind::Clip, "x"), replace::GONE_ON_SITE)] });
+        fake.borrow_mut().plan = Ok(Plan { server: "https://demo.example.com".into(), workspace_id: "ws_1".into(), replace: vec![], tours: vec![], not: vec![(entry(Kind::Clip, "x"), replace::GONE_ON_SITE)] });
         let mut c = CleanCopies::at(Some(PathBuf::from("C:/o")));
         c.refresh(1, true, &mut |_| ready(Usage::default()));
         c.refresh(1, false, &mut |_| unreachable!());
@@ -888,7 +905,7 @@ mod tests {
         assert!(page.contains(NOTHING_TO_REPLACE) && page.contains(CLOSE) && !page.contains(REPLACE_YES), "{page}");
         // The summary.
         let fake = Fake::new(true);
-        fake.borrow_mut().summary = Some(Summary { replaced: 1, not: vec![("Image of 1 Nov 2026".into(), replace::GONE_ON_SITE.into())], stopped: Some(replace::NO_ROOM.into()), unpublished: 1 });
+        fake.borrow_mut().summary = Some(Summary { replaced: 1, not: vec![("Image of 1 Nov 2026".into(), replace::GONE_ON_SITE.into())], tours: 2, stopped: Some(replace::NO_ROOM.into()) });
         let mut c = CleanCopies::at(Some(PathBuf::from("C:/o")));
         c.refresh(1, true, &mut |_| ready(Usage::default()));
         c.refresh(1, false, &mut |_| unreachable!());
@@ -898,9 +915,76 @@ mod tests {
         with_hooks(&fake, |h| c.confirm_replace(h));
         with_hooks(&fake, |h| c.refresh_replace(false, h));
         let page = page_of(&mut c, &fake);
-        for want in [replaced_line(1), NOT_REPLACED.to_string(), why_line("Image of 1 Nov 2026", replace::GONE_ON_SITE), replace::NO_ROOM.to_string(), replace::PUBLISH_TOURS.to_string()] {
+        for want in [replaced_line(1), NOT_REPLACED.to_string(), why_line("Image of 1 Nov 2026", replace::GONE_ON_SITE), replace::NO_ROOM.to_string(), replace::tours_line(2)] {
             assert!(page.contains(&want), "{want} in {page}");
         }
+    }
+
+    #[test]
+    fn a_thread_that_ends_without_a_word_says_something_went_wrong() {
+        let mut c = CleanCopies::at(Some(PathBuf::from("C:/o")));
+        c.replacing = Replacing::Checking(channel().1);
+        let fake = Fake::new(true);
+        with_hooks(&fake, |h| c.refresh_replace(false, h));
+        assert!(matches!(&c.replacing, Replacing::Refused(s) if s == replace::SOMETHING_WRONG), "a preview's thread");
+        c.replacing = Replacing::Running { running: Arc::new(Running::default()), done: channel().1 };
+        with_hooks(&fake, |h| c.refresh_replace(false, h));
+        assert!(matches!(&c.replacing, Replacing::Done(s) if s.stopped.as_deref() == Some(replace::SOMETHING_WRONG)), "a run's thread");
+    }
+
+    #[test]
+    fn delete_clean_copies_waits_while_a_check_a_preview_or_a_run_shows() {
+        let fake = Fake::new(true);
+        let mut c = CleanCopies::at(Some(PathBuf::from("C:/o")));
+        c.refresh(1, true, &mut |_| ready(Usage { bytes: 10, count: 2 }));
+        c.refresh(1, false, &mut |_| unreachable!());
+        with_hooks(&fake, |h| c.refresh_replace(true, h));
+        c.replacing = Replacing::Checking(channel().1);
+        c.ask();
+        assert!(!c.asking, "while the check is under way");
+        c.replacing = Replacing::Preview(a_plan());
+        c.ask();
+        assert!(!c.asking, "while the preview shows");
+        c.not_now();
+        c.ask();
+        assert!(c.asking, "offered again: the delete can be asked");
+    }
+
+    /// The real background functions, with a stand-in site, a stand-in token source and the test's
+    /// own folder: the offer, the preview and the run, each on its own thread.
+    #[test]
+    fn the_background_functions_offer_preview_and_run_with_the_profiles_token() {
+        use crate::originals::Draft;
+        use crate::publish::replace_testkit::{WS, plain_site};
+        use std::sync::Mutex;
+        let s = plain_site();
+        let tmp = tempfile::Builder::new().prefix("mythicshot-test-").tempdir().unwrap();
+        let originals = Originals::at(tmp.path().join("originals"));
+        let server = crate::publish::check_server(&s.base()).unwrap();
+        let png = crate::publish::share::png_bytes(&image::RgbaImage::from_pixel(8, 8, image::Rgba([1, 2, 3, 255]))).unwrap();
+        let draft = Draft { server, workspace_id: Some(WS.into()), kind: Kind::Image, item_id: "med_aaaaaaaaaaaaaaaaaaaaaaaa".into(), chapter_id: None, link: None, stored_stamped: true, content_type: Some("image/png".into()), width: Some(8), height: Some(8), duration_ms: None };
+        originals.commit(originals.put_bytes("png", &png).unwrap(), draft).unwrap();
+        s.hold("med_aaaaaaaaaaaaaaaaaaaaaaaa", "image", "image/png", b"stamped");
+        let base = s.base();
+        let signed_in: Arc<Mutex<Result<(String, String), String>>> = Arc::new(Mutex::new(Ok((base.clone(), crate::publish::tests::TOKEN.to_string()))));
+        let now = signed_in.clone();
+        let source = Source { originals: Some(originals.clone()), signed_in: Arc::new(move || now.lock().unwrap().clone()), ffmpeg: Arc::new(|| None) };
+        let d = std::time::Duration::from_secs(30);
+        let ctx = egui::Context::default();
+        assert!(offer_in_background(source.clone(), ctx.clone()).recv_timeout(d).unwrap(), "offered");
+        let plan = plan_in_background(source.clone(), ctx.clone()).recv_timeout(d).unwrap().unwrap();
+        assert_eq!(plan.counts(), replace::Counts { images: 1, clips: 0 });
+        // Signed out between the preview and Yes: the run says so and sends nothing.
+        *signed_in.lock().unwrap() = Err("Sign in again on the Workspace page.".into());
+        let summary = run_in_background(plan.clone(), Arc::new(Running::default()), source.clone(), ctx.clone()).recv_timeout(d).unwrap();
+        assert_eq!(summary.stopped.as_deref(), Some("Sign in again on the Workspace page."));
+        assert!(!s.lines().iter().any(|l| l.starts_with("POST")));
+        // Signed in again: the run replaces it.
+        *signed_in.lock().unwrap() = Ok((base, crate::publish::tests::TOKEN.to_string()));
+        let summary = run_in_background(plan, Arc::new(Running::default()), source, ctx).recv_timeout(d).unwrap();
+        assert_eq!((summary.replaced, summary.stopped), (1, None));
+        assert!(!s.item("med_aaaaaaaaaaaaaaaaaaaaaaaa").unwrap().stamped);
+        assert!(originals.entries().is_empty());
     }
 
     #[test]

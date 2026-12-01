@@ -522,41 +522,6 @@ pub fn update_tour(
     Client::new(server, token, Timeouts::default())?.stamping(stamped).update_tour(dir, tour_id, chapter_id, PUBLISH_PAUSE, upload_progress, uploaded, publish_progress)
 }
 
-/// A tour's chapter as the site has it now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChapterNow {
-    /// The tour or the chapter is not there (or not this workspace's).
-    Gone,
-    Here { stamped: bool },
-}
-
-/// Asks the site about the chapter `chapter_id` of `tour_id` (`GET /api/v1/tours/{id}/chapters`,
-/// platform 0.1.55, with `stamped` from 0.1.102): gone when the tour is not there (which is also
-/// how another workspace's tour answers) or the chapter is not one of its chapters. A site without
-/// the route, or one that does not say `stamped`, is an error: it cannot tell. Ids that are not
-/// ids never reach the network.
-pub fn chapter_now(server: &str, token: &str, tour_id: &str, chapter_id: &str) -> Result<ChapterNow, String> {
-    let what = "Could not check the tour";
-    if !is_id(tour_id, "tour_") || !is_id(chapter_id, "ch_") {
-        return Ok(ChapterNow::Gone);
-    }
-    let client = Client::new(server, token, Timeouts::default())?;
-    let reply = client.send(Method::Get, &format!("/api/v1/tours/{tour_id}/chapters"), None).map_err(|t| format!("{what}: {}.", t.0))?;
-    if Client::says_no_such_tour(&reply) {
-        return Ok(ChapterNow::Gone);
-    }
-    if Client::says_no_such_route(&reply) {
-        return Err(format!("{what}: the site needs an update to version 0.1.102 or newer."));
-    }
-    let reply = client.check(what, reply)?;
-    let v = reply.json().ok_or_else(|| not_understood(what))?;
-    let chapters = v.get("chapters").and_then(Value::as_array).ok_or_else(|| not_understood(what))?;
-    match chapters.iter().find(|c| c.get("id").and_then(Value::as_str) == Some(chapter_id)) {
-        None => Ok(ChapterNow::Gone),
-        Some(c) => c.get("stamped").and_then(Value::as_bool).map(|stamped| ChapterNow::Here { stamped }).ok_or_else(|| not_understood(what)),
-    }
-}
-
 /// Whether `error` (from [`update_tour`]) says the chapter is no longer part of its tour.
 pub fn is_chapter_gone(error: &str) -> bool {
     error.ends_with(&format!(": {CHAPTER_GONE}"))

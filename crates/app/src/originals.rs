@@ -502,6 +502,14 @@ impl Originals {
     /// left as a stray copy, which "Delete clean copies" removes; the entry goes either way, since
     /// what is online is clean now. Nothing about the entry is logged beyond a count.
     pub fn finish_replaced(&self, id: &str) -> io::Result<()> {
+        self.drop_entry(id, true)
+    }
+
+    /// Entry `id` can never be replaced, as the site or this computer established for certain: it
+    /// leaves the list, and with `files` (the site no longer has the upload, or it is clean there)
+    /// the files it names in this folder are deleted as [`Originals::finish_replaced`] deletes them.
+    /// Without `files` (its clean original is missing) only the entry goes. Never a tour's recording.
+    pub fn drop_entry(&self, id: &str, files: bool) -> io::Result<()> {
         if !self.list_path().exists() {
             return Ok(());
         }
@@ -509,7 +517,7 @@ impl Originals {
             let Some(at) = list.entries.iter().position(|e| e.id == id) else { return (false, false) };
             let e = list.entries.remove(at);
             let mut left = false;
-            if e.kind != Kind::Tour {
+            if files && e.kind != Kind::Tour {
                 for f in e.files.iter().filter(|f| f.starts_with(ORIGINAL) && !f.contains(['/', '\\']) && !f.contains("..")) {
                     let path = self.dir.join(f);
                     if std::fs::remove_file(&path).is_err() && !surely_gone(&path) {

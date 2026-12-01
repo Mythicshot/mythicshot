@@ -774,6 +774,11 @@ pub enum ReplaceError {
     /// The site refused the token.
     SignedOut,
     Cancelled,
+    Unavailable,
+    TooManyOpen,
+    TooLargeToRestrict,
+    TooLarge,
+    Unconfirmed,
     /// Anything else, as a sentence of Mythicshot's.
     Failed(String),
 }

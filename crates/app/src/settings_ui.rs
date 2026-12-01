@@ -143,9 +143,9 @@ pub fn ui(ui: &mut egui::Ui, state: &mut SettingsState, view: View<'_>) -> Vec<U
         read_clean: &mut |dir| clean::read_in_background(dir, reader.clone()),
         delete_clean: &mut |dir| clean::delete_in_background(dir, deleter.clone()),
         replace: clean::ReplaceHooks {
-            offer: &mut || clean::offer_in_background(offerer.clone()),
-            plan: &mut || clean::plan_in_background(planner.clone()),
-            run: &mut |plan, running| clean::run_in_background(plan, running, runner.clone()),
+            offer: &mut || clean::offer_in_background(clean::Source::app(), offerer.clone()),
+            plan: &mut || clean::plan_in_background(clean::Source::app(), planner.clone()),
+            run: &mut |plan, running| clean::run_in_background(plan, running, clean::Source::app(), runner.clone()),
         },
     };
     ui_with(ui, state, view, hooks)

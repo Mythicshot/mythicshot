@@ -1,41 +1,44 @@
 //! "Replace stamped uploads with clean copies" against the stand-in site of
 //! [`crate::publish::replace_testkit`]: what the preview says before anything is sent, the run one
-//! upload at a time, and the list and the folder after success, failure and cancel. A tour's run
-//! with a real saved recording is in `video_editor/tests/replace_tour.rs`.
+//! upload at a time, and the list and the folder after success, failure and cancel. Tours are only
+//! listed: nothing in this flow uploads to or publishes a tour.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
 use super::*;
 use crate::originals::{Draft, Kind, Originals};
 use crate::publish::direct_testkit::Put;
-use crate::publish::replace_testkit::{Site, WS, plain_site, site};
-use crate::publish::standin::{json_answer, retry_answer};
+use crate::publish::replace_testkit::{Site, WS, plain_site, refusal, site};
+use crate::publish::standin::{Answer, retry_answer};
 use crate::publish::tests::TOKEN;
 
 const IMG: &str = "med_aaaaaaaaaaaaaaaaaaaaaaaa";
 const CLIP: &str = "med_cccccccccccccccccccccccc";
 const RID1: &str = "med_000000000000000000abc001";
+const OTHER_WS: &str = "ws_ffffffffffffffffffffffff";
+
+/// Who is signed in, as the run asks before each upload: a site and a token, or why not.
+type SignedInNow = Arc<Mutex<Result<(String, String), String>>>;
 
 struct World {
     tmp: tempfile::TempDir,
     s: Site,
+    signed_in: SignedInNow,
 }
 
 impl World {
     fn new(s: Site) -> World {
-        World { tmp: tempfile::Builder::new().prefix("mythicshot-test-").tempdir().unwrap(), s }
+        let signed_in = Arc::new(Mutex::new(Ok((s.base(), TOKEN.to_string()))));
+        World { tmp: tempfile::Builder::new().prefix("mythicshot-test-").tempdir().unwrap(), s, signed_in }
     }
     fn originals(&self) -> Originals {
         Originals::at(self.tmp.path().join("originals"))
     }
     fn server(&self) -> String {
         crate::publish::check_server(&self.s.base()).unwrap()
-    }
-    fn place(&self) -> (Originals, String) {
-        (self.originals(), self.s.base())
     }
     /// A kept clean original of `kind` for `item`, as a stamped share leaves one; `on_site` holds
     /// the stamped item on the site too.
@@ -72,13 +75,17 @@ impl World {
         let draft = Draft { server: self.server(), workspace_id: Some(WS.into()), kind: Kind::Tour, item_id: tour.into(), chapter_id: Some("ch_0123456789abcdef01234567".into()), link: None, stored_stamped: true, content_type: None, width: None, height: None, duration_ms: None };
         self.originals().add_tour(draft, project, 10).unwrap()
     }
+    fn with_place<T>(&self, ffmpeg: Option<&std::path::Path>, f: impl FnOnce(&Place<'_>) -> T) -> T {
+        let o = self.originals();
+        let signed_in = self.signed_in.clone();
+        let now = move || signed_in.lock().unwrap().clone();
+        f(&Place { originals: &o, signed_in: &now, ffmpeg })
+    }
     fn plan(&self) -> Result<Plan, String> {
-        let (o, base) = self.place();
-        plan(&Place { originals: &o, server: &base, token: TOKEN, temp: self.tmp.path(), codec: None })
+        self.with_place(None, plan)
     }
     fn run(&self, plan: &Plan, running: &Running) -> Summary {
-        let (o, base) = self.place();
-        run(&Place { originals: &o, server: &base, token: TOKEN, temp: self.tmp.path(), codec: None }, plan, running)
+        self.with_place(None, |p| run(p, plan, running))
     }
     fn files(&self) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(self.originals().dir()).unwrap().flatten().map(|f| f.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("o-")).collect();
@@ -87,6 +94,9 @@ impl World {
     }
     fn ids(&self) -> Vec<String> {
         self.originals().entries().into_iter().map(|e| e.item_id).collect()
+    }
+    fn me_asked(&self) -> usize {
+        self.s.lines().iter().filter(|l| *l == "GET /api/v1/me").count()
     }
 }
 
@@ -107,18 +117,36 @@ fn reasons(plan: &Plan) -> Vec<(&str, &str)> {
     plan.not.iter().map(|(e, why)| (e.item_id.as_str(), *why)).collect()
 }
 
+/// Every sentence a summary shows is one of this card's: never the site's English, a status code
+/// or a sentence of the share window.
+fn assert_own_words(summary: &Summary) {
+    let all: Vec<&str> = summary.not.iter().map(|(_, why)| why.as_str()).chain(summary.stopped.as_deref()).collect();
+    for text in all {
+        for bad in ["HTTP", "(4", "publish again", "Publish again", "detail", "replace_unavailable", "Could not"] {
+            assert!(!text.contains(bad), "{text:?} holds {bad:?}");
+        }
+    }
+}
+
 // ---- When it is offered ----
 
 #[test]
-fn it_is_offered_only_once_the_site_says_unstamped_and_the_list_holds_this_workspaces_uploads() {
+fn it_is_offered_only_when_an_image_or_clip_of_this_workspace_can_be_tried() {
     let w = World::new(plain_site());
     let ws = |stamp: bool, id: Option<&str>| crate::publish::Workspace { name: "W".into(), version: None, id: id.map(str::to_string), account: None, stamp_uploads: stamp };
     let o = w.originals();
     assert!(!offered(&o, &w.s.base(), &ws(false, Some(WS))), "nothing kept");
+    // A tour alone is never offered: tours are not replaced here.
+    w.tour("tour_aaaaaaaaaaaaaaaaaaaaaaaa", w.tmp.path().join("p"));
+    assert!(!offered(&o, &w.s.base(), &ws(false, Some(WS))));
+    // An image whose clean file is gone cannot be tried either.
+    let gone = w.keep(Kind::Image, "med_dddddddddddddddddddddddd", &png(2), true);
+    std::fs::remove_file(o.dir().join(&gone.files[0])).unwrap();
+    assert!(!offered(&o, &w.s.base(), &ws(false, Some(WS))));
     w.keep(Kind::Image, IMG, &png(1), true);
     assert!(offered(&o, &w.s.base(), &ws(false, Some(WS))));
     assert!(!offered(&o, &w.s.base(), &ws(true, Some(WS))), "still on a trial");
-    assert!(!offered(&o, &w.s.base(), &ws(false, Some("ws_ffffffffffffffffffffffff"))), "another workspace");
+    assert!(!offered(&o, &w.s.base(), &ws(false, Some(OTHER_WS))), "another workspace");
     assert!(!offered(&o, &w.s.base(), &ws(false, None)), "a workspace that cannot be told");
     assert!(!offered(&o, "https://other.example.com", &ws(false, Some(WS))), "another site");
     // Asked of the site with the profile's token: one request.
@@ -126,29 +154,35 @@ fn it_is_offered_only_once_the_site_says_unstamped_and_the_list_holds_this_works
     assert!(!offer_now(&o, &w.s.base(), TOKEN).unwrap());
     w.s.set_stamp_uploads(false);
     assert!(offer_now(&o, &w.s.base(), TOKEN).unwrap());
-    assert_eq!(w.s.lines(), vec!["GET /api/v1/me".to_string(), "GET /api/v1/me".to_string()]);
+    assert_eq!(w.me_asked(), 2);
+    assert_eq!(w.s.lines().len(), 2);
 }
 
 // ---- The preview ----
 
 #[test]
-fn the_preview_checks_every_entry_and_says_why_some_cannot_be_replaced() {
+fn the_preview_checks_every_image_and_clip_lists_tours_apart_and_says_why_some_cannot_be_replaced() {
     let w = World::new(plain_site());
     let server = w.server();
     let ok_image = w.keep(Kind::Image, IMG, &png(1), true);
     let ok_clip = w.keep(Kind::Clip, CLIP, &mp4(1), true);
     let missing = w.keep(Kind::Image, "med_dddddddddddddddddddddddd", &png(2), true);
     std::fs::remove_file(w.originals().dir().join(&missing.files[0])).unwrap();
-    w.keep(Kind::Image, "med_eeeeeeeeeeeeeeeeeeeeeeee", &png(3), false);
+    let gone = w.keep(Kind::Image, "med_eeeeeeeeeeeeeeeeeeeeeeee", &png(3), false);
     let clean = w.keep(Kind::Clip, "med_ffffffffffffffffffffffff", &mp4(2), true);
     w.s.book.lock().unwrap().items.get_mut(&clean.item_id).unwrap().stamped = false;
-    w.keep_in(Kind::Image, "med_111111111111111111111111", &png(4), true, Some("ws_ffffffffffffffffffffffff"), &server);
-    w.keep_in(Kind::Image, "med_222222222222222222222222", &png(5), true, Some(WS), "https://other.example.com");
-    w.keep_in(Kind::Image, "med_333333333333333333333333", &png(6), true, None, &server);
-    w.tour("tour_aaaaaaaaaaaaaaaaaaaaaaaa", w.tmp.path().join("no-such-project"));
+    let other_ws = w.keep_in(Kind::Image, "med_111111111111111111111111", &png(4), true, Some(OTHER_WS), &server);
+    let other_site = w.keep_in(Kind::Image, "med_222222222222222222222222", &png(5), true, Some(WS), "https://other.example.com");
+    let no_ws = w.keep_in(Kind::Image, "med_333333333333333333333333", &png(6), true, None, &server);
+    let project = w.tmp.path().join("projects").join("s").join("t").join("c");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("project.json"), b"{}").unwrap();
+    let tour = w.tour("tour_aaaaaaaaaaaaaaaaaaaaaaaa", project.clone());
     let plan = w.plan().unwrap();
     assert_eq!(ids(&plan.replace), vec![ok_image.item_id.as_str(), ok_clip.item_id.as_str()]);
-    assert_eq!(plan.counts(), Counts { images: 1, clips: 1, tours: 0 });
+    assert_eq!(ids(&plan.tours), vec![tour.item_id.as_str()]);
+    assert_eq!(plan.counts(), Counts { images: 1, clips: 1 });
+    assert_eq!((plan.server.as_str(), plan.workspace_id.as_str()), (server.as_str(), WS));
     assert_eq!(
         reasons(&plan),
         vec![
@@ -158,19 +192,39 @@ fn the_preview_checks_every_entry_and_says_why_some_cannot_be_replaced() {
             ("med_111111111111111111111111", ELSEWHERE),
             ("med_222222222222222222222222", ELSEWHERE),
             ("med_333333333333333333333333", ELSEWHERE),
-            ("tour_aaaaaaaaaaaaaaaaaaaaaaaa", MISSING),
         ]
     );
-    assert_eq!(MISSING, "The clean original is not on this computer.");
-    // Nothing but questions: the account, then each entry of this workspace whose original is here.
+    // Nothing but questions: the account, then each image and clip of this workspace whose original is here.
     let lines = w.s.lines();
     assert_eq!(lines[0], "GET /api/v1/me");
-    assert!(lines.iter().all(|l| l.starts_with("GET ")), "{lines:?}");
-    for not_asked in ["med_dddddddddddddddddddddddd", "med_111111111111111111111111", "med_222222222222222222222222", "med_333333333333333333333333"] {
+    assert!(lines.iter().all(|l| l.starts_with("GET /api/v1/me") || l.starts_with("GET /api/v1/media/")), "{lines:?}");
+    for not_asked in ["med_dddddddddddddddddddddddd", "med_111111111111111111111111", "med_222222222222222222222222", "med_333333333333333333333333", "tour_"] {
         assert!(!lines.iter().any(|l| l.contains(not_asked)), "{not_asked} was asked about: {lines:?}");
     }
-    // Nothing changed on the disk.
-    assert_eq!(w.originals().entries().len(), 9);
+    // What was established for certain left the list: gone from the site and clean already with
+    // their kept files, the missing original's entry alone. The rest is untouched.
+    let mut left = w.ids();
+    left.sort();
+    let mut want = vec![ok_image.item_id.clone(), ok_clip.item_id.clone(), other_ws.item_id.clone(), other_site.item_id.clone(), no_ws.item_id.clone(), tour.item_id.clone()];
+    want.sort();
+    assert_eq!(left, want);
+    for e in [&gone, &clean] {
+        assert!(!w.originals().dir().join(&e.files[0]).exists(), "{}: its kept file goes with it", e.item_id);
+    }
+    for e in [&ok_image, &ok_clip, &other_ws, &other_site, &no_ws] {
+        assert!(w.originals().dir().join(&e.files[0]).is_file(), "{}", e.item_id);
+    }
+    assert!(project.join("project.json").is_file(), "a tour's recording is never touched");
+}
+
+#[test]
+fn an_answer_that_cannot_be_had_keeps_the_entry_and_its_file() {
+    let w = World::new(site(64, false, |_, _| Put::Store, |req, _, _| req.line.starts_with("GET /api/v1/media/").then_some(Answer::Drop)));
+    let e = w.keep(Kind::Image, IMG, &png(1), true);
+    let plan = w.plan().unwrap();
+    assert_eq!(reasons(&plan), vec![(IMG, NOT_CHECKED)]);
+    assert_eq!(w.ids(), vec![IMG.to_string()]);
+    assert_eq!(w.files(), e.files);
 }
 
 #[test]
@@ -191,6 +245,8 @@ fn signed_out_or_an_unknown_workspace_stops_before_anything_is_checked() {
     w.s.book.lock().unwrap().refuse_token = false;
     w.s.book.lock().unwrap().workspace_id = None;
     assert_eq!(w.plan().unwrap_err(), WHICH_WORKSPACE);
+    *w.signed_in.lock().unwrap() = Err("Sign in to Acme again on the Workspace page.".into());
+    assert_eq!(w.plan().unwrap_err(), "Sign in to Acme again on the Workspace page.");
     assert!(w.s.lines().iter().all(|l| l == "GET /api/v1/me"));
 }
 
@@ -203,14 +259,17 @@ fn a_run_replaces_each_upload_with_its_clean_bytes_and_then_deletes_the_kept_fil
     let clip = mp4(1);
     let a = w.keep(Kind::Image, IMG, &image, true);
     let b = w.keep(Kind::Clip, CLIP, &clip, true);
-    // Something of the user's own in the folder, and an entry that is not replaced.
+    // Something of the user's own in the folder, and a tour, which is only listed.
     std::fs::write(w.originals().dir().join("mine.txt"), b"mine").unwrap();
-    let kept = w.keep(Kind::Image, "med_eeeeeeeeeeeeeeeeeeeeeeee", &png(3), false);
+    w.tour("tour_aaaaaaaaaaaaaaaaaaaaaaaa", w.tmp.path().join("p"));
     let links = (w.s.item(IMG).unwrap().link, w.s.item(CLIP).unwrap().link);
     let plan = w.plan().unwrap();
+    let asked_before = w.me_asked();
     let running = Running::default();
     let summary = w.run(&plan, &running);
-    assert_eq!(summary, Summary { replaced: 2, not: vec![], stopped: None, unpublished: 0 });
+    assert_eq!(summary, Summary { replaced: 2, not: vec![], tours: 1, stopped: None });
+    // The account was asked again before each upload, with the run's own token.
+    assert_eq!(w.me_asked() - asked_before, 2);
     // Online: the clean bytes, unmarked, the same links.
     let (img_now, clip_now) = (w.s.item(IMG).unwrap(), w.s.item(CLIP).unwrap());
     assert_eq!((img_now.file, img_now.stamped), (image.clone(), false));
@@ -221,29 +280,79 @@ fn a_run_replaces_each_upload_with_its_clean_bytes_and_then_deletes_the_kept_fil
     let creates: Vec<Value> = w.s.bodies("POST /api/v1/media/").iter().filter_map(|b| serde_json::from_slice(b).ok()).collect();
     assert_eq!(creates.iter().map(|c| c["bytes"].as_u64().unwrap()).collect::<Vec<_>>(), vec![image.len() as u64, clip.len() as u64]);
     assert!(creates.iter().all(|c| c.get("stamped").is_none()));
-    // The list and the folder: the two replaced are gone with their files; the rest is untouched.
-    assert_eq!(w.ids(), vec![kept.item_id.clone()]);
-    assert_eq!(w.files(), kept.files.clone());
+    // Nothing touched a tour.
+    assert!(!w.s.lines().iter().any(|l| l.contains("tour") || l.starts_with("POST /api/v1/uploads")), "{:?}", w.s.lines());
+    // The list and the folder: the two replaced are gone with their files; the tour stays listed.
+    assert_eq!(w.ids(), vec!["tour_aaaaaaaaaaaaaaaaaaaaaaaa".to_string()]);
+    assert!(w.files().is_empty());
     assert!(!w.originals().dir().join(&a.files[0]).exists() && !w.originals().dir().join(&b.files[0]).exists());
     assert_eq!(std::fs::read(w.originals().dir().join("mine.txt")).unwrap(), b"mine");
     assert_eq!(running.now(), None, "nothing in flight once it ended");
 }
 
 #[test]
-fn the_run_asks_once_more_with_its_own_token_and_stops_when_the_workspace_is_stamped_again() {
-    let w = World::new(plain_site());
+fn the_stamp_turning_on_mid_run_stops_it_before_the_next_upload() {
+    let w = World::new(site(64, false, |_, _| Put::Store, |req, _, book| {
+        if req.line.ends_with("/commit") {
+            book.lock().unwrap().stamp_uploads = true;
+        }
+        None
+    }));
     w.keep(Kind::Image, IMG, &png(1), true);
-    let plan = w.plan().unwrap();
-    w.s.set_stamp_uploads(true);
-    let summary = w.run(&plan, &Running::default());
-    assert_eq!(summary.replaced, 0);
-    assert_eq!(summary.stopped.as_deref(), Some(STILL_STAMPED));
-    assert!(!w.s.lines().iter().any(|l| l.starts_with("POST")), "nothing sent: {:?}", w.s.lines());
-    assert_eq!(w.ids(), vec![IMG.to_string()]);
+    w.keep(Kind::Clip, CLIP, &mp4(1), true);
+    let summary = w.run(&w.plan().unwrap(), &Running::default());
+    assert_eq!((summary.replaced, summary.stopped.as_deref()), (1, Some(STAMPED_AGAIN)));
+    assert!(!w.s.lines().iter().any(|l| l.contains(&format!("{CLIP}/replace"))));
+    assert_eq!(w.ids(), vec![CLIP.to_string()]);
 }
 
 #[test]
-fn an_upload_that_fails_keeps_its_entry_and_file_and_the_run_goes_on() {
+fn a_run_whose_workspace_differs_from_the_previews_stops_with_its_own_sentence() {
+    let w = World::new(plain_site());
+    w.keep(Kind::Image, IMG, &png(1), true);
+    let plan = w.plan().unwrap();
+    w.s.book.lock().unwrap().workspace_id = Some(OTHER_WS.into());
+    let summary = w.run(&plan, &Running::default());
+    assert_eq!((summary.replaced, summary.stopped.as_deref()), (0, Some(OTHER_WORKSPACE)));
+    assert_ne!(OTHER_WORKSPACE, WHICH_WORKSPACE);
+    assert!(!w.s.lines().iter().any(|l| l.starts_with("POST")));
+}
+
+#[test]
+fn a_profile_switch_between_the_preview_and_yes_sends_nothing() {
+    let w = World::new(plain_site());
+    w.keep(Kind::Image, IMG, &png(1), true);
+    let plan = w.plan().unwrap();
+    let other = plain_site();
+    other.hold(IMG, "image", "image/png", b"theirs");
+    *w.signed_in.lock().unwrap() = Ok((other.base(), TOKEN.to_string()));
+    let summary = w.run(&plan, &Running::default());
+    assert_eq!(summary.stopped.as_deref(), Some(OTHER_WORKSPACE));
+    assert!(other.lines().is_empty(), "nothing went to the other profile's site: {:?}", other.lines());
+    assert!(!w.s.lines().iter().any(|l| l.starts_with("POST")));
+}
+
+#[test]
+fn a_sign_in_gone_before_an_upload_stops_the_run() {
+    let signed_in: Arc<Mutex<Option<SignedInNow>>> = Arc::default();
+    let hold = signed_in.clone();
+    let w = World::new(site(64, false, |_, _| Put::Store, move |req, _, _| {
+        if req.line.ends_with("/commit")
+            && let Some(s) = hold.lock().unwrap().as_ref()
+        {
+            *s.lock().unwrap() = Err("Sign in to Acme again on the Workspace page.".into());
+        }
+        None
+    }));
+    *signed_in.lock().unwrap() = Some(w.signed_in.clone());
+    w.keep(Kind::Image, IMG, &png(1), true);
+    w.keep(Kind::Clip, CLIP, &mp4(1), true);
+    let summary = w.run(&w.plan().unwrap(), &Running::default());
+    assert_eq!((summary.replaced, summary.stopped.as_deref()), (1, Some("Sign in to Acme again on the Workspace page.")));
+}
+
+#[test]
+fn an_upload_gone_from_the_site_leaves_the_list_with_its_file_and_the_run_goes_on() {
     let w = World::new(plain_site());
     let a = w.keep(Kind::Image, IMG, &png(1), true);
     w.keep(Kind::Clip, CLIP, &mp4(1), true);
@@ -254,13 +363,12 @@ fn an_upload_that_fails_keeps_its_entry_and_file_and_the_run_goes_on() {
     assert_eq!(summary.replaced, 1);
     assert_eq!(summary.not, vec![(label(&a), GONE_ON_SITE.to_string())]);
     assert_eq!(summary.stopped, None);
-    assert_eq!(w.ids(), vec![IMG.to_string()]);
-    assert_eq!(w.files(), a.files);
+    assert!(w.ids().is_empty() && w.files().is_empty(), "the upload no longer needs its clean copy");
     assert!(!w.s.item(CLIP).unwrap().stamped);
 }
 
 #[test]
-fn an_upload_made_clean_meanwhile_is_not_replaced_twice() {
+fn an_upload_made_clean_meanwhile_is_not_replaced_twice_and_leaves_the_list() {
     let w = World::new(plain_site());
     let a = w.keep(Kind::Image, IMG, &png(1), true);
     let plan = w.plan().unwrap();
@@ -268,6 +376,18 @@ fn an_upload_made_clean_meanwhile_is_not_replaced_twice() {
     let summary = w.run(&plan, &Running::default());
     assert_eq!(summary.not, vec![(label(&a), ALREADY_CLEAN.to_string())]);
     assert!(!w.s.lines().iter().any(|l| l.ends_with("/replace")));
+    assert!(w.ids().is_empty() && w.files().is_empty());
+}
+
+#[test]
+fn an_upload_that_cannot_be_told_keeps_its_entry_and_file() {
+    let w = World::new(site(64, false, |_, _| Put::Store, |req, _, _| req.line.ends_with("/commit").then_some(Answer::Drop)));
+    let a = w.keep(Kind::Image, IMG, &png(1), true);
+    let summary = w.run(&w.plan().unwrap(), &Running::default());
+    assert_eq!(summary.not, vec![(label(&a), NOT_CHECKED.to_string())]);
+    assert_eq!(w.ids(), vec![IMG.to_string()]);
+    assert_eq!(w.files(), a.files);
+    assert_own_words(&summary);
 }
 
 #[test]
@@ -282,6 +402,30 @@ fn no_room_stops_the_run_there_with_a_plain_line() {
     assert_eq!(summary.stopped.as_deref(), Some(NO_ROOM));
     assert_eq!(w.s.lines().iter().filter(|l| l.ends_with("/replace")).count(), 1, "the run stopped at the first");
     assert_eq!(w.ids(), vec![IMG.to_string(), CLIP.to_string()]);
+}
+
+#[test]
+fn each_refusal_of_the_site_is_said_in_this_cards_words() {
+    // A site without the feature stops the run; the others end that upload only.
+    for (code, why, stops) in [("replace_unavailable", UNAVAILABLE, true), ("too_many_replaces", TRY_LATER, false), ("too_large_to_restrict", RESTRICTED, false), ("media_too_large", TOO_LARGE, false)] {
+        let w = World::new(site(64, false, |_, _| Put::Store, move |req, _, _| (req.line == format!("POST /api/v1/media/{IMG}/replace")).then(|| refusal(code))));
+        let a = w.keep(Kind::Image, IMG, &png(1), true);
+        w.keep(Kind::Clip, CLIP, &mp4(1), true);
+        let summary = w.run(&w.plan().unwrap(), &Running::default());
+        assert_own_words(&summary);
+        if stops {
+            assert_eq!((summary.replaced, summary.stopped.as_deref()), (0, Some(why)), "{code}");
+        } else {
+            assert_eq!(summary.not, vec![(label(&a), why.to_string())], "{code}");
+            assert_eq!((summary.replaced, summary.stopped.as_deref()), (1, None), "{code}: the run went on");
+        }
+        assert!(w.ids().contains(&IMG.to_string()), "{code}: the entry stays");
+    }
+    // Too large to restrict at the commit: the same.
+    let w = World::new(site(64, false, |_, _| Put::Store, |req, _, _| req.line.ends_with("/commit").then(|| refusal("too_large_to_restrict"))));
+    let a = w.keep(Kind::Image, IMG, &png(1), true);
+    let summary = w.run(&w.plan().unwrap(), &Running::default());
+    assert_eq!(summary.not, vec![(label(&a), RESTRICTED.to_string())]);
 }
 
 #[test]
@@ -329,11 +473,25 @@ fn a_cancel_gives_up_the_upload_in_flight_and_stops_before_the_next() {
 }
 
 #[test]
-fn a_lost_commit_answer_confirmed_on_the_site_counts_as_replaced() {
+fn a_cancel_that_comes_once_the_last_upload_is_in_says_no_stop() {
+    let running = Arc::new(Running::default());
+    let r = running.clone();
+    let w = World::new(site(64, false, |_, _| Put::Store, move |req, _, _| {
+        if req.line.ends_with("/commit") {
+            r.cancel();
+        }
+        None
+    }));
+    w.keep(Kind::Image, IMG, &png(1), true);
+    let summary = w.run(&w.plan().unwrap(), &running);
+    assert_eq!((summary.replaced, summary.stopped), (1, None), "nothing was left, so nothing says it stopped");
+}
+
+#[test]
+fn a_commit_sent_again_after_a_lost_answer_counts_as_replaced() {
     let w = World::new(plain_site());
     let image = png(1);
     w.keep(Kind::Image, IMG, &image, true);
-    // The commit takes effect and its answer is lost; the one sent again is 404.
     w.s.book.lock().unwrap().lose_commit_answers = 1;
     let summary = w.run(&w.plan().unwrap(), &Running::default());
     assert_eq!(summary.replaced, 1, "{summary:?}");
@@ -343,12 +501,13 @@ fn a_lost_commit_answer_confirmed_on_the_site_counts_as_replaced() {
 }
 
 #[test]
-fn a_refused_token_mid_run_stops_it() {
-    let w = World::new(site(64, false, |_, _| Put::Store, |req, _, _| req.line.ends_with("/replace").then(|| json_answer(401, r#"{"error":"unauthorized"}"#))));
+fn a_refused_token_in_the_middle_of_the_parts_stops_the_run() {
+    let w = World::new(site(64, false, |_, _| Put::Store, |req, _, _| req.line.ends_with("/parts/1").then(|| refusal("unauthorized"))));
     w.keep(Kind::Image, IMG, &png(1), true);
     w.keep(Kind::Clip, CLIP, &mp4(1), true);
     let summary = w.run(&w.plan().unwrap(), &Running::default());
     assert_eq!(summary.stopped.as_deref(), Some(crate::publish::REJECTED_TOKEN));
+    assert!(w.s.lines().contains(&format!("DELETE /api/v1/media/{RID1}")));
     assert_eq!(w.ids().len(), 2);
 }
 
@@ -362,6 +521,54 @@ fn an_entry_taken_off_the_list_meanwhile_is_left_alone() {
     assert_eq!(summary.replaced, 0);
     assert!(!w.s.lines().iter().any(|l| l.starts_with("POST")));
     assert!(w.s.item(IMG).unwrap().stamped);
+}
+
+#[test]
+fn two_runs_at_once_never_replace_the_same_upload_twice() {
+    let (gate, release) = (Arc::new(Mutex::new(false)), Arc::new(std::sync::Condvar::new()));
+    let (g, rel) = (gate.clone(), release.clone());
+    let w = Arc::new(World::new(site(64, false, |_, _| Put::Store, move |req, _, _| {
+        if req.line.ends_with("/parts/0") {
+            let mut open = g.lock().unwrap();
+            while !*open {
+                open = rel.wait(open).unwrap();
+            }
+        }
+        None
+    })));
+    w.keep(Kind::Image, IMG, &png(1), true);
+    let plan = w.plan().unwrap();
+    let (w1, p1) = (w.clone(), plan.clone());
+    let first = std::thread::spawn(move || w1.run(&p1, &Running::default()));
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !w.s.lines().iter().any(|l| l.ends_with("/parts/0")) {
+        assert!(std::time::Instant::now() < until && !first.is_finished(), "the first run never reached its first part");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let second = w.run(&plan, &Running::default());
+    assert_eq!((second.replaced, second.stopped.as_deref()), (0, Some(ALREADY_RUNNING)));
+    *gate.lock().unwrap() = true;
+    release.notify_all();
+    assert_eq!(first.join().unwrap().replaced, 1);
+    assert_eq!(w.s.lines().iter().filter(|l| l.ends_with("/replace")).count(), 1);
+}
+
+#[test]
+fn a_busy_list_after_a_replace_keeps_the_entry_and_the_file_for_the_next_check() {
+    let w = World::new(plain_site());
+    let a = w.keep(Kind::Image, IMG, &png(1), true);
+    let plan = w.plan().unwrap();
+    let held = std::fs::OpenOptions::new().read(true).write(true).open(w.originals().dir().join("originals.lock")).unwrap();
+    held.lock().unwrap();
+    let summary = w.run(&plan, &Running::default());
+    held.unlock().unwrap();
+    assert_eq!(summary.replaced, 1, "it is replaced online all the same");
+    assert_eq!(w.ids(), vec![IMG.to_string()]);
+    assert_eq!(w.files(), a.files);
+    // The next preview finds it clean on the site, and it leaves the list then.
+    let plan = w.plan().unwrap();
+    assert_eq!(reasons(&plan), vec![(IMG, ALREADY_CLEAN)]);
+    assert!(w.ids().is_empty() && w.files().is_empty());
 }
 
 #[test]
@@ -394,6 +601,43 @@ fn a_gif_without_a_kept_preview_sends_its_first_frame() {
     let sent = w.s.item(CLIP).unwrap().preview.expect("a preview");
     let back = image::load_from_memory(&sent).unwrap().to_rgba8();
     assert_eq!(back.get_pixel(5, 5).0, [10, 200, 30, 255]);
+}
+
+/// An old MP4 entry has no kept preview: its first frame is taken with ffmpeg when the app has it,
+/// and it goes without one when not. This runs the path this computer has.
+#[test]
+fn an_old_mp4_without_a_kept_preview_sends_its_first_frame_when_ffmpeg_is_here() {
+    let w = World::new(plain_site());
+    let o = w.originals();
+    let ffmpeg = mythicshot_recording::ffmpeg::find_now().map(|f| f.exe().to_path_buf());
+    let tmp = tempfile::Builder::new().prefix("mythicshot-test-").tempdir().unwrap();
+    // A real MP4 when ffmpeg is here (a red picture), else bytes that are no video at all.
+    let mp4_bytes = match &ffmpeg {
+        Some(exe) => {
+            let out = tmp.path().join("red.mp4");
+            let made = std::process::Command::new(exe).args(["-loglevel", "error", "-f", "lavfi", "-i", "color=c=red:s=64x48:d=1", "-pix_fmt", "yuv420p", "-y"]).arg(&out).output().unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+            std::fs::read(&out).unwrap()
+        }
+        None => mp4(3),
+    };
+    w.s.hold(CLIP, "clip", "video/mp4", b"stamped");
+    let draft = Draft { server: w.server(), workspace_id: Some(WS.into()), kind: Kind::Clip, item_id: CLIP.into(), chapter_id: None, link: None, stored_stamped: true, content_type: Some("video/mp4".into()), width: Some(64), height: Some(48), duration_ms: Some(1000) };
+    o.commit(o.put_bytes("mp4", &mp4_bytes).unwrap(), draft).unwrap();
+    let summary = w.with_place(ffmpeg.as_deref(), |p| {
+        let plan = plan(p).unwrap();
+        run(p, &plan, &Running::default())
+    });
+    assert_eq!(summary.replaced, 1);
+    let sent = w.s.item(CLIP).unwrap().preview;
+    match ffmpeg {
+        Some(_) => {
+            let back = image::load_from_memory(&sent.expect("the first frame went as the preview")).unwrap().to_rgba8();
+            let p = back.get_pixel(back.width() / 2, back.height() / 2).0;
+            assert!(p[0] > 200 && p[1] < 60 && p[2] < 60, "red: {p:?}");
+        }
+        None => assert_eq!(sent, None, "without ffmpeg it goes without a preview"),
+    }
 }
 
 // ---- What a success may delete ----
@@ -429,6 +673,30 @@ fn finishing_an_image_deletes_only_its_own_named_file() {
     assert!(w.ids().is_empty());
 }
 
+#[test]
+fn finishing_while_the_list_is_busy_fails_and_changes_nothing() {
+    let w = World::new(plain_site());
+    let a = w.keep(Kind::Image, IMG, &png(1), false);
+    let held = std::fs::OpenOptions::new().read(true).write(true).open(w.originals().dir().join("originals.lock")).unwrap();
+    held.lock().unwrap();
+    assert!(w.originals().finish_replaced(&a.id).is_err());
+    held.unlock().unwrap();
+    assert_eq!(w.ids(), vec![IMG.to_string()]);
+    assert_eq!(w.files(), a.files);
+}
+
+#[test]
+fn dropping_a_missing_original_keeps_no_file_and_touches_no_other() {
+    let w = World::new(plain_site());
+    let a = w.keep(Kind::Image, IMG, &png(1), false);
+    let b = w.keep(Kind::Image, CLIP, &png(2), false);
+    w.originals().drop_entry(&a.id, false).unwrap();
+    assert_eq!(w.ids(), vec![CLIP.to_string()]);
+    let mut files = [a.files.clone(), b.files.clone()].concat();
+    files.sort();
+    assert_eq!(w.files(), files, "without its files: only the entry goes");
+}
+
 // ---- The nudge ----
 
 #[test]
@@ -442,21 +710,19 @@ fn the_nudge_is_given_once_per_workspace() {
     assert!(!o.nudge_once(&w.s.base(), &stamped), "still on a trial");
     assert!(o.nudge_once(&w.s.base(), &unstamped));
     assert!(!o.nudge_once(&w.s.base(), &unstamped), "once");
-    // Another workspace on the same site has its own once.
-    let other = crate::publish::Workspace { id: Some("ws_ffffffffffffffffffffffff".into()), ..unstamped.clone() };
-    w.keep_in(Kind::Image, CLIP, &png(2), true, Some("ws_ffffffffffffffffffffffff"), &w.server());
+    let other = crate::publish::Workspace { id: Some(OTHER_WS.into()), ..unstamped.clone() };
+    w.keep_in(Kind::Image, CLIP, &png(2), true, Some(OTHER_WS), &w.server());
     assert!(o.nudge_once(&w.s.base(), &other));
-    // The list still reads, and is still the list.
     assert_eq!(w.ids().len(), 2);
 }
 
 #[test]
-fn the_labels_say_what_and_when() {
+fn the_labels_say_what_and_when_and_the_tour_line_counts() {
     let mut e = Entry { id: "o-1".into(), server: "https://x".into(), workspace_id: None, kind: Kind::Image, item_id: IMG.into(), chapter_id: None, link: None, files: vec![], project: None, bytes: 1, created_at_ms: 1_795_000_000_000, stored_stamped: true, content_type: None, width: None, height: None, duration_ms: None };
     assert!(label(&e).starts_with("Image of "), "{}", label(&e));
     e.kind = Kind::Clip;
     assert!(label(&e).starts_with("Clip of "));
-    e.kind = Kind::Tour;
-    assert!(label(&e).starts_with("Tour chapter of "));
     assert!(!label(&e).contains(':'), "a label is a name, never a time of day: {}", label(&e));
+    assert_eq!(tours_line(1), "1 tour stays stamped here. Tours are updated one at a time: on the Tours page, choose Edit on the tour, then Update tour.");
+    assert_eq!(tours_line(3), "3 tours stay stamped here. Tours are updated one at a time: on the Tours page, choose Edit on the tour, then Update tour.");
 }

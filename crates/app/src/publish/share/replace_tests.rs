@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::publish::direct_testkit::Put;
-use crate::publish::replace_testkit::{Book, GONE, Site, plain_site, site};
+use crate::publish::replace_testkit::{Book, GONE, Site, plain_site, refusal, site};
 use crate::publish::standin::{Answer, Seen, json_answer, retry_answer};
 use crate::publish::tests::TOKEN;
 
@@ -256,22 +256,37 @@ fn a_cancel_mid_way_gives_the_replace_up_and_leaves_the_item_stamped() {
 // ---- A lost commit answer ----
 
 #[test]
-fn a_lost_commit_answer_whose_swap_happened_is_confirmed_from_the_items_details() {
-    // The first commit swaps the files but its answer never arrives; the second is 404, as the
-    // replace is gone with its commit.
+fn a_commit_sent_again_after_a_lost_answer_gets_the_items_answer() {
+    // The first commit swaps the files but its answer never arrives; the one sent again answers
+    // the item, as this replace is the last one swapped into it.
     let s = plain_site();
     s.hold(ITEM, "image", "image/png", b"stamped");
     s.book.lock().unwrap().lose_commit_answers = 1;
     let item = image(150);
-    let r = run(&s, &item, yes);
-    let done = r.result.expect("confirmed");
+    let done = run(&s, &item, yes).result.expect("replaced");
     assert_eq!(done.link.as_deref(), Some(s.item(ITEM).unwrap().link.as_str()));
     let lines = s.lines();
     let commit = format!("POST /api/v1/media/{RID}/commit");
     assert_eq!(lines.iter().filter(|l| **l == commit).count(), 2, "{lines:?}");
-    assert_eq!(lines.last(), Some(&format!("GET /api/v1/media/{ITEM}")), "{lines:?}");
+    assert_eq!(lines.last(), Some(&commit), "no confirming read is needed: {lines:?}");
     assert!(!lines.iter().any(|l| l.starts_with("DELETE")), "{lines:?}");
     assert_eq!(s.item(ITEM).unwrap().file, item.data);
+}
+
+#[test]
+fn a_lost_commit_overtaken_by_another_replace_is_confirmed_from_the_items_details() {
+    // Swapped in, answer lost, then another replace swapped in before the commit was sent again: 404.
+    let s = site(64, false, |_, _| Put::Store, |req, same, book| {
+        if req.line == format!("POST /api/v1/media/{RID}/commit") && same == 1 {
+            book.lock().unwrap().items.get_mut(ITEM).unwrap().last_replace = Some("med_ffffffffffffffffffffffff".into());
+        }
+        None
+    });
+    s.hold(ITEM, "image", "image/png", b"stamped");
+    s.book.lock().unwrap().lose_commit_answers = 1;
+    let item = image(150);
+    run(&s, &item, yes).result.expect("confirmed: the item is online, unmarked, with this file's size and type");
+    assert_eq!(s.lines().last(), Some(&format!("GET /api/v1/media/{ITEM}")));
 }
 
 #[test]
@@ -288,21 +303,31 @@ fn a_lost_commit_answer_with_the_item_gone_is_gone() {
 }
 
 #[test]
-fn a_lost_commit_answer_with_the_item_still_stamped_is_not_a_success() {
+fn a_lost_commit_answer_with_the_item_still_stamped_cannot_be_told() {
     let s = site(64, false, |_, _| Put::Store, |req, _, _| (req.line == format!("POST /api/v1/media/{RID}/commit")).then_some(Answer::Drop));
     s.hold(ITEM, "image", "image/png", b"stamped");
     let r = run(&s, &image(150), yes);
-    assert!(matches!(r.result, Err(ReplaceError::Failed(_))), "{:?}", r.result);
+    assert_eq!(r.result.unwrap_err(), ReplaceError::Unconfirmed);
     assert!(s.item(ITEM).unwrap().stamped);
 }
 
 #[test]
-fn a_commit_answered_404_with_the_item_still_there_and_stamped_is_a_failure_and_not_gone() {
-    let s = site(64, false, |_, _| Put::Store, |req, _, _| (req.line == format!("POST /api/v1/media/{RID}/commit")).then(|| json_answer(404, GONE)));
-    s.hold(ITEM, "image", "image/png", b"stamped");
-    let r = run(&s, &image(150), yes);
-    assert!(matches!(r.result, Err(ReplaceError::Failed(_))), "{:?}", r.result);
-    assert!(s.lines().contains(&format!("GET /api/v1/media/{ITEM}")));
+fn a_404_of_a_part_or_the_commit_is_gone_only_when_the_items_own_read_says_so() {
+    for what in ["/parts/1", "/commit"] {
+        let s = site(64, false, |_, _| Put::Store, move |req, _, _| req.line.ends_with(what).then(|| json_answer(404, GONE)));
+        s.hold(ITEM, "image", "image/png", b"stamped");
+        assert_eq!(run(&s, &image(150), yes).result.unwrap_err(), ReplaceError::Unconfirmed, "{what}: the item is still there");
+        assert!(s.lines().contains(&format!("GET /api/v1/media/{ITEM}")), "{what}");
+        let s = site(64, false, |_, _| Put::Store, move |req, _, book| {
+            if req.line.ends_with(what) {
+                book.lock().unwrap().items.clear();
+                return Some(json_answer(404, GONE));
+            }
+            None
+        });
+        s.hold(ITEM, "image", "image/png", b"stamped");
+        assert_eq!(run(&s, &image(150), yes).result.unwrap_err(), ReplaceError::Gone, "{what}: the item's own read says gone");
+    }
 }
 
 #[test]
@@ -314,28 +339,40 @@ fn a_commit_answer_about_another_item_is_not_understood() {
     assert!(matches!(run(&s, &image(150), yes).result, Err(ReplaceError::Failed(_))));
 }
 
-// ---- A tour chapter as it is now ----
+// ---- The site's refusals ----
 
 #[test]
-fn the_chapter_now_says_gone_stamped_or_clean() {
-    use crate::publish::{ChapterNow, chapter_now};
-    const TOUR: &str = "tour_aaaaaaaaaaaaaaaaaaaaaaaa";
-    const CH: &str = "ch_0123456789abcdef01234567";
-    let s = plain_site();
-    assert_eq!(chapter_now(&s.base(), TOKEN, TOUR, CH).unwrap(), ChapterNow::Gone, "no such tour");
-    s.hold_chapter(TOUR, "ch_ffffffffffffffffffffffff");
-    assert_eq!(chapter_now(&s.base(), TOKEN, TOUR, CH).unwrap(), ChapterNow::Gone, "no such chapter");
-    s.hold_chapter(TOUR, CH);
-    assert_eq!(chapter_now(&s.base(), TOKEN, TOUR, CH).unwrap(), ChapterNow::Here { stamped: true });
-    s.book.lock().unwrap().chapters.get_mut(&(TOUR.to_string(), CH.to_string())).unwrap().stamped = false;
-    assert_eq!(chapter_now(&s.base(), TOKEN, TOUR, CH).unwrap(), ChapterNow::Here { stamped: false });
-    assert_eq!(chapter_now(&s.base(), TOKEN, "tour_../x", CH).unwrap(), ChapterNow::Gone);
-    assert!(s.lines().iter().all(|l| l == &format!("GET /api/v1/tours/{TOUR}/chapters")), "{:?}", s.lines());
-    // A site without the route cannot say.
-    let old = site(64, false, |_, _| Put::Store, |_, _, _| Some(json_answer(404, r#"{"error":"not_found"}"#)));
-    assert!(chapter_now(&old.base(), TOKEN, TOUR, CH).is_err());
+fn each_refusal_of_the_create_is_told_apart() {
+    for (code, want) in [
+        ("replace_unavailable", ReplaceError::Unavailable),
+        ("too_many_replaces", ReplaceError::TooManyOpen),
+        ("too_large_to_restrict", ReplaceError::TooLargeToRestrict),
+        ("media_too_large", ReplaceError::TooLarge),
+        ("unauthorized", ReplaceError::SignedOut),
+    ] {
+        let s = site(64, false, |_, _| Put::Store, move |req, _, _| req.line.ends_with("/replace").then(|| refusal(code)));
+        s.hold(ITEM, "image", "image/png", b"stamped");
+        assert_eq!(run(&s, &image(150), yes).result.unwrap_err(), want, "{code}");
+        assert_eq!(s.lines().len(), 1, "{code}: nothing else sent");
+    }
 }
 
+#[test]
+fn too_large_to_restrict_at_the_commit_gives_the_replace_up() {
+    let s = site(64, false, |_, _| Put::Store, |req, _, _| req.line.ends_with("/commit").then(|| refusal("too_large_to_restrict")));
+    s.hold(ITEM, "image", "image/png", b"stamped");
+    assert_eq!(run(&s, &image(150), yes).result.unwrap_err(), ReplaceError::TooLargeToRestrict);
+    assert_eq!(s.lines().last(), Some(&format!("DELETE /api/v1/media/{RID}")));
+}
+
+#[test]
+fn a_refused_token_in_the_middle_of_the_parts_stops_and_gives_the_replace_up() {
+    let s = site(64, false, |_, _| Put::Store, |req, _, _| req.line.ends_with("/parts/1").then(|| refusal("unauthorized")));
+    s.hold(ITEM, "image", "image/png", b"stamped");
+    assert_eq!(run(&s, &image(150), yes).result.unwrap_err(), ReplaceError::SignedOut);
+    assert_eq!(s.lines().last(), Some(&format!("DELETE /api/v1/media/{RID}")));
+    assert!(s.item(ITEM).unwrap().stamped);
+}
 // ---- The item as it is now ----
 
 #[test]
