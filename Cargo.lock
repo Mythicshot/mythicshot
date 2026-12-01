@@ -3031,6 +3031,7 @@ dependencies = [
  "epaint_default_fonts",
  "image",
  "serde",
+ "serde_json",
  "tiny-skia 0.12.0",
 ]
 
