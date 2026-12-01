@@ -75,6 +75,14 @@ fn worst(a: &RgbaImage, b: &RgbaImage) -> i32 {
     a.pixels().zip(b.pixels()).map(|(p, q)| (0..4).map(|c| (p.0[c] as i32 - q.0[c] as i32).abs()).max().unwrap()).max().unwrap_or(0)
 }
 
+/// Whether the goldens are to be written: only with `MYTHICSHOT_BLESS` set to exactly `1`, and
+/// never on a CI machine (`CI` set), where a golden must only ever be compared.
+fn blessing() -> bool {
+    let asked = std::env::var("MYTHICSHOT_BLESS").is_ok_and(|v| v == "1");
+    assert!(!(asked && std::env::var_os("CI").is_some()), "MYTHICSHOT_BLESS is refused where CI is set");
+    asked
+}
+
 fn check_golden(name: &str, clean: &RgbaImage) {
     let out = stamped(clean).unwrap();
     let l = stamp_layout(clean.width(), clean.height()).unwrap();
@@ -90,11 +98,10 @@ fn check_golden(name: &str, clean: &RgbaImage) {
         out.save(PathBuf::from(dir).join(format!("{name}.png"))).unwrap();
     }
     let path = golden_dir().join(format!("{name}.png"));
-    if std::env::var_os("MYTHICSHOT_BLESS").is_some() {
+    if blessing() {
         std::fs::create_dir_all(golden_dir()).unwrap();
         crop.save(&path).unwrap();
-        eprintln!("wrote {}", path.display());
-        return;
+        panic!("{name}: blessed {}, rerun without MYTHICSHOT_BLESS", path.display());
     }
     assert!(path.exists(), "{name}: no golden picture at {}; run with MYTHICSHOT_BLESS=1 and review it", path.display());
     let want = image::open(&path).unwrap().to_rgba8();
@@ -138,20 +145,33 @@ fn golden_tiny() {
     check_golden("tiny_96x64", &dark(96, 64));
 }
 
+#[test]
+fn golden_8k() {
+    check_golden("light_7680x4320", &light(7680, 4320));
+}
+
+#[test]
+fn golden_full_page() {
+    check_golden("page_1920x20000", &light(1920, 20000));
+}
+
 /// The site's rule written out again from its stylesheet (src/stamp.ts, STAMP_CSS), independently
-/// of the module: the picture as the page shows it in a 1280 x 720 stage, the chip's height
-/// clamp(16px, 14px + 0.78cqw, 24px), the inset 0.42 of it, the name dropped under 375 px.
+/// of the module: the picture as the page shows it in a 1280 x 720 stage (by its width alone when
+/// it is more than three times as tall as wide), the chip's height clamp(16px, 14px + 0.78cqw,
+/// 24px) carried back to picture pixels with no cap, the inset 0.42 of it, the name dropped under
+/// 375 px.
 fn site_rule(w: u32, h: u32) -> (f64, f64, bool) {
-    let s = 1f64.min(1280.0 / w as f64).min(720.0 / h as f64);
+    let by_width = 1f64.min(1280.0 / w as f64);
+    let s = if h as f64 > 3.0 * w as f64 { by_width } else { by_width.min(720.0 / h as f64) };
     let shown = w as f64 * s;
     let chip_css = (14.0 + 0.0078 * shown).clamp(16.0, 24.0);
-    let chip = (chip_css / s).min(72.0);
+    let chip = chip_css / s;
     (chip, chip * 0.42, shown > 375.0)
 }
 
 #[test]
 fn placement_follows_the_site_rule() {
-    for &(w, h) in &[(480, 270), (640, 480), (800, 600), (1280, 720), (1366, 768), (1920, 1080), (2560, 1440), (3840, 2160), (1080, 2340), (1001, 777), (5120, 1440)] {
+    for &(w, h) in &[(480, 270), (640, 480), (800, 600), (1280, 720), (1366, 768), (1920, 1080), (2560, 1440), (3840, 2160), (7680, 4320), (1080, 2340), (1920, 20000), (1001, 777), (5120, 1440)] {
         let l = stamp_layout(w, h).unwrap();
         let (chip, inset, word) = site_rule(w, h);
         assert!((l.height as f64 - chip).abs() <= 1.0, "{w}x{h}: chip {} tall, the site's rule gives {chip:.2}", l.height);
@@ -178,9 +198,48 @@ fn numbers_for_the_common_sizes() {
     assert_eq!((l.height, l.inset, l.wordmark), (24, 10, true));
     let l = stamp_layout(3840, 2160).unwrap();
     assert_eq!((l.height, l.inset, l.wordmark), (72, 30, true));
-    // Larger than 4K: capped at the 4K size.
+    // Larger than 4K: no cap, the same share of the picture.
     let l = stamp_layout(7680, 4320).unwrap();
-    assert_eq!(l.height, 72);
+    assert_eq!((l.height, l.wordmark), (144, true));
+    // Upscaling a picture never shrinks its stamp relative to it.
+    let l = stamp_layout(15360, 8640).unwrap();
+    assert_eq!(l.height, 288);
+    // A long full-page capture is sized by its width: the stamp of its 1920-wide screen, with the name.
+    let l = stamp_layout(1920, 20000).unwrap();
+    assert_eq!((l.height, l.inset, l.wordmark), (36, 15, true));
+}
+
+#[test]
+fn the_chip_depends_only_on_its_height_and_the_name() {
+    // Two pictures whose chips come out the same height and both with the name: the same chip.
+    let a = PreparedStamp::new(1920, 1080).unwrap();
+    let b = PreparedStamp::new(1920, 20000).unwrap();
+    assert_eq!((a.layout().height, a.layout().width, a.layout().wordmark), (b.layout().height, b.layout().width, b.layout().wordmark));
+    let pa = a.apply(&RgbaImage::from_pixel(1920, 1080, Rgba([0, 0, 0, 0]))).unwrap();
+    let pb = b.apply(&RgbaImage::from_pixel(1920, 20000, Rgba([0, 0, 0, 0]))).unwrap();
+    let (la, lb) = (a.layout(), b.layout());
+    let ca = image::imageops::crop_imm(&pa, la.x, la.y, la.width, la.height).to_image();
+    let cb = image::imageops::crop_imm(&pb, lb.x, lb.y, lb.width, lb.height).to_image();
+    assert_eq!(ca.as_raw(), cb.as_raw());
+}
+
+#[test]
+fn wrong_buffers_and_impossible_sizes_are_refused() {
+    let prepared = PreparedStamp::new(640, 480).unwrap();
+    let len = 640 * 480 * 4;
+    for wrong in [len - 1, len + 1, len + 4, 0] {
+        let mut buf = vec![7u8; wrong];
+        assert_eq!(prepared.apply_to_rgba(&mut buf, 640, 480), Err(NotStamped::BufferLength { expected: Some(len), got: wrong }));
+        assert!(buf.iter().all(|b| *b == 7), "a refused buffer is left as it was");
+    }
+    // Sizes whose buffer cannot even be counted.
+    assert_eq!(PreparedStamp::new(1 << 31, 1 << 31).err(), Some(NotStamped::TooLarge { width: 1 << 31, height: 1 << 31 }));
+    assert_eq!(PreparedStamp::new(u32::MAX, u32::MAX).err(), Some(NotStamped::TooLarge { width: u32::MAX, height: u32::MAX }));
+    // One pixel wide or tall: never stamped, whatever the other side.
+    for n in [1, 2, 100, 5000, 100_000] {
+        assert!(matches!(stamp_layout(1, n), Err(NotStamped::TooSmall { .. })), "1x{n}");
+        assert!(matches!(stamp_layout(n, 1), Err(NotStamped::TooSmall { .. })), "{n}x1");
+    }
 }
 
 #[test]
@@ -272,7 +331,7 @@ fn a_prepared_stamp_refuses_another_size() {
     assert_eq!(prepared.apply_in_place(&mut other), Err(NotStamped::WrongSize { prepared: (1920, 1080), picture: (1280, 720) }));
     assert_eq!(other, copy);
     let mut short = vec![0u8; 10];
-    assert!(matches!(prepared.apply_to_rgba(&mut short, 1920, 1080), Err(NotStamped::WrongSize { .. })));
+    assert!(matches!(prepared.apply_to_rgba(&mut short, 1920, 1080), Err(NotStamped::BufferLength { .. })));
 }
 
 #[test]
@@ -339,12 +398,12 @@ fn artwork_uses_the_brand_colours() {
     assert_eq!(stamp::WORDMARK_RGB, token("gold", "dark"));
     let word = image::load_from_memory(stamp::WORDMARK_PNG).unwrap().to_rgba8();
     assert_eq!(word.dimensions(), (459, 72));
+    // Every pixel, the fully transparent ones included, carries the gold: so scaling the picture
+    // down never pulls another colour in at the letters' edges.
     let mut drawn = 0;
     for p in word.pixels() {
-        if p.0[3] > 0 {
-            drawn += 1;
-            assert_eq!([p.0[0], p.0[1], p.0[2]], stamp::WORDMARK_RGB);
-        }
+        drawn += usize::from(p.0[3] > 0);
+        assert_eq!([p.0[0], p.0[1], p.0[2]], stamp::WORDMARK_RGB);
     }
     assert!(drawn > 1000);
     // And in a drawn stamp: inside a face and inside the lens, the exact brand colours.
@@ -358,6 +417,15 @@ fn artwork_uses_the_brand_colours() {
     assert_eq!([face[0], face[1], face[2]], token("primary", "light"));
     let lens = at(50.0, 35.0);
     assert_eq!([lens[0], lens[1], lens[2]], token("gold", "dark"));
+}
+
+/// The built-in wordmark is the site's own file, byte for byte (its wordmark-dark.png, made by its
+/// scripts/build-wordmark.py). A new wordmark changes this on purpose, together with the site's.
+#[test]
+fn the_wordmark_is_the_sites_file() {
+    use sha2::Digest;
+    let hex: String = sha2::Sha256::digest(stamp::WORDMARK_PNG).iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(hex, "9711b7ce8cb0536685662e457d162077c8ca562ad958cbf0dc5e8dab7051b822");
 }
 
 #[test]

@@ -99,8 +99,13 @@ pub mod rule {
 pub enum NotStamped {
     /// The picture is too small for a readable stamp (under [`rule::MIN_HEIGHT_PX`]).
     TooSmall { width: u32, height: u32 },
-    /// A prepared stamp was given a picture of another size (or a buffer of the wrong length).
+    /// A prepared stamp was given a picture of another size.
     WrongSize { prepared: (u32, u32), picture: (u32, u32) },
+    /// A raw buffer is not `width * height * 4` bytes long; `expected` is None when that length
+    /// cannot even be counted.
+    BufferLength { expected: Option<usize>, got: usize },
+    /// A picture so large that its pixels cannot be counted in memory.
+    TooLarge { width: u32, height: u32 },
 }
 
 impl std::fmt::Display for NotStamped {
@@ -108,6 +113,9 @@ impl std::fmt::Display for NotStamped {
         match self {
             NotStamped::TooSmall { width, height } => write!(f, "a {width} x {height} picture is too small for the stamp"),
             NotStamped::WrongSize { prepared, picture } => write!(f, "the stamp was prepared for {} x {}, the picture is {} x {}", prepared.0, prepared.1, picture.0, picture.1),
+            NotStamped::BufferLength { expected: Some(n), got } => write!(f, "the picture's buffer is {got} bytes, not {n}"),
+            NotStamped::BufferLength { expected: None, got } => write!(f, "the picture's buffer is {got} bytes, and its size cannot be counted"),
+            NotStamped::TooLarge { width, height } => write!(f, "a {width} x {height} picture is too large to stamp"),
         }
     }
 }
