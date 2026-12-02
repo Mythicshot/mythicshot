@@ -415,6 +415,12 @@ impl Candidate {
         Candidate { server: server.to_string(), account: None, workspace: workspace.to_string(), identity, token: Secret::new(token.to_string()) }
     }
 
+    /// The fingerprint of its token (never the token): what a form that saved it checks before
+    /// it takes the profile away again.
+    pub fn fingerprint(&self) -> String {
+        publish::token_fingerprint(self.token.expose())
+    }
+
     /// The name this sign-in is offered under.
     pub fn default_name(&self) -> String {
         default_name(&self.workspace, &self.server)

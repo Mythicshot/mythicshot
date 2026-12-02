@@ -36,6 +36,8 @@ pub enum Done {
     Saved(String),
     /// The new profile's name was changed.
     Renamed,
+    /// Cancel found the profile was no longer the one this form saved: nothing was changed.
+    Untouched,
     /// The profile with this id was signed in again.
     Renewed(String),
     /// The sign-in was for another account than the profile's: nothing was stored.
@@ -569,6 +571,11 @@ pub struct AddFlow {
     previous: Option<String>,
     /// The name the sign-in was saved under.
     saved_name: String,
+    /// The token fingerprint of the sign-in being saved, until the save answers.
+    saving: Option<String>,
+    /// The profile this form itself saved in this run, and its token's fingerprint: the only
+    /// profile its Cancel may take away, and the only token it may end at the site.
+    created: Option<(String, String)>,
     shelf: Arc<dyn Shelf>,
     open: Opener,
     clock: Arc<dyn Clock + Send + Sync>,
@@ -582,7 +589,7 @@ impl Drop for AddFlow {
 
 impl AddFlow {
     pub fn new(purpose: Purpose, address: String, shelf: Arc<dyn Shelf>, open: Opener, clock: Arc<dyn Clock + Send + Sync>) -> AddFlow {
-        AddFlow { purpose, place: Place::of(&address), cloud: profiles::CLOUD_SERVER.to_string(), address, step: Step::Address, sign_in: None, slot: Arc::default(), working: false, done: Arc::default(), error: None, pasting: false, paste: String::new(), pasted: Arc::default(), checking_paste: false, endings: Endings::default(), signed_in: false, connected: None, previous: None, saved_name: String::new(), shelf, open, clock }
+        AddFlow { purpose, place: Place::of(&address), cloud: profiles::CLOUD_SERVER.to_string(), address, step: Step::Address, sign_in: None, slot: Arc::default(), working: false, done: Arc::default(), error: None, pasting: false, paste: String::new(), pasted: Arc::default(), checking_paste: false, endings: Endings::default(), signed_in: false, connected: None, previous: None, saved_name: String::new(), saving: None, created: None, shelf, open, clock }
     }
 
     /// The form for the app's own profiles, the real browser and the real clock.
@@ -686,6 +693,7 @@ impl AddFlow {
     /// a thread of its own; `previous` is the profile active until then.
     fn save_at_once(&mut self, candidate: Candidate, previous: Option<String>) {
         self.previous = previous;
+        self.saving = Some(candidate.fingerprint());
         self.connected = Some((candidate.account.clone(), candidate.workspace.clone()));
         self.step = Step::Saving;
         self.working = true;
@@ -836,13 +844,31 @@ impl AddFlow {
         publish_ui::wipe(&mut self.paste);
         self.sign_in = None;
         if let Step::Saved { id, .. } = &self.step {
-            let (id, previous, signed_in) = (id.clone(), self.previous.clone(), self.signed_in);
+            // Only the profile this form saved in this run, while it still holds the token this
+            // form saved: anything else is left exactly as it is.
+            let Some((created, fingerprint)) = self.created.clone().filter(|(c, _)| c == id) else {
+                self.step = Step::Finished;
+                return;
+            };
+            let (id, previous, signed_in) = (created, self.previous.clone(), self.signed_in);
             self.working = true;
             spawn_change(
                 &self.shelf,
                 &self.done,
                 &self.endings,
-                Box::new(move |book, store| match profiles::remove(book, store, &id) {
+                Box::new(move |book, store| {
+                    let holds = match publish::load_token_at(store, &publish::profile_key(&id)) {
+                        Ok(Some(mut token)) => {
+                            let same = publish::token_fingerprint(&token) == fingerprint;
+                            publish_ui::wipe(&mut token);
+                            same
+                        }
+                        _ => false,
+                    };
+                    if !holds || book.get(&id).is_none() {
+                        return Done::Untouched;
+                    }
+                    match profiles::remove(book, store, &id) {
                     Ok(ending) => {
                         if let Some(previous) = previous.as_deref() {
                             book.switch(previous);
@@ -854,6 +880,7 @@ impl AddFlow {
                         }
                     }
                     Err(e) => Done::Failed(e),
+                    }
                 }),
             );
             return;
@@ -906,11 +933,12 @@ impl AddFlow {
         }
         match done {
             Done::Saved(id) => {
+                self.created = self.saving.take().map(|fingerprint| (id.clone(), fingerprint));
                 let name = self.shelf.book().get(&id).map(|p| p.name.clone()).unwrap_or_default();
                 self.saved_name = name.clone();
                 self.step = Step::Saved { id, name };
             }
-            Done::Renamed | Done::Removed | Done::ThenEnd { .. } => self.step = Step::Finished,
+            Done::Renamed | Done::Removed | Done::Untouched | Done::ThenEnd { .. } => self.step = Step::Finished,
             Done::Renewed(id) => {
                 self.shelf.switch(&id);
                 self.step = Step::Finished;
