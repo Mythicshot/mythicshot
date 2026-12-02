@@ -125,6 +125,12 @@ pub struct Settings {
     /// for a file without the key. Off: those keys do nothing in Mythicshot and reach the field
     /// being typed in, as any other key.
     pub zoom_with_keys: bool,
+    /// The first-run tour was finished or skipped: it never starts by itself again (Help › Show
+    /// me around still starts it). False for a file without the key.
+    pub onboarding_seen: bool,
+    /// No settings file was there when the app started: a first start (never written).
+    #[serde(skip)]
+    pub first_start: bool,
     /// What went wrong reading the settings file at start-up, if anything. Never written to the file.
     #[serde(skip)]
     pub load_problem: Option<LoadProblem>,
@@ -429,6 +435,8 @@ impl Default for Settings {
             legacy_profile: None,
             check_for_updates: true,
             zoom_with_keys: true,
+            onboarding_seen: false,
+            first_start: false,
             load_problem: None,
             open_editor: None,
             save_to_file: None,
@@ -567,6 +575,12 @@ impl Settings {
             .map(|d| d.config_dir().to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."))
             .join("settings.toml")
+    }
+
+    /// [`Settings::load`] from `path`, for a test.
+    #[cfg(test)]
+    pub fn load_with_for_test(path: &std::path::Path) -> Self {
+        Self::load_with(path, |p| std::fs::read(p), |_, _| Err(std::io::Error::other("no backup in tests")))
     }
 
     pub fn load() -> Self {
@@ -781,6 +795,8 @@ impl Settings {
             active_profile: _,
             profiles_migrated: _,
             legacy_profile: _,
+            onboarding_seen: _,
+            first_start: _,
             load_problem: _,
             open_editor: _,
             save_to_file: _,

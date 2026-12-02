@@ -257,11 +257,13 @@ pub struct Shared {
     place_at: Option<(i32, i32)>,
     /// Where the open window's normal size is read from; tests give their own.
     normal_size: Box<dyn opening::NormalSize>,
+    /// The first-run tour, drawn over the window while it runs.
+    pub tour: crate::onboarding::Tour,
 }
 
 impl Shared {
     pub fn new(prefs: settings_ui::Shared) -> Self {
-        Self { nav: Nav::default(), prefs, home: HomeState::default(), tours: ToursState::default(), workspace: WorkspaceState::default(), profiles: crate::profiles_ui::Panel::default(), capture: None, edit_project: None, open_image: None, drop: DropState::default(), busy: false, app_requests: Vec::new(), update: crate::update_ui::Updater::default(), title_dark: false, opening: None, size_memory: opening::SizeMemory::default(), size_to_save: None, monitors: crate::platform::monitor_work_areas, place_at: None, normal_size: Box::new(opening::WindowsNormalSize::default()) }
+        Self { nav: Nav::default(), prefs, home: HomeState::default(), tours: ToursState::default(), workspace: WorkspaceState::default(), profiles: crate::profiles_ui::Panel::default(), capture: None, edit_project: None, open_image: None, drop: DropState::default(), busy: false, app_requests: Vec::new(), update: crate::update_ui::Updater::default(), title_dark: false, opening: None, size_memory: opening::SizeMemory::default(), size_to_save: None, monitors: crate::platform::monitor_work_areas, place_at: None, normal_size: Box::new(opening::WindowsNormalSize::default()), tour: crate::onboarding::Tour::default() }
     }
 
     /// Keep what a page asked of the window or the app in this frame. A frame that asks for
@@ -753,6 +755,7 @@ pub(crate) mod tests {
     use crate::settings::Settings;
 
     mod check_for_updates;
+    mod onboarding;
     mod remember;
     mod roomy;
 

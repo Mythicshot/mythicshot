@@ -23,6 +23,7 @@ mod input;
 mod live_draw;
 mod main_window;
 mod menu_bar;
+mod onboarding;
 mod open_image;
 mod originals;
 mod overlay;
@@ -1282,6 +1283,7 @@ impl App {
                     self.window_request = Some(main_window::Request::Page(main_window::Page::Preferences));
                 }
             }
+            AppRequest::ShowMeAround => {}
             AppRequest::LogFolder => {
                 // `crash.log` and `capture.log` are beside the settings file.
                 if let Some(dir) = Settings::path().parent() {

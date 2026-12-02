@@ -354,6 +354,12 @@ pub struct Editor {
     /// A page the status message offers to open in the browser ("Open site"); cleared by the next message.
     pub(crate) status_open: Option<PathBuf>,
     pub closed: bool,
+    /// The first-run tour's side trip into this editor, while it shows.
+    pub tour_side: Option<crate::onboarding::SideTrip>,
+    /// "Back to the tour" was pressed: the app takes the tour on with step 2.
+    tour_back: bool,
+    /// Skip was pressed on a side-trip card: the app ends the tour.
+    tour_skip: bool,
     pub(crate) confirm_close: bool,
     /// Where the canvas was right-clicked, for the menu's Paste here.
     menu_at: Option<Pt>,
@@ -513,6 +519,9 @@ impl Editor {
             status_more: None,
             status_open: None,
             closed: false,
+            tour_side: None,
+            tour_back: false,
+            tour_skip: false,
             confirm_close: false,
             held: None,
             menu_at: None,
@@ -2664,6 +2673,18 @@ struct CanvasGeom {
 pub(crate) const EDITOR_MIN_SIZE: [f32; 2] = [760.0, 480.0];
 
 /// One editor window and its viewport.
+impl Editor {
+    /// Whether "Back to the tour" was pressed since the last call.
+    pub fn take_tour_back(&mut self) -> bool {
+        std::mem::take(&mut self.tour_back)
+    }
+
+    /// Whether Skip was pressed on a side-trip card since the last call.
+    pub fn take_tour_skip(&mut self) -> bool {
+        std::mem::take(&mut self.tour_skip)
+    }
+}
+
 pub struct EditorWindow {
     pub id: egui::ViewportId,
     pub editor: Arc<Mutex<Editor>>,
@@ -5031,5 +5052,66 @@ pub(crate) mod tests {
             let cropped = crate::snapshot::Shot { image: crop, uncovered: shot.uncovered, uncovered_at: shot.uncovered_at };
             assert_eq!(crate::snapshot::save(&cropped, &format!("editor-rail-picture-{ppp}x")), 0);
         }
+    }
+
+    // ---- The first-run tour's side trip into the editor ----
+
+    fn facts() -> crate::onboarding::EditorFacts {
+        crate::onboarding::EditorFacts { arrow: ("Arrow".into(), "A".into()), text: ("Text".into(), "T".into()), hide: ("Obfuscate".into(), "B".into()), save_key: "Ctrl+S".into(), folder: "Pictures".into() }
+    }
+
+    fn tour_frame(ed: &mut Editor, ctx: &egui::Context, events: Vec<egui::Event>) {
+        dialog_checks::frame(ed, ctx, events);
+    }
+
+    fn key(k: egui::Key) -> Vec<egui::Event> {
+        vec![egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]
+    }
+
+    #[test]
+    fn the_editor_cards_point_at_the_real_tools_save_and_send_to() {
+        use crate::onboarding::{Path, SideTrip, Target};
+        let ctx = crate::theme::test_context();
+        let mut ed = editor(EditorPrefs::default());
+        ed.tour_side = Some(SideTrip::new(Path::Cloud, 7, &facts()));
+        tour_frame(&mut ed, &ctx, vec![]);
+        tour_frame(&mut ed, &ctx, vec![]);
+        let tools = crate::onboarding::rect_of(&ctx, Target::Tools).expect("the tool column was marked");
+        assert_eq!(crate::onboarding::lit_rect(&ctx), Some(tools));
+        assert!(tools.left() <= 1.0 && tools.height() > 200.0, "the column at the left: {tools:?}");
+        let save = crate::onboarding::rect_of(&ctx, Target::Save).expect("the Save button was marked");
+        let send = crate::onboarding::rect_of(&ctx, Target::SendTo).expect("Send to… was marked");
+        assert!(save.top() < 80.0 && send.top() < 80.0 && save.left() < send.left(), "in the toolbar: {save:?} {send:?}");
+        tour_frame(&mut ed, &ctx, key(egui::Key::ArrowRight));
+        tour_frame(&mut ed, &ctx, vec![]);
+        assert_eq!(crate::onboarding::lit_rect(&ctx), Some(save));
+        tour_frame(&mut ed, &ctx, key(egui::Key::ArrowRight));
+        tour_frame(&mut ed, &ctx, vec![]);
+        assert_eq!(crate::onboarding::lit_rect(&ctx), Some(send));
+    }
+
+    #[test]
+    fn back_to_the_tour_leaves_the_persons_picture_as_it_is() {
+        use crate::onboarding::{Path, SideTrip};
+        let ctx = crate::theme::test_context();
+        let mut img = RgbaImage::new(64, 48);
+        img.put_pixel(3, 4, image::Rgba([10, 20, 30, 255]));
+        let s = Settings::default();
+        let mut ed = Editor::new(img.clone(), "t".into(), BTreeMap::new(), s.dest_context("t"), EditorPrefs::default());
+        ed.tour_side = Some(SideTrip::new(Path::Local, 5, &facts()));
+        tour_frame(&mut ed, &ctx, vec![]);
+        // Local: two cards, the last one's Next is "Back to the tour".
+        tour_frame(&mut ed, &ctx, key(egui::Key::ArrowRight));
+        tour_frame(&mut ed, &ctx, key(egui::Key::ArrowRight));
+        assert!(ed.tour_side.is_none());
+        assert!(ed.take_tour_back());
+        assert!(!ed.closed, "the editor stays open, with its picture");
+        assert_eq!(ed.doc.base().get_pixel(3, 4), img.get_pixel(3, 4));
+        // Skip in the editor ends the whole tour, and the picture stays too.
+        let mut ed = Editor::new(img.clone(), "t".into(), BTreeMap::new(), s.dest_context("t"), EditorPrefs::default());
+        ed.tour_side = Some(SideTrip::new(Path::Local, 5, &facts()));
+        tour_frame(&mut ed, &ctx, vec![]);
+        tour_frame(&mut ed, &ctx, key(egui::Key::Escape));
+        assert!(ed.tour_side.is_none() && ed.take_tour_skip() && !ed.closed);
     }
 }
