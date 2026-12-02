@@ -500,21 +500,23 @@ fn new_id(book: &Book) -> String {
 /// "Save profile": store the token in a new entry, confirm it is there, then add the profile
 /// under `name` (the default name when empty) and make it the active one. When the store cannot
 /// take or confirm the token, the entry is removed again and no profile is added.
+// The app saves through `save_new_or_back`, which hands a sign-in it could not save back.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn save_new(book: &mut Book, store: &dyn KeyStore, c: Candidate, name: &str) -> Result<String, String> {
     save_new_or_back(book, store, c, name).map_err(|(e, _)| e)
 }
 
 /// [`save_new`], handing the sign-in back when it could not be saved, so that its connection
 /// can be ended at its site.
-pub fn save_new_or_back(book: &mut Book, store: &dyn KeyStore, c: Candidate, name: &str) -> Result<String, (String, Candidate)> {
+pub fn save_new_or_back(book: &mut Book, store: &dyn KeyStore, c: Candidate, name: &str) -> Result<String, (String, Box<Candidate>)> {
     if let Some(p) = find_same(book, &c) {
-        return Err((exists(&p.name), c));
+        return Err((exists(&p.name), Box::new(c)));
     }
     let id = new_id(book);
     let key = profile_key(&id);
     if let Err(e) = write_confirmed(store, &key, c.token.expose()) {
         let _ = store.delete(&key);
-        return Err((e, c));
+        return Err((e, Box::new(c)));
     }
     let name = match clean_name(name) {
         n if n.is_empty() => unused_default_name(book, &c),

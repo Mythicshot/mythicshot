@@ -2164,6 +2164,7 @@ impl Editor {
     /// chapter on its own site, and never while another export runs. The project the editor
     /// was opened from stays its origin. `target.tour_title` is the tour's title as the site
     /// has it now: the result screen shows it, and the saved project takes it over.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn start_update(&mut self, title: String, target: EditTarget, before: Before, stamp: Option<crate::originals::Stamping>) {
         self.start_update_with(title, target, before, stamp, publish_ui::pin(), &publish_ui::book(), Arc::new(publish_ui::token_for_pin));
     }

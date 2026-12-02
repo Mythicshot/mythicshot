@@ -720,7 +720,7 @@ impl AddFlow {
                     }
                     // The site gave this computer a connection that is not kept: ended there (a
                     // pasted setup token never is), with the usual check that nothing here holds it.
-                    Err((e, c)) => match c.into_ending() {
+                    Err((e, c)) => match (*c).into_ending() {
                         Some(ending) if signed_in => Done::ThenEnd { then: Box::new(Done::Failed(e)), ending, after: AfterEnd::Abandoned },
                         _ => Done::Failed(e),
                     },
