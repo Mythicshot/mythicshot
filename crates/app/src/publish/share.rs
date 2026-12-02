@@ -267,7 +267,7 @@ pub const VIEWING_MARKER: &str = "#from=dashboard";
 /// "Open in browser" buttons, Open on the Tours page): `link` with [`VIEWING_MARKER`]. Never what
 /// is copied or shown for sharing. An address that has a fragment already is left as it is.
 pub fn viewing_link(link: &str) -> String {
-    link.to_string()
+    if link.is_empty() || link.contains('#') { link.to_string() } else { format!("{link}{VIEWING_MARKER}") }
 }
 
 pub fn plain_text(text: &str) -> String {

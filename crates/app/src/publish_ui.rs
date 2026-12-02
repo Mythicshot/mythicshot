@@ -1577,7 +1577,8 @@ impl ResultDialog {
 
     /// What a press on "Open in browser" asks for.
     fn open_action(&self) -> Option<ResultAction> {
-        self.url().map(|u| ResultAction::Open(u.to_string()))
+        // Opened for viewing: the site shows "Back to dashboard". The link shown and copied stays as it is.
+        self.url().map(|u| ResultAction::Open(publish::share::viewing_link(u)))
     }
 
     fn can_retry(&self) -> bool {
