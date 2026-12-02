@@ -164,8 +164,9 @@ fn a_code_that_ran_out_says_so_and_try_again_starts_over() {
     let (mut d, tx, started, _, opened) = dialog(Some(code(Some(PAGE), Some("10 minutes"))));
     until_code(&mut d);
     assert_eq!(finish(&mut d, &tx, Err(ConnectError::NotConnected)), None);
-    assert_eq!(d.view().texts(), ["Sign in", "This computer was not connected", "The code ran out or was turned down in the browser. Nothing was changed.", "Close", "Try again"]);
-    assert_eq!(d.view().lines, [Line::Warning(connect::NOT_CONNECTED_TEXT.into())]);
+    let said = format!("{} {}", connect::NOT_CONNECTED_TEXT, connect::AT_LIMIT_HINT);
+    assert_eq!(d.view().texts(), ["Sign in", "This computer was not connected", said.as_str(), "Close", "Try again"]);
+    assert_eq!(d.view().lines, [Line::Warning(said.clone())]);
     assert_eq!(d.escape_button(), Button::Close);
     // Try again: a new code, and the page opened for it again.
     assert_eq!(d.press(Button::TryAgain), None);

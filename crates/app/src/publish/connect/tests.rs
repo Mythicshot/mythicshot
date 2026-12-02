@@ -140,7 +140,7 @@ fn a_410_at_once_or_after_pending_is_not_connected_and_nothing_more_is_asked() {
     no_credential_sent(&s);
     let (heading, text) = ConnectError::NotConnected.text().unwrap();
     assert_eq!(heading, "This computer was not connected");
-    assert_eq!(text, "The code ran out or was turned down in the browser. Nothing was changed.");
+    assert_eq!(text, "The code ran out or was turned down in the browser. Nothing was changed. If the Connections page said your workspace has reached its limit of computers, disconnect one you no longer use there, then sign in again.");
     assert!(ConnectError::NotConnected.can_try_again());
 }
 
