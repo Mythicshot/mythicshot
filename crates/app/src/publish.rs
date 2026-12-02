@@ -438,8 +438,7 @@ pub fn list_tours(server: &str, token: &str) -> Result<Vec<RemoteTour>, String> 
 /// in the tour list (`GET /api/v1/tours`). None when the site does not say (an older site), or
 /// does not list the tour.
 pub fn draft_version_of(server: &str, token: &str, tour_id: &str) -> Result<Option<u64>, String> {
-    let _ = (server, token, tour_id);
-    Ok(None)
+    Client::new(server, token, Timeouts::default())?.draft_version_of(tour_id)
 }
 
 /// Renames the tour; returns the title as the site saved it. The link stays the same.
@@ -1099,6 +1098,15 @@ impl Client {
             .ok_or_else(|| not_understood(what))
     }
 
+    /// The `draft_version` of tour `tour_id`'s row in the tour list; None without one.
+    fn draft_version_of(&self, tour_id: &str) -> Result<Option<u64>, String> {
+        let what = "Could not list the tours";
+        let reply = self.exchange(what, Method::Get, "/api/v1/tours", None)?;
+        let v = reply.json().ok_or_else(|| not_understood(what))?;
+        let rows = v.get("tours").and_then(Value::as_array).ok_or_else(|| not_understood(what))?;
+        Ok(rows.iter().find(|r| r.get("id").and_then(Value::as_str) == Some(tour_id)).and_then(|r| r.get("draft_version")).and_then(Value::as_u64))
+    }
+
     fn upload_bundle(&self, dir: &Path, target: &Target, mut progress: impl FnMut(f32) -> bool) -> Result<Published, String> {
         let what = "Could not start the upload";
         let replace = matches!(target, Target::Replace { .. });
@@ -1299,7 +1307,9 @@ impl Client {
             }
             Target::New | Target::Chapter(_) => None,
         };
-        Ok(Published { tour_id, chapter_id, steps, publish, stamped: None, draft_version: None })
+        // A whole number only; an older site sends none.
+        let draft_version = v.get("draft_version").and_then(Value::as_u64);
+        Ok(Published { tour_id, chapter_id, steps, publish, stamped: None, draft_version })
     }
 }
 

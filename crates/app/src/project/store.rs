@@ -832,15 +832,31 @@ impl Store {
     /// The revision of the tour's draft that the project of `key` was saved with, when the site
     /// said it ([`Store::note_draft_version`]); None for no project, or none noted.
     pub fn draft_version(&self, key: &ProjectKey) -> Option<u64> {
-        let _ = key;
-        None
+        let dir = self.project_dir(key)?;
+        read_project(&dir).ok()?.draft_version
     }
 
     /// Note in the project file of `key` the revision of the tour's draft that the upload it was
     /// just saved for made (None: the site did not say, and any earlier one no longer holds).
     /// Only the project file is rewritten, in one rename; its time of saving stays.
     pub fn note_draft_version(&self, key: &ProjectKey, version: Option<u64>) -> Result<(), String> {
-        let _ = (key, version);
+        let _changing = changing();
+        let dir = self.project_dir(key).ok_or("this tour's id cannot be used as a folder name.")?;
+        if !is_project(&dir) || is_removing(&dir) {
+            return Err("this tour's saved recording is not there.".into());
+        }
+        let mut file = read_project(&dir).map_err(|_| "the project file could not be read.".to_string())?;
+        if file.draft_version == version {
+            return Ok(());
+        }
+        file.draft_version = version;
+        let text = project_text(&file)?;
+        let path = dir.join(PROJECT_FILE);
+        let tmp = temp_beside(&path);
+        write_whole(&tmp, text.as_bytes()).and_then(|()| patient_rename(&tmp, &path)).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            reason("the project file could not be written", &e)
+        })?;
         Ok(())
     }
 

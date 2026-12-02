@@ -45,8 +45,11 @@ pub enum Check {
 
 /// Whether to ask before updating tour `tour_id`, whose project remembers `remembered`.
 pub fn check(remembered: Option<u64>, site: &dyn Revisions, tour_id: &str) -> Check {
-    let _ = (remembered, site, tour_id);
-    Check::Go
+    let Some(remembered) = remembered else { return Check::Go };
+    match site.current(tour_id) {
+        Ok(Some(now)) if now != remembered => Check::Ask,
+        _ => Check::Go,
+    }
 }
 
 /// What [`Guard::poll`] came to.
@@ -82,14 +85,22 @@ impl<T> Guard<T> {
 
     /// Take in the check's end.
     pub fn poll(&mut self) -> Polled<T> {
-        let _ = &self.result;
-        match self.pending.take() {
-            Some(p) => Polled::Go(p),
+        if self.asking || self.pending.is_none() {
+            return if self.asking { Polled::Ask } else { Polled::Waiting };
+        }
+        let done = *self.result.lock().unwrap_or_else(|e| e.into_inner());
+        match done {
             None => Polled::Waiting,
+            Some(Check::Go) => self.pending.take().map_or(Polled::Waiting, Polled::Go),
+            Some(Check::Ask) => {
+                self.asking = true;
+                Polled::Ask
+            }
         }
     }
 
     /// Whether the question is up.
+    #[cfg(test)]
     pub fn asking(&self) -> bool {
         self.asking
     }
@@ -97,10 +108,47 @@ impl<T> Guard<T> {
     /// The person's answer: Some(what to update with) for "Replace changes", None for Cancel
     /// (nothing is sent).
     pub fn answer(&mut self, replace: bool) -> Option<T> {
-        let _ = replace;
-        None
+        if !self.asking {
+            return None;
+        }
+        self.asking = false;
+        let pending = self.pending.take();
+        if replace { pending } else { None }
+    }
+
+    /// Whether nothing is left to do: the update went, or was cancelled.
+    pub fn is_done(&self) -> bool {
+        self.pending.is_none() && !self.asking
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+/// Draw the question over `ctx`; Some(true) for "Replace changes", Some(false) for Cancel (also
+/// Escape and Enter: Cancel is the default).
+pub fn ask_ui(ctx: &eframe::egui::Context) -> Option<bool> {
+    use eframe::egui;
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+        return Some(false);
+    }
+    let mut answer = None;
+    let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(crate::theme::DIALOG_PAD);
+    crate::share_ui::modal(egui::Id::unique("update-replaces-web-edits")).frame(frame).show(ctx, |ui| {
+        crate::theme::roomy(ui);
+        ui.set_width(crate::theme::DIALOG_WIDTH);
+        ui.heading(CHANGED_HEADING);
+        crate::theme::block_gap(ui);
+        crate::profiles_ui::note(ui, crate::profiles_ui::Tone::Warn, CHANGED_TEXT);
+        crate::theme::block_gap(ui);
+        ui.horizontal(|ui| {
+            if ui.add(crate::theme::primary_button(KEEP)).clicked() {
+                answer = Some(false);
+            }
+            if ui.add(crate::theme::danger_button(REPLACE)).clicked() {
+                answer = Some(true);
+            }
+        });
+    });
+    answer
+}
