@@ -176,4 +176,25 @@ mod tests {
         assert!(shortcut.contains(r#"Description="Mythicshot: screenshots, recordings and tours""#), "{shortcut}");
         assert!(!wxs.contains("GIF recordings"));
     }
+
+    /// The setup wizard names the app's own page: Preferences, never "Settings" (which is Windows').
+    #[test]
+    fn the_setup_wizard_names_the_apps_preferences_page() {
+        let ui = include_str!("../../../installer/ui.wxs");
+        assert_eq!(crate::settings_ui::Tab::General.label(), "General");
+        assert!(ui.contains("You can change this later in Preferences › General."), "the start-at-sign-in hint");
+        assert!(!ui.contains("Settings › General"));
+        // The Print Screen option keeps its meaning.
+        assert!(ui.contains(r#"Text="Use the &amp;Print Screen key for Mythicshot instead of Snipping Tool""#));
+    }
+
+    /// A start at sign-in is told apart from one the person made: the Run entry, written by the
+    /// installer or by the app's own setting, carries the same argument.
+    #[test]
+    fn the_run_entry_says_it_is_the_start_at_sign_in() {
+        let wxs = include_str!("../../../installer/mythicshot.wxs");
+        assert!(wxs.contains(r#"Value="&quot;[INSTALLFOLDER]mythicshot.exe&quot; --autostart""#), "the installer's Run entry");
+        assert_eq!(crate::platform::AUTOSTART_ARG, "--autostart");
+        assert_eq!(crate::platform::run_value(std::path::Path::new("C:\\Program Files\\Mythicshot\\mythicshot.exe")), "\"C:\\Program Files\\Mythicshot\\mythicshot.exe\" --autostart");
+    }
 }

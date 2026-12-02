@@ -140,7 +140,7 @@ fn a_410_at_once_or_after_pending_is_not_connected_and_nothing_more_is_asked() {
     no_credential_sent(&s);
     let (heading, text) = ConnectError::NotConnected.text().unwrap();
     assert_eq!(heading, "This computer was not connected");
-    assert_eq!(text, "The code ran out or was turned down in the browser. Nothing was changed.");
+    assert_eq!(text, "The code ran out or was turned down in the browser. Nothing was changed. If the Connections page said your workspace has reached its limit of computers, disconnect one you no longer use there, then sign in again.");
     assert!(ConnectError::NotConnected.can_try_again());
 }
 
@@ -481,4 +481,17 @@ fn a_secret_is_moved_out_of_the_answer_and_nothing_of_it_is_left_there() {
     assert_eq!(v["device_code"], Value::Null, "what was refused is taken out too");
     assert!(take_secret(&mut v, "other", is_device_code).is_none() && take_secret(&mut v, "missing", is_device_code).is_none());
     assert!(!v.to_string().contains("dp_"));
+}
+
+/// A code that ran out may be one the site held back because the workspace has as many
+/// computers connected as it may: the site does not tell the app (it answers pending until the
+/// code runs out, and says why on the Connections page), so the sentence names that cause as a
+/// possibility and says what to do.
+#[test]
+fn a_code_that_ran_out_names_the_limit_of_computers_as_a_possible_cause() {
+    let (_, text) = ConnectError::NotConnected.text().unwrap();
+    assert_eq!(text, format!("{NOT_CONNECTED_TEXT} {AT_LIMIT_HINT}"));
+    assert_eq!(AT_LIMIT_HINT, "If the Connections page said your workspace has reached its limit of computers, disconnect one you no longer use there, then sign in again.");
+    // Other failures say what they always said.
+    assert_eq!(ConnectError::LostAnswer.text().unwrap().1, LOST_ANSWER_TEXT);
 }

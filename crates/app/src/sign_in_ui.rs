@@ -380,7 +380,7 @@ impl SignInDialog {
         let mut open_page = false;
         let view = self.view();
         let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(theme::DIALOG_PAD);
-        crate::share_ui::modal(egui::Id::unique("sign-in-window")).frame(frame).show(ctx, |ui| {
+        let shown = crate::share_ui::modal(egui::Id::unique("sign-in-window")).frame(frame).show(ctx, |ui| {
             theme::roomy(ui);
             ui.set_width(theme::DIALOG_WIDTH);
             ui.label(RichText::new(CAPTION).color(theme::MUTED).size(theme::SMALL_SIZE));
@@ -432,6 +432,8 @@ impl SignInDialog {
                 }
             });
         });
+        // The first-run tour lights the window with the code.
+        crate::onboarding::mark(ctx, crate::onboarding::Target::CodeView, shown.response.rect);
         if open_page {
             self.open_page();
         }

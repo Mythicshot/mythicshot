@@ -97,7 +97,7 @@
       </Component>
       <!-- The same Run entry the app's "Start Mythicshot when I sign in" setting writes, so either can turn it off. -->
       <Component Id="Autostart" Guid="C7F2AE15-D64E-43CF-B660-586F0DFB8F72" Condition="AUTOSTART = 1">
-        <RegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="Mythicshot" Type="string" Value="&quot;[INSTALLFOLDER]mythicshot.exe&quot;" />
+        <RegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="Mythicshot" Type="string" Value="&quot;[INSTALLFOLDER]mythicshot.exe&quot; --autostart" />
         <RegistryValue Root="HKCU" Key="Software\Mythicshot" Name="AutostartAtInstall" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </ComponentGroup>

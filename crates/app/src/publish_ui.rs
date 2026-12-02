@@ -1577,7 +1577,8 @@ impl ResultDialog {
 
     /// What a press on "Open in browser" asks for.
     fn open_action(&self) -> Option<ResultAction> {
-        self.url().map(|u| ResultAction::Open(u.to_string()))
+        // Opened for viewing: the site shows "Back to dashboard". The link shown and copied stays as it is.
+        self.url().map(|u| ResultAction::Open(publish::share::viewing_link(u)))
     }
 
     fn can_retry(&self) -> bool {
@@ -3504,11 +3505,11 @@ pub(crate) mod tests {
     fn open_in_browser_asks_for_the_shown_link_and_nothing_else() {
         let was = Before { public: true, link: Some(LINK.into()), steps: Some(14) };
         let d = ResultDialog::new("Demo".into(), Before::new_tour(), done(2, Outcome::Public { url: Some("https://x.dev/t/a".into()) }));
-        assert_eq!(d.open_action(), Some(ResultAction::Open("https://x.dev/t/a".into())));
+        assert_eq!(d.open_action(), Some(ResultAction::Open("https://x.dev/t/a#from=dashboard".into())));
         assert!(!d.link_is_older());
         // A draft in a tour that is public: the older version's link, marked as such.
         let d = ResultDialog::new("Demo".into(), was, done(2, Outcome::Draft));
-        assert_eq!(d.open_action(), Some(ResultAction::Open(LINK.into())));
+        assert_eq!(d.open_action(), Some(ResultAction::Open(format!("{LINK}#from=dashboard"))));
         assert!(d.link_is_older());
         // No link, nothing to open.
         let d = ResultDialog::new("Demo".into(), Before::new_tour(), done(2, Outcome::Draft));
@@ -3673,7 +3674,7 @@ pub(crate) mod tests {
         let ctx = crate::theme::test_context();
         let mut d = ResultDialog::new("Demo".into(), Before::new_tour(), done(2, Outcome::Public { url: Some(LINK.into()) }));
         let out = draw_result(&ctx, &mut d);
-        for (button, expected) in [("Open in browser", ResultAction::Open(LINK.into())), ("Done", ResultAction::Done)] {
+        for (button, expected) in [("Open in browser", ResultAction::Open(format!("{LINK}#from=dashboard"))), ("Done", ResultAction::Done)] {
             let at = button_rect(&out, button).center();
             let mut asked = Vec::new();
             for events in click_events(at) {

@@ -1804,3 +1804,96 @@ fn a_save_that_fails_after_the_sign_in_ends_that_connection_at_the_site() {
     assert!(g.error.is_some());
     assert!(ends_after(&s, &g).is_empty());
 }
+
+// ---- 16. Sign in again from a computer that still holds a working token ----
+
+/// The profile's own old token is ended at the site only once the new sign-in for the same
+/// account was saved; a renewal that fails, is cancelled, or comes back as another account
+/// leaves the working connection as it was.
+#[test]
+fn sign_in_again_with_a_working_token_ends_it_only_after_the_new_one_is_saved() {
+    // Cancelled at the confirmation, and a save the store cannot confirm: the old token stays,
+    // here and at the site.
+    for garble in [false, true] {
+        let s = abandoning_site("acc-c", 204);
+        let shelf = TestShelf::with(shelf_with_pc(&s, State::Ready).book(), FakeKeys { garble, ..FakeKeys::with(&[("profile-pc", TOKEN_B)]) });
+        let mut f = flow(&shelf, Purpose::Renew("pc".into()), &s.base);
+        sign_in(&mut f);
+        settle(&mut f);
+        assert!(matches!(f.step(), Step::Renew { .. }));
+        if garble {
+            f.save();
+        } else {
+            f.cancel();
+        }
+        settle(&mut f);
+        assert!(!ends_after(&s, &f).contains(&bearer(TOKEN_B)), "garble {garble}: {:?}", ends(&s));
+        assert_eq!(shelf.book().get("pc").unwrap().state, State::Ready);
+        if !garble {
+            assert_eq!(shelf.keys(), vec![("profile-pc".to_string(), TOKEN_B.to_string())]);
+        }
+    }
+    // Saved for the same account: the old token is ended, once, after the new one is stored.
+    let s = abandoning_site("acc-c", 204);
+    let shelf = shelf_with_pc(&s, State::Ready);
+    let mut f = flow(&shelf, Purpose::Renew("pc".into()), &s.base);
+    sign_in(&mut f);
+    settle(&mut f);
+    f.save();
+    settle(&mut f);
+    assert_eq!(ends_after(&s, &f), vec![bearer(TOKEN_B)]);
+    assert_eq!(shelf.keys(), vec![("profile-pc".to_string(), NEW_TOKEN.to_string())]);
+}
+
+// ---- 17. The first-run tour and the add form ----
+
+#[test]
+fn the_tour_never_replaces_an_add_or_renew_flow_in_progress() {
+    let shelf = TestShelf::with(Book { legacy: None, list: vec![profile("pa", "A", "http://127.0.0.1:1", None, None, State::Ready)], active: Some("pa".into()) }, FakeKeys::default());
+    let for_flow = shelf.clone();
+    let make: Arc<dyn Fn(Purpose, String) -> AddFlow + Send + Sync> = Arc::new(move |purpose, address| flow(&for_flow, purpose, &address));
+    let make_shelf: Arc<dyn Shelf> = shelf.clone();
+    let mut panel = Panel::with(make_shelf, make);
+    // From the list: the form opens, Mythicshot Cloud chosen.
+    panel.poll(Some(ProfilesRequest::Manage));
+    panel.add_for_tour();
+    assert!(matches!(&panel.mode, Mode::Add(f) if f.purpose == Purpose::New && f.place == Place::Cloud));
+    // A form being filled in stays as it is.
+    if let Mode::Add(f) = &mut panel.mode {
+        f.place = Place::Own;
+        f.address = "https://typed.example.com".into();
+    }
+    panel.add_for_tour();
+    assert!(matches!(&panel.mode, Mode::Add(f) if f.address == "https://typed.example.com" && f.place == Place::Own));
+    // So does a "Sign in again".
+    panel.sign_in_again("pa");
+    panel.add_for_tour();
+    assert!(matches!(&panel.mode, Mode::Add(f) if f.purpose == Purpose::Renew("pa".into())));
+}
+
+#[test]
+fn switch_to_it_counts_as_a_sign_in_and_a_closed_sign_in_window_as_cancelled() {
+    let s = ids_site("acc-c");
+    let pc = Profile { identity: Some(ided(WS_ID, "acc-c")), ..profile("pc", "customer1 test", &s.base, Some(ACCOUNT), Some("customer1"), State::Ready) };
+    let shelf = TestShelf::with(Book { legacy: None, list: vec![pc], active: Some("pc".into()) }, FakeKeys::with(&[("profile-pc", TOKEN_B)]));
+    let mut f = flow(&shelf, Purpose::New, &s.base);
+    sign_in(&mut f);
+    assert!(matches!(f.step(), Step::Same { .. }));
+    // The form with its three choices is marked for the tour's light.
+    let ctx = crate::theme::test_context();
+    for _ in 0..2 {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| f.ui(ui));
+        out.textures_delta.clear();
+    }
+    assert!(crate::onboarding::rect_of(&ctx, crate::onboarding::Target::AddForm).is_some());
+    f.switch_to_it();
+    assert!(std::mem::take(&mut f.succeeded), "Switch to it moves the tour on");
+    // A sign-in window closed before it passed.
+    let s = site(|_| reply(200, r#"{"status":"pending"}"#), (200, r#"{"workspace":"customer1"}"#));
+    let shelf = TestShelf::with(Book::default(), FakeKeys::default());
+    let mut f = flow(&shelf, Purpose::New, &s.base);
+    f.begin_sign_in();
+    f.on_sign_in(SignInAction::Closed);
+    assert!(std::mem::take(&mut f.sign_in_cancelled));
+    assert!(!f.succeeded);
+}

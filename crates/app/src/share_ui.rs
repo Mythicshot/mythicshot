@@ -805,7 +805,8 @@ impl ShareDialog {
             }
             (Button::Publish, Stage::Form) if !self.measuring_now() && self.who.problem().is_none() => Some(ShareAction::Publish),
             (Button::Close, Stage::Refused(_) | Stage::Blocked(_)) | (Button::Done, Stage::Online { .. }) => Some(ShareAction::Closed(None)),
-            (Button::Open, Stage::Online { link: Some(link), .. }) => Some(ShareAction::Open(link.clone())),
+            // Opened for viewing: the site shows "Back to dashboard". Copy link copies the link as it is.
+            (Button::Open, Stage::Online { link: Some(link), .. }) => Some(ShareAction::Open(share::viewing_link(link))),
             (Button::CopyLink, Stage::Online { link: Some(link), .. }) => {
                 let copied = copy(link);
                 self.copied_at = copied.then(|| (self.clock)());
@@ -1072,6 +1073,8 @@ pub fn window_frame(ctx: &egui::Context) -> egui::Frame {
 /// takes every click outside the dialog, so nothing behind it reacts, but draws nothing: no window
 /// of the app is dimmed behind a dialog.
 pub fn modal(id: egui::Id) -> egui::Modal {
+    // The first-run tour hides behind a dialog its step does not expect.
+    crate::onboarding::note_dialog();
     egui::Modal::new(id).backdrop_color(Color32::TRANSPARENT)
 }
 

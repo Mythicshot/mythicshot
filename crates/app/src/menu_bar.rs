@@ -78,6 +78,8 @@ pub enum Entry {
     SendFeedback,
     /// Preferences at the Updates section, and the check its Check now starts.
     CheckForUpdates,
+    /// Help › Show me around: the first-run tour again.
+    ShowMeAround,
     About,
 }
 
@@ -108,6 +110,7 @@ impl Entry {
             // The owner's wording.
             Entry::CheckForUpdates => "Check for updates",
             Entry::About => "About Mythicshot",
+            Entry::ShowMeAround => crate::onboarding::SHOW_ME_AROUND,
         }
     }
 
@@ -129,6 +132,7 @@ impl Entry {
             Entry::ReportProblem => AppRequest::ReportProblem,
             Entry::SendFeedback => AppRequest::SendFeedback,
             Entry::CheckForUpdates => AppRequest::CheckForUpdates,
+            Entry::ShowMeAround => AppRequest::ShowMeAround,
             Entry::Save | Entry::Export | Entry::PublishTour | Entry::CloseWindow | Entry::Undo | Entry::Redo | Entry::Copy | Entry::Delete | Entry::Properties => return None,
         })
     }
@@ -156,6 +160,8 @@ pub enum AppRequest {
     /// Show the main window on Preferences at the Updates section and check now, as its Check
     /// now button does (`main_window::Shared::check_for_updates`).
     CheckForUpdates,
+    /// Show the main window on Home with the first-run tour's welcome card.
+    ShowMeAround,
 }
 
 /// What the app says when "Troubleshooting" finds no README beside the program (a build that was
@@ -263,6 +269,7 @@ pub fn menus(state: &State) -> Vec<Menu> {
     // The help, then the ways to reach the makers. Check for updates is always usable: with a
     // check running it starts none, and only shows the section, whose status line says so.
     let help = vec![
+        vec![item(Entry::ShowMeAround, true, "")],
         vec![item(Entry::Troubleshooting, true, ""), item(Entry::LogFolder, true, ""), item(Entry::DownloadPage, true, "")],
         vec![item(Entry::ReportProblem, true, ""), item(Entry::SendFeedback, true, "")],
         vec![item(Entry::CheckForUpdates, true, "")],
@@ -427,7 +434,8 @@ pub(crate) mod tests {
         assert_eq!(labels(&all[1]), vec![vec!["Undo", "Redo"], vec!["Copy", "Delete"], vec!["Properties"]]);
         // The Preferences page's own section names, then the page that holds the sign-in.
         assert_eq!(labels(&all[2]), vec![vec!["General", "Output", "Hotkeys"], vec!["Workspace"]]);
-        assert_eq!(labels(&all[3]), vec![vec!["Troubleshooting", "Open the log folder", "Download page"], vec!["Report a problem", "Send feedback"], vec!["Check for updates"], vec!["About Mythicshot"]]);
+        assert_eq!(labels(&all[3]), vec![vec!["Show me around"], vec!["Troubleshooting", "Open the log folder", "Download page"], vec!["Report a problem", "Send feedback"], vec!["Check for updates"], vec!["About Mythicshot"]]);
+        assert_eq!(Entry::ShowMeAround.app_request(), Some(AppRequest::ShowMeAround));
         // A window without the panel has no Properties entry.
         let main = menus(&State::default());
         assert_eq!(labels(&main[1]), vec![vec!["Undo", "Redo"], vec!["Copy", "Delete"]]);
@@ -527,9 +535,11 @@ pub(crate) mod tests {
             for label in ["Report a problem", "Send feedback"] {
                 assert_eq!(all.iter().flat_map(|m| m.items()).filter(|i| i.entry.label() == label).count(), 1, "{label} once in all the menus");
             }
-            assert_eq!(help.groups[1].iter().map(|i| i.entry).collect::<Vec<_>>(), [Entry::ReportProblem, Entry::SendFeedback]);
-            assert!(help.groups[0].iter().any(|i| i.entry == Entry::DownloadPage) && help.groups[2].iter().any(|i| i.entry == Entry::CheckForUpdates));
-            for it in &help.groups[1] {
+            // "Show me around" first, in a group of its own.
+            assert_eq!(help.groups[0].iter().map(|i| i.entry).collect::<Vec<_>>(), [Entry::ShowMeAround]);
+            assert_eq!(help.groups[2].iter().map(|i| i.entry).collect::<Vec<_>>(), [Entry::ReportProblem, Entry::SendFeedback]);
+            assert!(help.groups[1].iter().any(|i| i.entry == Entry::DownloadPage) && help.groups[3].iter().any(|i| i.entry == Entry::CheckForUpdates));
+            for it in &help.groups[2] {
                 assert!(it.enabled && it.checked.is_none() && it.shortcut.is_empty(), "{it:?}");
             }
         }

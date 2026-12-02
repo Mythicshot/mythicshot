@@ -51,6 +51,10 @@ pub const NOT_OFFERED: &str = "This site does not offer Sign in yet. Paste a tok
 /// The heading and the sentence for a code that ran out or was turned down.
 pub const NOT_CONNECTED_HEADING: &str = "This computer was not connected";
 pub const NOT_CONNECTED_TEXT: &str = "The code ran out or was turned down in the browser. Nothing was changed.";
+/// Proposed wording, after [`NOT_CONNECTED_TEXT`]: the one cause of a code that ran out the app
+/// cannot see (the site answers "pending" until the code runs out, and gives the reason only on
+/// its Connections page).
+pub const AT_LIMIT_HINT: &str = "If the Connections page said your workspace has reached its limit of computers, disconnect one you no longer use there, then sign in again.";
 /// When an answer was lost and the code was gone after it: the site may have connected this computer.
 pub const LOST_ANSWER_TEXT: &str = "The site's answer was lost on the way. If this computer shows on the Connections page of your dashboard, disconnect it there, then sign in again.";
 /// What every other failure starts with.
@@ -148,7 +152,7 @@ impl ConnectError {
         let text = match self {
             ConnectError::Cancelled => return None,
             ConnectError::NotOffered => NOT_OFFERED.to_string(),
-            ConnectError::NotConnected => NOT_CONNECTED_TEXT.to_string(),
+            ConnectError::NotConnected => format!("{NOT_CONNECTED_TEXT} {AT_LIMIT_HINT}"),
             ConnectError::LostAnswer => LOST_ANSWER_TEXT.to_string(),
             ConnectError::Busy(Some(s)) => format!("{WHAT}: the site asks to wait {} seconds. Sign in again later.", (*s).min(3600)),
             ConnectError::Busy(None) => format!("{WHAT}: the site is busy. Sign in again later."),

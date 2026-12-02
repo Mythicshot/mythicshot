@@ -260,6 +260,16 @@ pub fn clean_title(title: &str) -> String {
 
 /// `text` without control characters and without characters that show nothing but can hide or
 /// reorder text (bidi controls, zero-width marks), trimmed.
+/// The fragment the site shows "Back to dashboard" for, on a shared page opened from Mythicshot.
+pub const VIEWING_MARKER: &str = "#from=dashboard";
+
+/// The address Mythicshot opens one of the person's own shared items with, for viewing (its
+/// "Open in browser" buttons, Open on the Tours page): `link` with [`VIEWING_MARKER`]. Never what
+/// is copied or shown for sharing. An address that has a fragment already is left as it is.
+pub fn viewing_link(link: &str) -> String {
+    if link.is_empty() || link.contains('#') { link.to_string() } else { format!("{link}{VIEWING_MARKER}") }
+}
+
 pub fn plain_text(text: &str) -> String {
     let plain: String = text.chars().filter(|&c| !c.is_control() && !is_invisible(c)).collect();
     plain.trim().to_string()

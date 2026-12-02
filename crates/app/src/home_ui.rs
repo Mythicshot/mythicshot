@@ -238,13 +238,20 @@ pub fn ui(ui: &mut egui::Ui, state: &mut HomeState, settings: &Settings, busy: b
     let gap = theme::ITEM_GAP;
     let (per_row, width) = tile_grid(ui.available_width(), TILES.len(), gap);
     let spacing = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, gap);
+    // Where the tiles are, for the first-run tour.
+    let mut tiles: Option<egui::Rect> = None;
     for row in TILES.chunks(per_row) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for t in row {
                 // Open image starts no capture, so it works while one is going on, as the tray's item does.
                 let opens = t.command == Command::OpenFile;
-                if tile(ui, t, &tile_caption(settings, t), width, opens || !busy) {
+                let (clicked, rect) = tile(ui, t, &tile_caption(settings, t), width, opens || !busy);
+                tiles = Some(tiles.map_or(rect, |r| r.union(rect)));
+                if t.command == Command::Record {
+                    crate::onboarding::mark(ui.ctx(), crate::onboarding::Target::RecordTile, rect);
+                }
+                if clicked {
                     if opens {
                         out.open_image = Some(OpenImage::Pick);
                     } else {
@@ -255,8 +262,12 @@ pub fn ui(ui: &mut egui::Ui, state: &mut HomeState, settings: &Settings, busy: b
         });
     }
     ui.spacing_mut().item_spacing.y = spacing;
+    if let Some(rect) = tiles {
+        crate::onboarding::mark(ui.ctx(), crate::onboarding::Target::Tiles, rect);
+    }
     theme::caption(ui, RECORD_A_TOUR);
     theme::block_gap(ui);
+    let recent_top = ui.cursor().top();
     ui.heading("Recent");
     match state.recent(&settings.output_dir) {
         RecentView::Reading => {
@@ -278,13 +289,15 @@ pub fn ui(ui: &mut egui::Ui, state: &mut HomeState, settings: &Settings, busy: b
             });
         }
     }
+    let recent = egui::Rect::from_min_max(egui::pos2(ui.min_rect().left(), recent_top), egui::pos2(ui.min_rect().right(), ui.min_rect().bottom()));
+    crate::onboarding::mark(ui.ctx(), crate::onboarding::Target::Recent, recent);
     // New captures show up without a click.
     ui.ctx().request_repaint_after(REFRESH_EVERY);
 }
 
 /// One tile: its icon, its name and its caption (a hotkey, or Open image's words). Returns
 /// whether it was clicked.
-fn tile(ui: &mut egui::Ui, t: &Tile, caption: &str, width: f32, enabled: bool) -> bool {
+fn tile(ui: &mut egui::Ui, t: &Tile, caption: &str, width: f32, enabled: bool) -> (bool, egui::Rect) {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, TILE_HEIGHT), if enabled { Sense::click() } else { Sense::hover() });
     let hovered = enabled && resp.hovered();
     let p = ui.painter();
@@ -297,7 +310,7 @@ fn tile(ui: &mut egui::Ui, t: &Tile, caption: &str, width: f32, enabled: bool) -
         let font = if t.action.is_some() { FontId::monospace(12.0) } else { FontId::proportional(theme::SMALL_SIZE) };
         p.text(pos2(rect.center().x, rect.top() + 92.0), Align2::CENTER_CENTER, caption, font, dim);
     }
-    resp.clicked()
+    (resp.clicked(), rect)
 }
 
 /// One recent capture, a row of the Recent card: its name, then Open and Show in folder at the right.

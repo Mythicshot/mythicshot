@@ -2,6 +2,13 @@
 
 Every merged fix or update gets the next version number (0.2.1, 0.2.2, and so on) and one entry here, newest first. The version shows in Mythicshot under Preferences.
 
+## 0.2.53 (2026-12-02)
+
+- A guided tour on the first start after a fresh install, never after an update: choose "On this computer only" or "This computer and Mythicshot Cloud" and Mythicshot points out, step by step, how to capture, record, find your files and, for the Cloud, connect and publish. "Try it now" on the first step takes a real screenshot only when you press it, and the tour follows you into the editor. Help › Show me around starts it again.
+- "Open in browser" after publishing, and "Open" on the Tours page, open the page with a "Back to dashboard" link on sites that offer it. A copied link never carries it.
+- The installer's hint about starting at sign-in names the right page, Preferences › General.
+- When a sign-in code runs out, the message says what to do if the workspace has reached its limit of computers.
+
 ## 0.2.52 (2026-12-01)
 
 - Signing in to another account now saves it as a profile and makes it the active one at once. Before, the new account was not used until "Save profile" was pressed, so a publish could go to the account that was active before. "Cancel" on that screen removes the new profile again and disconnects this computer from that account.

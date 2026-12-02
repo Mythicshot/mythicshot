@@ -125,6 +125,12 @@ pub struct Settings {
     /// for a file without the key. Off: those keys do nothing in Mythicshot and reach the field
     /// being typed in, as any other key.
     pub zoom_with_keys: bool,
+    /// The first-run tour was finished or skipped: it never starts by itself again (Help › Show
+    /// me around still starts it). False for a file without the key.
+    pub onboarding_seen: bool,
+    /// No settings file was there when the app started: a first start (never written).
+    #[serde(skip)]
+    pub first_start: bool,
     /// What went wrong reading the settings file at start-up, if anything. Never written to the file.
     #[serde(skip)]
     pub load_problem: Option<LoadProblem>,
@@ -429,6 +435,8 @@ impl Default for Settings {
             legacy_profile: None,
             check_for_updates: true,
             zoom_with_keys: true,
+            onboarding_seen: false,
+            first_start: false,
             load_problem: None,
             open_editor: None,
             save_to_file: None,
@@ -569,6 +577,12 @@ impl Settings {
             .join("settings.toml")
     }
 
+    /// [`Settings::load`] from `path`, for a test.
+    #[cfg(test)]
+    pub fn load_with_for_test(path: &std::path::Path) -> Self {
+        Self::load_with(path, |p| std::fs::read(p), |_, _| Err(std::io::Error::other("no backup in tests")))
+    }
+
     pub fn load() -> Self {
         let s = Self::load_with(&Self::path(), |p| std::fs::read(p), |p, bytes| back_up(p, bytes, chrono::Local::now().naive_local()));
         if let Some(problem) = &s.load_problem {
@@ -588,7 +602,8 @@ impl Settings {
         let problem = |backup: Option<PathBuf>, partly_read: bool| Some(LoadProblem { path: path.to_path_buf(), backup, partly_read });
         let bytes = match read(path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Settings::default().upgrade(),
+            // A first start: the first-run tour may show (see `onboarding::is_fresh`).
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Settings { first_start: true, ..Settings::default().upgrade() },
             // Locked, no permission, a drive error: what is in it is unknown, so it is left alone.
             Err(_) => return Settings { load_problem: problem(None, false), ..Settings::default().upgrade() },
         };
@@ -781,6 +796,8 @@ impl Settings {
             active_profile: _,
             profiles_migrated: _,
             legacy_profile: _,
+            onboarding_seen: _,
+            first_start: _,
             load_problem: _,
             open_editor: _,
             save_to_file: _,

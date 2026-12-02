@@ -164,8 +164,9 @@ fn a_code_that_ran_out_says_so_and_try_again_starts_over() {
     let (mut d, tx, started, _, opened) = dialog(Some(code(Some(PAGE), Some("10 minutes"))));
     until_code(&mut d);
     assert_eq!(finish(&mut d, &tx, Err(ConnectError::NotConnected)), None);
-    assert_eq!(d.view().texts(), ["Sign in", "This computer was not connected", "The code ran out or was turned down in the browser. Nothing was changed.", "Close", "Try again"]);
-    assert_eq!(d.view().lines, [Line::Warning(connect::NOT_CONNECTED_TEXT.into())]);
+    let said = format!("{} {}", connect::NOT_CONNECTED_TEXT, connect::AT_LIMIT_HINT);
+    assert_eq!(d.view().texts(), ["Sign in", "This computer was not connected", said.as_str(), "Close", "Try again"]);
+    assert_eq!(d.view().lines, [Line::Warning(said.clone())]);
     assert_eq!(d.escape_button(), Button::Close);
     // Try again: a new code, and the page opened for it again.
     assert_eq!(d.press(Button::TryAgain), None);
@@ -330,4 +331,32 @@ fn the_window_is_an_opaque_dialog() {
     let out = frames(&mut d);
     crate::theme::checks::assert_dialog_opaque(&out, "the sign-in window with its code");
     assert!(crate::theme::checks::assert_texts_fit(&out, "the sign-in window with its code") >= 2);
+}
+
+/// The first-run tour's card at the code step never covers the sign-in window, at the window's
+/// default size and at its smallest.
+#[test]
+fn the_tours_card_at_the_code_step_never_covers_the_sign_in_window() {
+    use crate::onboarding::{Side, Target, place_card, CARD_SIZE, COMPACT_HEIGHT};
+    for size in [eframe::egui::vec2(920.0, 740.0), eframe::egui::vec2(640.0, 420.0)] {
+        let (mut d, _tx, _started, _, _opened) = dialog(Some(code(Some(PAGE), Some("10 minutes"))));
+        until_code(&mut d);
+        let ctx = crate::theme::test_context();
+        let screen = eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO, size);
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(eframe::egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                d.show(ui.ctx());
+            });
+            out.textures_delta.clear();
+        }
+        let dialog_rect = crate::onboarding::rect_of(&ctx, Target::CodeView).expect("the sign-in window was marked");
+        let at = place_card(screen, Some(dialog_rect), Side::Right, CARD_SIZE, eframe::egui::vec2(screen.width() - 24.0, COMPACT_HEIGHT));
+        if size.x < 900.0 {
+            // The smallest window has no room beside the sign-in window: the card waits, hidden.
+            assert!(at.hidden || !at.rect.intersects(dialog_rect), "{size:?}: card {at:?} over the window {dialog_rect:?}");
+        } else {
+            assert!(!at.hidden && !at.rect.intersects(dialog_rect), "{size:?}: card {at:?} over the window {dialog_rect:?}");
+            assert!(screen.contains_rect(at.rect), "{size:?}: {at:?}");
+        }
+    }
 }

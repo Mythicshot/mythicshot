@@ -1969,7 +1969,8 @@ pub fn ui(ui: &mut egui::Ui, state: &mut ToursState, conn: &Conn, out: &mut Page
                 }
                 RowButton::Open => {
                     if let Some(link) = link
-                        && let Err(e) = mythicshot_destinations::open_url(&link)
+                        // Opened for viewing: the site shows "Back to dashboard"; Copy link copies it as it is.
+                        && let Err(e) = mythicshot_destinations::open_url(&crate::publish::share::viewing_link(&link))
                     {
                         m.errors.insert(id, format!("Could not open the link: {e}."));
                     }

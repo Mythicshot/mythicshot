@@ -23,6 +23,7 @@ mod input;
 mod live_draw;
 mod main_window;
 mod menu_bar;
+mod onboarding;
 mod open_image;
 mod originals;
 mod overlay;
@@ -346,6 +347,20 @@ impl App {
             window_request = request;
             if let Some(after) = after {
                 update::log(&format!("after update: {after}"));
+            }
+            // The first run after a fresh install: no settings file was there, and nothing was
+            // saved before. The main window opens on Home with the tour's welcome card. Never
+            // after an update, whose settings file is there.
+            // A first start at sign-in (`--autostart`, in the tray) does not pop the window open:
+            // the welcome shows the first time the person opens it.
+            let fresh = settings.first_start && onboarding::is_fresh(true, project::Store::default_root().as_deref());
+            let at_sign_in = std::env::args().any(|a| a == platform::AUTOSTART_ARG);
+            let (welcome, open) = onboarding::start_at_launch(fresh, settings.onboarding_seen, at_sign_in);
+            if welcome {
+                s.tour.welcome();
+            }
+            if open {
+                window_request = Some(main_window::Request::Page(main_window::Page::Home));
             }
         }
         // Deletes a past run could not finish: the Tours page offers to carry them on.
@@ -793,6 +808,10 @@ impl App {
             p.end(finish);
         }
         self.settings.magnifier = ov.magnifier;
+        // A capture the tour waited for at step 1 was cancelled: step 1 again, in the window.
+        if !matches!(outcome, Outcome::Capture(_)) && !ov.record {
+            self.tour_capture_ended();
+        }
         if let Outcome::Capture(rect) = outcome {
             self.settings.last_region = Some([rect.x, rect.y, rect.w as i32, rect.h as i32]);
             self.save_settings();
@@ -1028,6 +1047,55 @@ impl App {
         }
     }
 
+    /// A capture the first-run tour was waiting for ended without an editor to follow into: the
+    /// tour shows step 1 again, unchanged, in the main window.
+    fn tour_capture_ended(&mut self) {
+        let back = self.window.lock().is_ok_and(|mut s| s.tour.capture_cancelled());
+        if back && tray::allowed(Command::OpenApp, self.activity()) {
+            self.window_request = Some(main_window::Request::Page(main_window::Page::Home));
+        }
+    }
+
+    /// The first-run tour and the editors: an editor opened from a capture at step 1 gets the
+    /// side trip's cards; "Back to the tour" there (or that editor closing) brings the main window
+    /// back with step 2; Skip there ends the tour. The editor itself is never closed by the tour.
+    fn tour_editors(&mut self) {
+        // The safety net: a capture the tour waits for that left nothing on screen (it failed,
+        // was dropped, went to a file only, or its picker closed without an editor) shows step 1
+        // again. Never while the picker is open: the window is not reopened over it.
+        let capturing = self.window.lock().is_ok_and(|s| s.tour.stage == onboarding::Stage::Capturing && s.capture.is_none());
+        if capturing && onboarding::capture_lost(self.overlay.is_some(), self.hide_then_run.is_waiting(), !self.pickers.is_empty(), false) {
+            self.tour_capture_ended();
+        }
+        let followed = self.window.lock().ok().and_then(|s| s.tour.editor());
+        let (mut back, mut skip) = (false, false);
+        let mut open = false;
+        for (w, _) in &self.editors {
+            if let Ok(mut e) = w.editor.lock() {
+                back |= e.take_tour_back();
+                skip |= e.take_tour_skip();
+                open |= Some(w.id) == followed && !e.closed;
+                // Cards left from a tour that started again (Help › Show me around) go.
+                if Some(w.id) != followed && e.tour_side.is_some() {
+                    e.tour_side = None;
+                }
+            }
+        }
+        if followed.is_some() && !open {
+            back = true;
+        }
+        if !(back || skip) {
+            return;
+        }
+        // Only while the tour is in its editor state: both do nothing otherwise.
+        if let Ok(mut s) = self.window.lock() {
+            if skip { s.tour.skip_from_editor() } else { s.tour.back_from_editor() }
+        }
+        if back && !skip && tray::allowed(Command::OpenApp, self.activity()) {
+            self.window_request = Some(main_window::Request::Page(main_window::Page::Home));
+        }
+    }
+
     /// Run destinations in order and confirm with one toast.
     fn send_to(&mut self, img: image::RgbaImage, title: String, list: &[DestId]) {
         let list: Vec<DestId> = if list.is_empty() { vec![DestId::Editor] } else { list.to_vec() };
@@ -1035,7 +1103,7 @@ impl App {
         let mut path = None;
         for d in list {
             match d {
-                DestId::Editor => self.open_editor(img.clone(), title.clone()),
+                DestId::Editor => self.open_editor(img.clone(), title.clone(), true),
                 DestId::Picker => {}
                 d => match dest::send(d, &img, &self.settings.dest_context(&title)) {
                     Ok(Sent::Cancelled) => {}
@@ -1083,9 +1151,25 @@ impl App {
         self.editors.push((editor_ui::EditorWindow::new(editor), true));
     }
 
-    fn open_editor(&mut self, img: image::RgbaImage, title: String) {
+    /// Open `img` in a new editor. `from_capture`: it is a capture's picture (never an opened or
+    /// dropped file), which the first-run tour follows when it was taken at step 1.
+    fn open_editor(&mut self, img: image::RgbaImage, title: String, from_capture: bool) {
         let editor = editor_ui::Editor::new(img, title.clone(), self.settings.editor_keys.clone(), self.settings.dest_context(&title), self.settings.editor.clone());
         self.add_editor(editor);
+        if !from_capture {
+            return;
+        }
+        // A picture taken at the tour's step 1 (its "Try it now", the lit tile or the shortcut):
+        // the tour follows it into this editor.
+        let Some((w, _)) = self.editors.last() else { return };
+        let trip = self.window.lock().ok().and_then(|mut s| {
+            let path = s.tour.path?;
+            let of = s.tour.steps().len();
+            s.tour.follow_into_editor(w.id).then(|| onboarding::SideTrip::new(path, of, &onboarding::EditorFacts::of(&self.settings)))
+        });
+        if let (Some(trip), Ok(mut e)) = (trip, w.editor.lock()) {
+            e.tour_side = Some(trip);
+        }
     }
 
     /// Open a recording in the editor's video mode (the GIF editor).
@@ -1183,7 +1267,7 @@ impl App {
             self.start_image_read(ctx, job);
         }
         match settled {
-            open_image::Settled::Open(img, title) => self.open_editor(img, title),
+            open_image::Settled::Open(img, title) => self.open_editor(img, title, false),
             open_image::Settled::Failed(sentence) => self.notify(sentence),
             open_image::Settled::Superseded => {}
         }
@@ -1203,6 +1287,7 @@ impl App {
             self.menu_request(ctx, request);
         }
         self.tick_quit(ctx);
+        self.tour_editors();
         self.editors.retain(|(w, _)| !w.is_closed());
         for (w, first) in &mut self.editors {
             w.show(ctx, self.icon.clone(), std::mem::take(first));
@@ -1280,6 +1365,15 @@ impl App {
                         s.check_for_updates();
                     }
                     self.window_request = Some(main_window::Request::Page(main_window::Page::Preferences));
+                }
+            }
+            // Help › Show me around: the main window on Home, with the tour's welcome card.
+            AppRequest::ShowMeAround => {
+                if tray::allowed(Command::OpenApp, self.activity()) {
+                    if let Ok(mut s) = self.window.lock() {
+                        s.tour.welcome();
+                    }
+                    self.window_request = Some(main_window::Request::Page(main_window::Page::Home));
                 }
             }
             AppRequest::LogFolder => {
@@ -1530,6 +1624,14 @@ impl App {
             let edited = if actions.is_empty() { None } else { Some(s.prefs.settings.clone()) };
             (actions, edited, s.prefs.state.tab, s.capture.take(), s.edit_project.take(), std::mem::take(&mut s.app_requests), s.open_image.take(), s.size_to_save.take())
         };
+        // The first-run tour was finished or skipped: it never starts by itself again.
+        if self.window.lock().is_ok_and(|mut s| s.tour.take_seen()) {
+            self.settings.onboarding_seen = true;
+            if let Ok(mut s) = self.window.lock() {
+                s.prefs.settings.onboarding_seen = true;
+            }
+            self.save_settings();
+        }
         // The user gave the main window a size by hand: it opens at that size from now on.
         if main_window::size_changes(&mut self.settings, window_size) {
             self.save_settings();
@@ -1766,7 +1868,7 @@ impl eframe::App for App {
             static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !DONE.swap(true, Ordering::Relaxed) {
                 if let Ok(img) = image::open(&path) {
-                    self.open_editor(img.to_rgba8(), "Test image".into());
+                    self.open_editor(img.to_rgba8(), "Test image".into(), false);
                 }
             }
         }

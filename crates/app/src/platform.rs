@@ -913,6 +913,14 @@ pub fn set_foreground(_hwnd: WindowId) {}
 #[cfg(windows)]
 const RUN_KEY: windows::core::PCWSTR = windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
+/// The argument the Run entry starts Mythicshot with: a start at sign-in.
+pub const AUTOSTART_ARG: &str = "--autostart";
+
+/// The Run entry's value for the program at `exe`.
+pub fn run_value(exe: &std::path::Path) -> String {
+    format!("\"{}\" {AUTOSTART_ARG}", exe.display())
+}
+
 /// Whether Mythicshot starts when the user signs in (the per-user Run key).
 #[cfg(windows)]
 pub fn autostart_enabled() -> bool {
@@ -933,7 +941,7 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
     unsafe {
         if on {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let value: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain(std::iter::once(0)).collect();
+            let value: Vec<u16> = run_value(&exe).encode_utf16().chain(std::iter::once(0)).collect();
             RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Mythicshot"), REG_SZ.0, Some(value.as_ptr() as *const _), (value.len() * 2) as u32)
                 .ok()
                 .map_err(|e| format!("could not turn on start with Windows: {e}"))
