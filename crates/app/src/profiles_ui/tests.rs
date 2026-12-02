@@ -1804,3 +1804,43 @@ fn a_save_that_fails_after_the_sign_in_ends_that_connection_at_the_site() {
     assert!(g.error.is_some());
     assert!(ends_after(&s, &g).is_empty());
 }
+
+// ---- 16. Sign in again from a computer that still holds a working token ----
+
+/// The profile's own old token is ended at the site only once the new sign-in for the same
+/// account was saved; a renewal that fails, is cancelled, or comes back as another account
+/// leaves the working connection as it was.
+#[test]
+fn sign_in_again_with_a_working_token_ends_it_only_after_the_new_one_is_saved() {
+    // Cancelled at the confirmation, and a save the store cannot confirm: the old token stays,
+    // here and at the site.
+    for garble in [false, true] {
+        let s = abandoning_site("acc-c", 204);
+        let shelf = TestShelf::with(shelf_with_pc(&s, State::Ready).book(), FakeKeys { garble, ..FakeKeys::with(&[("profile-pc", TOKEN_B)]) });
+        let mut f = flow(&shelf, Purpose::Renew("pc".into()), &s.base);
+        sign_in(&mut f);
+        settle(&mut f);
+        assert!(matches!(f.step(), Step::Renew { .. }));
+        if garble {
+            f.save();
+        } else {
+            f.cancel();
+        }
+        settle(&mut f);
+        assert!(!ends_after(&s, &f).contains(&bearer(TOKEN_B)), "garble {garble}: {:?}", ends(&s));
+        assert_eq!(shelf.book().get("pc").unwrap().state, State::Ready);
+        if !garble {
+            assert_eq!(shelf.keys(), vec![("profile-pc".to_string(), TOKEN_B.to_string())]);
+        }
+    }
+    // Saved for the same account: the old token is ended, once, after the new one is stored.
+    let s = abandoning_site("acc-c", 204);
+    let shelf = shelf_with_pc(&s, State::Ready);
+    let mut f = flow(&shelf, Purpose::Renew("pc".into()), &s.base);
+    sign_in(&mut f);
+    settle(&mut f);
+    f.save();
+    settle(&mut f);
+    assert_eq!(ends_after(&s, &f), vec![bearer(TOKEN_B)]);
+    assert_eq!(shelf.keys(), vec![("profile-pc".to_string(), NEW_TOKEN.to_string())]);
+}

@@ -51,6 +51,10 @@ pub const NOT_OFFERED: &str = "This site does not offer Sign in yet. Paste a tok
 /// The heading and the sentence for a code that ran out or was turned down.
 pub const NOT_CONNECTED_HEADING: &str = "This computer was not connected";
 pub const NOT_CONNECTED_TEXT: &str = "The code ran out or was turned down in the browser. Nothing was changed.";
+/// Proposed wording, after [`NOT_CONNECTED_TEXT`]: the one cause of a code that ran out the app
+/// cannot see (the site answers "pending" until the code runs out, and gives the reason only on
+/// its Connections page).
+pub const AT_LIMIT_HINT: &str = "";
 /// When an answer was lost and the code was gone after it: the site may have connected this computer.
 pub const LOST_ANSWER_TEXT: &str = "The site's answer was lost on the way. If this computer shows on the Connections page of your dashboard, disconnect it there, then sign in again.";
 /// What every other failure starts with.
