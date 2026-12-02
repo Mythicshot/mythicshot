@@ -473,6 +473,9 @@ pub enum Step {
     /// A sign-in for profile `id` passed the check and is that profile's account: what it is, and
     /// "Save profile" to take it. Nothing is stored before.
     Renew { candidate: Candidate, id: String },
+    /// The sign-in was saved as a profile at once, under its default name, and is the active
+    /// profile: the name can still be changed ("Save profile"); Cancel removes it again.
+    Saved { id: String, name: String },
     /// Saved, switched, renewed or cancelled: the form is done.
     Finished,
 }
@@ -643,7 +646,7 @@ impl AddFlow {
     #[cfg(test)]
     pub fn name_mut(&mut self) -> Option<&mut String> {
         match &mut self.step {
-            Step::Checked { name, .. } => Some(name),
+            Step::Checked { name, .. } | Step::Saved { name, .. } => Some(name),
             _ => None,
         }
     }
@@ -950,6 +953,7 @@ impl AddFlow {
                     }
                 });
             }
+            Step::Saved { .. } => {}
             Step::Same { name, .. } => {
                 note(ui, Tone::Warn, &format!("{}\n{}", profiles::exists(name), profiles::exists_why()));
                 theme::block_gap(ui);

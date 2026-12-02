@@ -310,9 +310,10 @@ fn an_update_from_another_profile_is_refused_with_the_three_choices() {
 // ---- 3. Adding a profile ----
 
 #[test]
-fn save_profile_waits_for_the_check_and_a_good_sign_in_is_saved_only_then() {
+fn a_good_sign_in_is_saved_at_once_as_the_active_profile_without_save_profile() {
     let s = working_site();
-    let shelf = TestShelf::with(Book::default(), FakeKeys::default());
+    let before = Book { legacy: None, list: vec![profile("pa", "Cowfee Raid Tools · tours.example.com", "https://tours.example.com", Some("alex"), Some("Cowfee Raid Tools"), State::Ready)], active: Some("pa".into()) };
+    let shelf = TestShelf::with(before, FakeKeys::with(&[("profile-pa", TOKEN_A)]));
     let mut f = flow(&shelf, Purpose::New, "");
     assert!(!f.can_sign_in() && !f.can_save(), "nothing to sign in to yet");
     for bad in ["tours.example.com", "http://tours.example.com", "https://tours.example.com/?x"] {
@@ -322,26 +323,51 @@ fn save_profile_waits_for_the_check_and_a_good_sign_in_is_saved_only_then() {
     f.address = s.base.clone();
     assert!(f.can_sign_in() && !f.can_save());
     f.save();
-    assert!(shelf.keys().is_empty(), "Save before the check does nothing");
+    assert_eq!(shelf.keys(), vec![("profile-pa".to_string(), TOKEN_A.to_string())], "Save before the check does nothing");
     sign_in(&mut f);
-    // Checked: the site named the account and the workspace for the new token.
-    let Step::Checked { candidate, name } = f.step() else { panic!("not checked") };
-    assert_eq!(profiles::connected(candidate.account.as_deref(), &candidate.workspace), format!("Connected. Signed in as {ACCOUNT}, workspace \"customer1\"."));
+    settle(&mut f);
+    // Saved the moment the check passed, under its default name, and made the active profile:
+    // nothing else has to be pressed for publishing to go to this account.
+    let Step::Saved { id, name } = f.step() else { panic!("not saved at once") };
+    let id = id.clone();
     assert_eq!(*name, format!("customer1 · {}", s.base.trim_start_matches("http://")));
-    assert!(f.can_save());
-    // Nothing is stored before Save, and the check was the only request with the token.
-    assert!(shelf.keys().is_empty() && shelf.book().list.is_empty());
-    let with_token: Vec<_> = s.requests().into_iter().filter(|r| r.auth.is_some()).collect();
+    let book = shelf.book();
+    assert_eq!(book.active.as_deref(), Some(id.as_str()), "the new profile is the active one");
+    assert_eq!(crate::publish_ui::pin_in(&book, s.base.clone()).profile.as_deref(), Some(id.as_str()), "a publish started now goes with it");
+    let p = book.get(&id).unwrap();
+    assert_eq!((p.server.as_str(), p.account.as_deref(), p.workspace.as_deref(), p.state), (s.base.as_str(), Some(ACCOUNT), Some("customer1"), State::Ready));
+    assert!(shelf.keys().contains(&(publish::profile_key(&id), NEW_TOKEN.to_string())));
+    // The check was the only request with the new token.
     let bearer = format!("Bearer {NEW_TOKEN}");
+    let with_token: Vec<_> = s.requests().into_iter().filter(|r| r.auth.is_some()).collect();
     assert_eq!(with_token.iter().map(|r| (r.line.as_str(), r.auth.as_deref())).collect::<Vec<_>>(), vec![("GET /api/v1/me", Some(bearer.as_str()))]);
+    // The form says so, and the name can still be changed.
+    let texts = form_texts(&mut f).join(" ");
+    assert!(texts.contains(&profiles::connected(Some(ACCOUNT), "customer1")), "{texts}");
+    assert!(texts.contains(&profiles::saved_active(&format!("customer1 · {}", s.base.trim_start_matches("http://")))), "{texts}");
     *f.name_mut().unwrap() = "customer1 test".into();
+    assert!(f.can_save());
     f.save();
     settle(&mut f);
     assert!(f.is_finished());
     let book = shelf.book();
-    let p = book.active().unwrap();
-    assert_eq!((p.name.as_str(), p.server.as_str(), p.account.as_deref(), p.workspace.as_deref(), p.state), ("customer1 test", s.base.as_str(), Some(ACCOUNT), Some("customer1"), State::Ready));
-    assert_eq!(shelf.keys(), vec![(publish::profile_key(&p.id), NEW_TOKEN.to_string())]);
+    assert_eq!((book.get(&id).unwrap().name.as_str(), book.active.as_deref()), ("customer1 test", Some(id.as_str())));
+    assert_eq!(book.list.len(), 2, "the first profile stays");
+}
+
+#[test]
+fn save_profile_with_the_name_unchanged_only_closes_the_form() {
+    let s = working_site();
+    let shelf = TestShelf::with(Book::default(), FakeKeys::default());
+    let mut f = flow(&shelf, Purpose::New, &s.base);
+    sign_in(&mut f);
+    settle(&mut f);
+    assert!(matches!(f.step(), Step::Saved { .. }));
+    let book = shelf.book();
+    f.save();
+    settle(&mut f);
+    assert!(f.is_finished());
+    assert_eq!(shelf.book(), book);
 }
 
 #[test]
@@ -412,16 +438,17 @@ fn a_pasted_token_for_a_site_without_sign_in_is_checked_before_anything_is_saved
     assert_eq!(f.error.as_deref(), Some(profiles::NOT_SAVED));
     assert!(!f.can_save() && shelf.keys().is_empty() && shelf.writes().is_empty());
     assert!(s.requests().iter().all(|r| r.line == "GET /api/v1/me"), "nothing but the check is asked");
-    // The right one: checked, offered under its name, and saved only on Save profile.
+    // The right one: checked, then saved at once as the active profile.
     check_paste(&mut f, TOKEN_A);
-    let Step::Checked { candidate, .. } = f.step() else { panic!("not checked: {:?}", f.error) };
-    assert_eq!((candidate.workspace.as_str(), candidate.account.as_deref()), ("Old site", None));
-    assert!(shelf.keys().is_empty());
+    settle(&mut f);
+    let Step::Saved { id, .. } = f.step() else { panic!("not saved: {:?}", f.error) };
+    let id = id.clone();
+    let book = shelf.book();
+    assert_eq!((book.active.as_deref(), book.get(&id).unwrap().workspace.as_deref(), book.get(&id).unwrap().account.as_deref()), (Some(id.as_str()), Some("Old site"), None));
+    assert_eq!(shelf.keys(), vec![(publish::profile_key(&id), TOKEN_A.to_string())]);
     f.save();
     settle(&mut f);
     assert!(f.is_finished());
-    let id = shelf.book().active.clone().unwrap();
-    assert_eq!(shelf.keys(), vec![(publish::profile_key(&id), TOKEN_A.to_string())]);
 }
 
 #[test]
@@ -458,16 +485,21 @@ fn cancelling_at_any_step_leaves_no_profile_and_no_token() {
     assert!(f.is_finished() && !f.is_signing_in());
     std::thread::sleep(Duration::from_millis(300));
     assert!(shelf.book().list.is_empty() && shelf.keys().is_empty());
-    // After the check passed, before Save.
+    // After the sign-in was saved: Cancel takes the profile away again, and the profile that
+    // was active before is active again.
     let s = working_site();
-    let shelf = TestShelf::with(Book::default(), FakeKeys::default());
+    let before = Book { legacy: None, list: vec![profile("pa", "A", "https://tours.example.com", None, Some("A"), State::Ready)], active: Some("pa".into()) };
+    let shelf = TestShelf::with(before.clone(), FakeKeys::with(&[("profile-pa", TOKEN_A)]));
     let mut f = flow(&shelf, Purpose::New, &s.base);
     sign_in(&mut f);
-    assert!(f.can_save());
+    settle(&mut f);
+    assert!(matches!(f.step(), Step::Saved { .. }) && shelf.book().list.len() == 2);
     f.cancel();
+    settle(&mut f);
     assert!(f.is_finished() && !f.can_save());
     f.save();
-    assert!(shelf.book().list.is_empty() && shelf.keys().is_empty() && shelf.writes().is_empty());
+    assert_eq!(shelf.book(), before);
+    assert_eq!(shelf.keys(), vec![("profile-pa".to_string(), TOKEN_A.to_string())]);
 }
 
 #[test]
@@ -476,7 +508,9 @@ fn cancel_waits_while_save_profile_runs() {
     let shelf = TestShelf::with(Book::default(), FakeKeys::default());
     let mut f = flow(&shelf, Purpose::New, &s.base);
     sign_in(&mut f);
-    // The save runs while the shelf is held: it cannot end before the test lets it.
+    settle(&mut f);
+    *f.name_mut().unwrap() = "renamed".into();
+    // The rename runs while the shelf is held: it cannot end before the test lets it.
     let hold = lock(&shelf.inner);
     f.save();
     assert!(f.is_working() && !f.can_cancel());
@@ -485,7 +519,8 @@ fn cancel_waits_while_save_profile_runs() {
     drop(hold);
     settle(&mut f);
     assert!(f.is_finished());
-    assert_eq!(shelf.book().list.len(), 1, "the save went through, and nothing was left half-done");
+    let book = shelf.book();
+    assert_eq!((book.list.len(), book.list[0].name.as_str()), (1, "renamed"), "the save went through, and nothing was left half-done");
 }
 
 #[test]
@@ -494,7 +529,6 @@ fn a_save_the_store_cannot_confirm_says_why_and_leaves_nothing() {
     let shelf = TestShelf::with(Book::default(), FakeKeys { garble: true, ..FakeKeys::default() });
     let mut f = flow(&shelf, Purpose::New, &s.base);
     sign_in(&mut f);
-    f.save();
     settle(&mut f);
     assert!(!f.is_finished() && matches!(f.step(), Step::Address));
     assert!(f.error.as_deref().is_some_and(|e| e.starts_with("Could not use the credential store") && !e.contains("dp_")), "{:?}", f.error);
@@ -595,10 +629,12 @@ fn try_a_different_account_signs_in_again_at_the_same_address_and_stores_nothing
         f.poll_sign_in();
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(matches!(f.step(), Step::Checked { .. }), "on to the name");
+    settle(&mut f);
+    let Step::Saved { id, .. } = f.step() else { panic!("the other account was not saved") };
+    assert_eq!(shelf.book().active.as_deref(), Some(id.as_str()));
     assert_eq!(lock(&opened).len(), 2, "the browser was opened twice");
     assert_eq!(s.lines().iter().filter(|l| *l == "POST /api/v1/connect/start").count(), 2, "a new code");
-    assert!(shelf.writes().is_empty());
+    assert_eq!(shelf.book().list.len(), 2, "only the second sign-in was kept");
 }
 
 #[test]
@@ -666,11 +702,12 @@ fn sign_in_again_renews_the_same_account_and_offers_another_as_a_new_profile() {
     let mut f = flow(&shelf, Purpose::Renew("pc".into()), &other.base);
     sign_in(&mut f);
     settle(&mut f);
-    let Step::Checked { candidate, .. } = f.step() else { panic!("not offered as a new profile") };
-    assert_eq!(candidate.identity, ided(WS_ID, "acc-intruder"));
+    let Step::Saved { id, .. } = f.step() else { panic!("not saved as a new profile") };
+    let id = id.clone();
+    assert_eq!(shelf.book().get(&id).unwrap().identity, Some(ided(WS_ID, "acc-intruder")));
     assert_eq!(f.purpose, Purpose::New);
-    assert_eq!(shelf.book(), book);
-    assert_eq!(shelf.keys(), vec![("profile-pc".to_string(), TOKEN_A.to_string())]);
+    assert_eq!(shelf.book().get("pc"), book.get("pc"), "the old profile is as it was");
+    assert!(shelf.keys().contains(&("profile-pc".to_string(), TOKEN_A.to_string())));
 }
 
 #[test]
@@ -1015,13 +1052,11 @@ fn no_other_path_ends_a_token() {
     let mut f = flow(&shelf, Purpose::Renew("pc".into()), &s.base);
     sign_in(&mut f);
     settle(&mut f);
-    assert!(matches!(f.step(), Step::Checked { .. }), "offered as a new profile");
+    assert!(matches!(f.step(), Step::Saved { .. }), "saved as a new profile");
     // ...and its save fails: the store cannot take it.
     let failing = TestShelf::with(Book { legacy: None, list: vec![pc.clone()], active: Some("pc".into()) }, FakeKeys { garble: true, ..FakeKeys::with(&[("profile-pc", TOKEN_B)]) });
     let mut g = flow(&failing, Purpose::New, &s.base);
     sign_in(&mut g);
-    settle(&mut g);
-    g.save();
     settle(&mut g);
     assert!(g.error.is_some(), "the save failed");
     wait_flow_ended(&f);
@@ -1347,17 +1382,29 @@ fn every_way_of_leaving_a_passed_sign_in_unkept_ends_its_connection_once() {
     f.try_different_account();
     assert_eq!(ended_once(&s, &f), vec![bearer(NEW_TOKEN)], "Try a different account");
     assert_eq!(shelf.keys(), vec![("profile-pc".to_string(), TOKEN_B.to_string())]);
-    // Cancel at the name, and at the renewal's confirmation.
-    for (purpose, account) in [(Purpose::New, "acc-new"), (Purpose::Renew("pc".into()), "acc-c")] {
-        let s = abandoning_site(account, 204);
-        let shelf = shelf_with_pc(&s, State::SignInAgain);
-        let mut f = flow(&shelf, purpose.clone(), &s.base);
-        sign_in(&mut f);
-        assert!(matches!(f.step(), Step::Checked { .. } | Step::Renew { .. }), "{purpose:?}");
-        f.cancel();
-        assert_eq!(ended_once(&s, &f), vec![bearer(NEW_TOKEN)], "Cancel, {purpose:?}");
-        assert!(f.error.is_none() && shelf.writes().is_empty());
-    }
+    // Cancel at the renewal's confirmation.
+    let s = abandoning_site("acc-c", 204);
+    let shelf = shelf_with_pc(&s, State::SignInAgain);
+    let mut f = flow(&shelf, Purpose::Renew("pc".into()), &s.base);
+    sign_in(&mut f);
+    assert!(matches!(f.step(), Step::Renew { .. }));
+    f.cancel();
+    assert_eq!(ended_once(&s, &f), vec![bearer(NEW_TOKEN)], "Cancel at the confirmation");
+    assert!(f.error.is_none() && shelf.writes().is_empty());
+    // Cancel once a new sign-in was saved: the profile goes, and its connection is ended at the
+    // site, once; the profile active before is active again.
+    let s = abandoning_site("acc-new", 204);
+    let shelf = shelf_with_pc(&s, State::Ready);
+    let mut f = flow(&shelf, Purpose::New, &s.base);
+    sign_in(&mut f);
+    settle(&mut f);
+    assert!(matches!(f.step(), Step::Saved { .. }));
+    f.cancel();
+    settle(&mut f);
+    assert_eq!(ended_once(&s, &f), vec![bearer(NEW_TOKEN)], "Cancel after the save");
+    assert!(f.is_finished() && f.error.is_none());
+    assert_eq!((shelf.book().list.len(), shelf.book().active.as_deref()), (1, Some("pc")));
+    assert_eq!(shelf.keys(), vec![("profile-pc".to_string(), TOKEN_B.to_string())]);
     // Switch to it, for a profile that is ready.
     let s = abandoning_site("acc-c", 204);
     let shelf = shelf_with_pc(&s, State::Ready);
@@ -1377,6 +1424,7 @@ fn a_kept_sign_in_or_a_pasted_token_ends_nothing() {
     let shelf = shelf_with_pc(&s, State::Ready);
     let mut f = flow(&shelf, Purpose::New, &s.base);
     sign_in(&mut f);
+    settle(&mut f);
     f.save();
     settle(&mut f);
     assert!(f.is_finished());
@@ -1392,8 +1440,10 @@ fn a_kept_sign_in_or_a_pasted_token_ends_nothing() {
     let shelf3 = shelf_with_pc(&s3, State::Ready);
     let mut h = flow(&shelf3, Purpose::New, &s3.base);
     check_paste(&mut h, TOKEN_A);
-    assert!(matches!(h.step(), Step::Checked { .. }), "{:?}", h.error);
+    settle(&mut h);
+    assert!(matches!(h.step(), Step::Saved { .. }), "{:?}", h.error);
     h.cancel();
+    settle(&mut h);
     std::thread::sleep(Duration::from_millis(200));
     // The save ends nothing of the new token (the renewal ends only the old one it replaced).
     assert!(ends(&s).is_empty() && ends(&s3).is_empty(), "{:?} {:?}", ends(&s), ends(&s3));
@@ -1405,11 +1455,12 @@ fn a_kept_sign_in_or_a_pasted_token_ends_nothing() {
 #[test]
 fn ending_an_abandoned_connection_is_silent_on_every_answer() {
     for code in [401, 404, 409, 500] {
-        let s = abandoning_site("acc-new", code);
+        let s = abandoning_site("acc-c", code);
         let shelf = shelf_with_pc(&s, State::Ready);
         let mut f = flow(&shelf, Purpose::New, &s.base);
         sign_in(&mut f);
-        f.cancel();
+        assert!(matches!(f.step(), Step::Same { .. }));
+        f.switch_to_it();
         assert_eq!(ended_once(&s, &f), vec![bearer(NEW_TOKEN)], "{code}");
         f.poll();
         assert!(f.error.is_none() && lock(&f.endings.notices).is_empty(), "{code}: {:?}", f.error);
@@ -1428,7 +1479,9 @@ fn an_abandoned_connection_held_by_a_saved_profile_or_the_old_entry_is_not_ended
         let shelf = TestShelf::with(Book { legacy: None, list: vec![pc, pd], active: Some("pc".into()) }, FakeKeys::with(&[("profile-pc", TOKEN_B), (key, NEW_TOKEN)]));
         let mut f = flow(&shelf, Purpose::New, &s.base);
         sign_in(&mut f);
+        settle(&mut f);
         f.cancel();
+        settle(&mut f);
         wait_flow_ended(&f);
         std::thread::sleep(Duration::from_millis(100));
         assert!(ends(&s).is_empty(), "{key}: {:?}", ends(&s));
@@ -1450,9 +1503,42 @@ fn an_abandoned_connection_being_ended_counts_as_running_work() {
     let shelf = shelf_with_pc(&s, State::Ready);
     let mut f = flow(&shelf, Purpose::New, &s.base);
     sign_in(&mut f);
+    settle(&mut f);
     f.cancel();
+    settle(&mut f);
     assert!(f.is_finished(), "Cancel does not wait for the site");
     assert!(f.is_ending() && crate::profiles_ui::endings_in_flight());
     wait_flow_ended(&f);
     assert!(f.error.is_none());
+}
+
+// ---- 12. Publishing to the right account ----
+
+/// Cancel once the sign-in was saved, at a site that could not end the connection: the profile
+/// goes all the same, and the Workspace page says that the site still lists this computer.
+#[test]
+fn cancel_after_the_save_at_a_site_that_cannot_end_the_connection_says_so() {
+    let s = abandoning_site("acc-new", 500);
+    let shelf = shelf_with_pc(&s, State::Ready);
+    let for_flow = shelf.clone();
+    let make: Arc<dyn Fn(Purpose, String) -> AddFlow + Send + Sync> = Arc::new(move |purpose, address| flow(&for_flow, purpose, &address));
+    let make_shelf: Arc<dyn Shelf> = shelf.clone();
+    let mut panel = Panel::with(make_shelf, make);
+    panel.add();
+    let Mode::Add(f) = &mut panel.mode else { panic!("no form") };
+    f.address = s.base.clone();
+    sign_in(f);
+    settle(f);
+    let Step::Saved { name, .. } = f.step() else { panic!("not saved") };
+    let name = name.clone();
+    f.cancel();
+    settle(f);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while panel.notices().is_empty() {
+        assert!(Instant::now() < deadline, "nothing was said");
+        std::thread::sleep(Duration::from_millis(5));
+        panel.poll(None);
+    }
+    assert_eq!(panel.notices(), [profiles::not_ended(&name)]);
+    assert_eq!(shelf.book().list.len(), 1);
 }

@@ -115,6 +115,14 @@ pub fn to_line(workspace: Option<&str>, server: &str) -> Option<String> {
     })
 }
 
+/// [`to_line`], and who the profile is signed in as when the site named the account: "To
+/// billingtest at tours.example.com, signed in as billingtest". Two accounts on one address are
+/// told apart by it.
+pub fn destination_line(workspace: Option<&str>, server: &str, account: Option<&str>) -> Option<String> {
+    let _ = account;
+    to_line(workspace, server)
+}
+
 /// "1920 × 1080 · PNG · 1.4 MB".
 pub fn image_details(width: u32, height: u32, media: MediaType, bytes: u64) -> String {
     format!("{width} × {height} · {} · {}", media.label(), publish_ui::size_text(bytes))
@@ -447,6 +455,8 @@ pub struct ShareDialog {
     /// The profile the window was opened or last switched to: the window follows a switch until
     /// Publish is pressed, and the job keeps the profile it started with.
     profile: Option<String>,
+    /// The profile the previous publish of this session went with, when the window opened.
+    last_publish: Option<String>,
 }
 
 impl Drop for ShareDialog {
@@ -494,6 +504,7 @@ impl ShareDialog {
             clock: Box::new(Instant::now),
             copy_failed: false,
             profile: publish_ui::pin().profile,
+            last_publish: None,
         }
     }
 

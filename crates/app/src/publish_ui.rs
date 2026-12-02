@@ -421,6 +421,20 @@ pub fn pin() -> Pin {
     Pin { profile: c.wired.book.active().map(|p| p.id.clone()), server: c.test_server.clone().unwrap_or_else(|| c.server.clone()) }
 }
 
+/// What the tour dialog says under its heading: where the tour goes ([`share_ui::destination_line`]
+/// for the active profile), then the line a switch since the last publish of this session (`last`)
+/// gets ([`profiles::switch_notice`]). Empty without an active profile.
+pub fn destination_lines(book: &Book, last: Option<&str>) -> Vec<String> {
+    let _ = (book, last);
+    Vec::new()
+}
+
+/// The profile a job starting now with the profiles `book` uses, sending to `server`.
+pub fn pin_in(book: &Book, server: String) -> Pin {
+    let _ = book;
+    Pin { profile: None, server }
+}
+
 /// The token of the profile `pin` names, for `pin.server` only; see [`profiles::token_for`].
 /// In a debug build run with the test hook, the hook's address takes the place of the profile's.
 pub fn token_for_pin(pin: &Pin) -> Result<String, String> {
@@ -4708,5 +4722,20 @@ pub(crate) mod tests {
         assert_eq!(p.main_label(), "Publish");
         assert_eq!(p.hint_line(Mode::PublishNow, Goes::DraftTour, false), Some("Publishes the whole tour with this chapter. Anyone with the link can view it."));
         assert!(matches!(draw(&mut p, key_press(egui::Key::Enter)), Some(PickerOutcome::Upload { access: Access::Public, .. })));
+    }
+
+    // ---- Publishing to the right account ----
+
+    #[test]
+    fn the_tour_dialog_says_where_it_goes_and_a_switch_since_the_last_publish() {
+        use crate::profiles::{Profile, State};
+        let p = |id: &str, name: &str, account: &str, ws: &str| Profile { id: id.into(), name: name.into(), server: "https://tours.example.com".into(), account: Some(account.into()), workspace: Some(ws.into()), identity: None, state: State::Ready, named: true };
+        let book = Book { list: vec![p("pa", "Cowfee Raid Tools · tours.example.com", "alex", "Cowfee Raid Tools"), p("pb", "billingtest · tours.example.com", "billingtest", "billingtest")], active: Some("pb".into()), legacy: None };
+        assert_eq!(destination_lines(&book, None), vec!["To billingtest at tours.example.com, signed in as billingtest".to_string()]);
+        assert_eq!(destination_lines(&book, Some("pb")).len(), 1);
+        assert_eq!(destination_lines(&book, Some("pa"))[1], profiles::other_than_last("Cowfee Raid Tools · tours.example.com", "billingtest · tours.example.com"));
+        assert!(destination_lines(&Book::default(), Some("pa")).is_empty());
+        // A publish started now goes with the active profile.
+        assert_eq!(pin_in(&book, "https://tours.example.com".into()).profile.as_deref(), Some("pb"));
     }
 }

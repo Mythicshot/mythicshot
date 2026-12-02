@@ -1267,3 +1267,39 @@ fn every_label_fits_its_button_in_the_interface_font() {
 
 #[path = "stamp_tests.rs"]
 mod stamp_tests;
+
+// ---- Publishing to the right account ----
+
+fn two_accounts(active: &str) -> crate::profiles::Book {
+    use crate::profiles::{Profile, State};
+    let p = |id: &str, name: &str, account: &str, ws: &str| Profile { id: id.into(), name: name.into(), server: SERVER.into(), account: Some(account.into()), workspace: Some(ws.into()), identity: None, state: State::Ready, named: true };
+    crate::profiles::Book { list: vec![p("pa", "Cowfee Raid Tools · tours.example.com", "alex", "Cowfee Raid Tools"), p("pb", "billingtest · tours.example.com", "billingtest", "billingtest")], active: Some(active.into()), legacy: None }
+}
+
+#[test]
+fn the_window_opens_on_the_active_profile_and_names_the_account_it_goes_to() {
+    crate::publish_ui::with_test_book(two_accounts("pb"), || {
+        let d = image_form();
+        assert_eq!(d.profile.as_deref(), Some("pb"), "the active profile, whatever was published to before");
+        d.set_workspace("billingtest");
+        assert_eq!(d.view().lines[0], Line::Muted("To billingtest at tours.example.com, signed in as billingtest".into()));
+    });
+    assert_eq!(destination_line(Some("Acme"), SERVER, None).as_deref(), Some("To Acme at tours.example.com"));
+    assert_eq!(destination_line(None, SERVER, Some("robin")).as_deref(), Some("To tours.example.com, signed in as robin"));
+}
+
+#[test]
+fn a_switch_since_the_last_publish_is_said_in_the_window() {
+    crate::publish_ui::with_test_book(two_accounts("pb"), || {
+        let mut d = image_form();
+        d.set_workspace("billingtest");
+        d.last_publish = Some("pa".into());
+        let notice = Line::Warning(crate::profiles::other_than_last("Cowfee Raid Tools · tours.example.com", "billingtest · tours.example.com"));
+        let v = d.view();
+        assert_eq!(v.lines.get(1), Some(&notice), "right under where it goes: {:?}", v.lines);
+        d.last_publish = Some("pb".into());
+        assert!(!d.view().lines.contains(&notice));
+        d.last_publish = None;
+        assert!(!d.view().lines.contains(&notice));
+    });
+}

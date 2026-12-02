@@ -96,6 +96,21 @@ pub fn exists(name: &str) -> String {
 /// The button beside "Switch to it" that signs in afresh.
 pub const TRY_DIFFERENT_ACCOUNT: &str = "Try a different account";
 
+/// Proposed wording, waiting for the owner: under the connected line once the sign-in was saved
+/// as a profile at once (it is the active one from then on).
+pub fn saved_active(name: &str) -> String {
+    format!("Saved as \"{name}\" and made the active profile. Everything you publish now goes to this account.")
+}
+
+/// Proposed wording: under the name field of a profile that was just saved.
+pub const SAVED_HINT: &str = "You can change the name now or later. Cancel removes this profile again and disconnects this computer from the account.";
+
+/// Proposed wording: the one line a publish dialog shows when its profile is not the one the
+/// previous publish of this session went to.
+pub fn other_than_last(last: &str, now: &str) -> String {
+    format!("Your last publish went to \"{last}\". This one goes to \"{now}\".")
+}
+
 /// The second sentence under [`exists`], saying why the sign-in came back as an account that
 /// has a profile.
 pub fn exists_why() -> String {
@@ -429,6 +444,21 @@ pub fn save_new(book: &mut Book, store: &dyn KeyStore, c: Candidate, name: &str)
     book.list.push(Profile { id: id.clone(), name, server: c.server.clone(), account: c.account.clone(), workspace: Some(c.workspace.clone()), identity: Some(c.identity.clone()), state: State::Ready, named: true });
     book.active = Some(id.clone());
     Ok(id)
+}
+
+/// Give profile `id` the name `name` (cleaned as every name is). An empty name, or no such
+/// profile, changes nothing. True when the name changed.
+pub fn rename(book: &mut Book, id: &str, name: &str) -> bool {
+    let _ = (book, id, name);
+    false
+}
+
+/// The line a publish dialog shows when more than one profile exists and the profile it would
+/// publish with (`selected`) is not the one the previous publish of this session went to
+/// (`last`): a switch is never silent. None otherwise, and when either is unknown.
+pub fn switch_notice(book: &Book, selected: Option<&str>, last: Option<&str>) -> Option<String> {
+    let _ = (book, selected, last);
+    None
 }
 
 /// What a new sign-in for an existing profile came to.

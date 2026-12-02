@@ -1169,3 +1169,53 @@ fn the_log_line_after_a_renewal_names_the_site_and_never_the_token() {
     assert_eq!(lines.iter().collect::<std::collections::BTreeSet<_>>().len(), 5, "each outcome its own line");
     assert!(lines[4].contains("keeps") && lines[4].contains("not a sign-in connection"), "{}", lines[4]);
 }
+
+// ---- 12. Publishing to the right account ----
+
+#[test]
+fn a_profile_is_renamed_only_to_a_name_that_is_one() {
+    let mut b = book(vec![profile("pa", "Old name", SITE, None, Some("Acme"))], "pa");
+    assert!(rename(&mut b, "pa", "  New name\u{202e} "));
+    assert_eq!(b.get("pa").unwrap().name, "New name");
+    assert!(!rename(&mut b, "pa", "New name"), "the same name is no change");
+    assert!(!rename(&mut b, "pa", "   "), "an empty name keeps the old one");
+    assert!(!rename(&mut b, "nobody", "X"));
+    assert_eq!(b.get("pa").unwrap().name, "New name");
+}
+
+#[test]
+fn a_switch_since_the_last_publish_of_the_session_is_said_once_there_is_more_than_one_profile() {
+    let two = book(vec![profile("pa", "Cowfee Raid Tools · tours.example.com", SITE, Some("alex"), Some("Cowfee Raid Tools")), profile("pb", "billingtest · tours.example.com", SITE, Some("billingtest"), Some("billingtest"))], "pb");
+    assert_eq!(switch_notice(&two, Some("pb"), Some("pa")).as_deref(), Some("Your last publish went to \"Cowfee Raid Tools · tours.example.com\". This one goes to \"billingtest · tours.example.com\"."));
+    // The same profile, nothing published yet this session, or nothing selected: no line.
+    assert_eq!(switch_notice(&two, Some("pb"), Some("pb")), None);
+    assert_eq!(switch_notice(&two, Some("pb"), None), None);
+    assert_eq!(switch_notice(&two, None, Some("pa")), None);
+    // One profile only: nothing to mix up.
+    let one = book(vec![profile("pb", "billingtest", SITE, None, Some("billingtest"))], "pb");
+    assert_eq!(switch_notice(&one, Some("pb"), Some("pa")), None);
+}
+
+#[test]
+fn two_accounts_on_the_same_site_address_are_told_apart_by_account_and_workspace() {
+    let store = FakeKeys::default();
+    let mut b = Book::default();
+    let a = save_new(&mut b, &store, Candidate::for_test(SITE, Some("alex"), "Cowfee Raid Tools", TOKEN_A), "").unwrap();
+    let c = save_new(&mut b, &store, Candidate::for_test(SITE, Some("billingtest"), "billingtest", TOKEN_B), "").unwrap();
+    let (pa, pc) = (b.get(&a).unwrap().clone(), b.get(&c).unwrap().clone());
+    assert_ne!(pa.name, pc.name);
+    assert_ne!(pa.detail(), pc.detail());
+    assert!(pc.detail().contains("billingtest") && pa.detail().contains("Cowfee Raid Tools"), "{} / {}", pa.detail(), pc.detail());
+    // The same workspace name for two accounts at one address: the default names still differ,
+    // by the account, and so do the lines under them.
+    let mut b = Book::default();
+    let x = save_new(&mut b, &store, Candidate::with_ids(SITE, "Shared", WS_ID, "acc-1", TOKEN_A), "").unwrap();
+    let y = save_new(&mut b, &store, Candidate { account: Some("second".into()), ..Candidate::with_ids(SITE, "Shared", WS_ID, "acc-2", TOKEN_B) }, "").unwrap();
+    let (px, py) = (b.get(&x).unwrap().clone(), b.get(&y).unwrap().clone());
+    assert_ne!(px.name, py.name, "two profiles never share a default name");
+    assert!(py.name.contains("second"), "{}", py.name);
+    assert!(py.detail().contains("second"), "{}", py.detail());
+    // A name the person typed is kept as typed, even when another profile has it.
+    let z = save_new(&mut b, &store, Candidate { account: Some("third".into()), ..Candidate::with_ids(SITE, "Shared", WS_ID, "acc-3", TOKEN_A) }, &px.name).unwrap();
+    assert_eq!(b.get(&z).unwrap().name, px.name);
+}
