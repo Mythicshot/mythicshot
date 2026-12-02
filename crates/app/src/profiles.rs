@@ -46,6 +46,10 @@ pub mod holds;
 /// is written; a profile on it is shown as "Cloud", computed when it is shown.
 pub const CLOUD_SERVER: &str = "https://app.mythicshot.com";
 
+/// Every address of the hosted service: the one place they are listed. New profiles use the
+/// first ([`CLOUD_SERVER`]); profiles made on another one show as Cloud all the same.
+pub const CLOUD_SERVERS: &[&str] = &[CLOUD_SERVER];
+
 /// Whether `server` is the built-in hosted address ([`CLOUD_SERVER`]), as the address rule
 /// writes both.
 pub fn is_cloud(server: &str) -> bool {

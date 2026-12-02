@@ -1225,10 +1225,11 @@ fn two_accounts_on_the_same_site_address_are_told_apart_by_account_and_workspace
 #[test]
 fn the_built_in_hosted_address_is_one_constant_and_only_it_is_cloud() {
     assert_eq!(CLOUD_SERVER, "https://app.mythicshot.com");
-    for cloud in ["https://app.mythicshot.com", "https://app.mythicshot.com/", "https://APP.Mythicshot.com"] {
+    assert_eq!(CLOUD_SERVERS, &[CLOUD_SERVER, "https://tours.mythicshot.com"], "the one list of the hosted addresses; new profiles use the first");
+    for cloud in ["https://app.mythicshot.com", "https://app.mythicshot.com/", "https://APP.Mythicshot.com", "https://tours.mythicshot.com", "https://Tours.mythicshot.com/"] {
         assert!(is_cloud(cloud), "{cloud}");
     }
-    for own in ["https://tours.mythicshot.com", "https://app.mythicshot.com.example.test", "https://mythicshot.com", "https://app.mythicshot.com/demo", "http://localhost:3000", "", "not an address"] {
+    for own in ["https://img.mythicshot.com", "https://tours.mythicshot.com.example.test", "https://app.mythicshot.com.example.test", "https://mythicshot.com", "https://app.mythicshot.com/demo", "http://localhost:3000", "", "not an address"] {
         assert!(!is_cloud(own), "{own}");
     }
 }
@@ -1263,4 +1264,38 @@ fn a_saved_profile_on_the_hosted_address_shows_as_cloud_with_its_stored_data_and
     let mut b = back.clone();
     note_check(&mut b, "pb", "https://app.mythicshot.com", &ws("Robin", None, None));
     assert_eq!(b.get("pb").unwrap().name, "My own name");
+}
+
+#[test]
+fn a_profile_made_on_the_other_hosted_address_shows_as_cloud_without_a_migration() {
+    // The owner's profile, as an earlier version saved it.
+    let owner = profile("pa", "Cowfee Raid Tools · tours.mythicshot.com", "https://tours.mythicshot.com", Some("alex"), Some("Cowfee Raid Tools"));
+    let mut settings = Settings::default();
+    book(vec![owner.clone()], "pa").write_to(&mut settings);
+    let back = Book::of(&settings);
+    assert_eq!(back.list, vec![owner.clone()], "nothing stored is changed");
+    assert_eq!(back.list[0].name, "Cowfee Raid Tools · tours.mythicshot.com", "the name it was saved with stays");
+    assert_eq!(back.list[0].detail(), "alex · Cowfee Raid Tools · Cloud");
+    assert_eq!(site_display("https://tours.mythicshot.com"), CLOUD);
+    // A default name made there now reads Cloud too.
+    assert_eq!(default_name("Cowfee Raid Tools", "https://tours.mythicshot.com"), "Cowfee Raid Tools · Cloud");
+}
+
+#[test]
+fn the_same_account_on_both_hosted_addresses_is_two_profiles_told_apart_and_never_merged() {
+    let store = FakeKeys::default();
+    let mut b = book(vec![Profile { identity: Some(ided(WS_ID, "acc-alex")), ..profile("pa", "Cowfee Raid Tools · tours.mythicshot.com", "https://tours.mythicshot.com", Some("alex"), Some("Cowfee Raid Tools")) }], "pa");
+    // The same account signs in on the address new profiles use: a profile of its own (a token
+    // belongs to one address), never matched to the old one, and the old one is untouched.
+    let c = Candidate { account: Some("alex".into()), ..Candidate::with_ids(CLOUD_SERVER, "Cowfee Raid Tools", WS_ID, "acc-alex", TOKEN_A) };
+    assert!(find_same(&b, &c).is_none());
+    let before = b.get("pa").unwrap().clone();
+    let id = save_new(&mut b, &store, c, "").unwrap();
+    assert_eq!(b.get("pa"), Some(&before));
+    let (old, new) = (b.get("pa").unwrap(), b.get(&id).unwrap());
+    assert_eq!(new.name, "Cowfee Raid Tools · Cloud");
+    // Both say Cloud; the list tells them apart by the address the old one was made on.
+    assert_eq!(new.detail(), "alex · Cowfee Raid Tools · Cloud");
+    assert_eq!(old.detail(), "alex · Cowfee Raid Tools · Cloud (tours.mythicshot.com)");
+    assert_ne!(old.detail(), new.detail());
 }
