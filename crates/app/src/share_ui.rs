@@ -109,9 +109,27 @@ pub fn no_link(kind: Kind) -> String {
 pub fn to_line(workspace: Option<&str>, server: &str) -> Option<String> {
     let host = publish::host_of(server)?;
     let name = workspace.map(share::plain_text).filter(|n| !n.is_empty());
+    // The hosted service is named, not its address: "To Acme on Mythicshot Cloud".
+    if crate::profiles::is_cloud(server) {
+        return Some(match name {
+            Some(name) => format!("To {} on {}", publish_ui::short_title(&name, publish_ui::ROW_TITLE_MAX), crate::profiles::CLOUD),
+            None => format!("To {}", crate::profiles::CLOUD),
+        });
+    }
     Some(match name {
         Some(name) => format!("To {} at {host}", publish_ui::short_title(&name, publish_ui::ROW_TITLE_MAX)),
         None => format!("To {host}"),
+    })
+}
+
+/// [`to_line`], and who the profile is signed in as when the site named the account: "To
+/// billingtest at tours.example.com, signed in as billingtest". Two accounts on one address are
+/// told apart by it.
+pub fn destination_line(workspace: Option<&str>, server: &str, account: Option<&str>) -> Option<String> {
+    let line = to_line(workspace, server)?;
+    Some(match account.map(share::plain_text).filter(|a| !a.is_empty()) {
+        Some(account) => format!("{line}, signed in as {}", publish_ui::short_title(&account, publish_ui::ROW_TITLE_MAX)),
+        None => line,
     })
 }
 
@@ -447,6 +465,8 @@ pub struct ShareDialog {
     /// The profile the window was opened or last switched to: the window follows a switch until
     /// Publish is pressed, and the job keeps the profile it started with.
     profile: Option<String>,
+    /// The profile the previous publish of this session went with, when the window opened.
+    last_publish: Option<String>,
 }
 
 impl Drop for ShareDialog {
@@ -494,6 +514,7 @@ impl ShareDialog {
             clock: Box::new(Instant::now),
             copy_failed: false,
             profile: publish_ui::pin().profile,
+            last_publish: publish_ui::last_published(),
         }
     }
 
@@ -813,7 +834,11 @@ impl ShareDialog {
         match &self.stage {
             Stage::Form => {
                 let name = self.workspace.lock().ok().and_then(|n| n.clone());
-                v.lines.extend(to_line(name.as_deref(), &self.server).map(Line::Muted));
+                // Where it goes, and who it goes as; then a switch since the last publish.
+                let book = publish_ui::book();
+                let account = self.profile.as_deref().and_then(|id| book.get(id)).and_then(|p| p.account.clone());
+                v.lines.extend(destination_line(name.as_deref(), &self.server, account.as_deref()).map(Line::Muted));
+                v.lines.extend(crate::profiles::switch_notice(&book, self.profile.as_deref(), self.last_publish.as_deref()).map(Line::Warning));
                 v.lines.push(Line::Title);
                 // A trial uploads the stamped picture: its size is the one that counts.
                 let details = match &self.stamped_details {
@@ -1223,6 +1248,7 @@ impl Editor {
         let starter: Starter = Box::new(move |server, title, access, stamping| {
             // The job keeps the profile it starts with, whatever is switched to meanwhile.
             let pin = publish_ui::pin_for(&server);
+            publish_ui::note_published(&pin);
             // Held until the job ends: its token is not ended at the site under it.
             let held = publish_ui::hold(&pin);
             ShareJob::spawn(Kind::Image, move |r| {

@@ -42,6 +42,26 @@ use crate::settings::Settings;
 
 pub mod holds;
 
+/// The hosted service's address: the dashboard and the API of Mythicshot Cloud. The one place it
+/// is written; a profile on it is shown as "Cloud", computed when it is shown.
+pub const CLOUD_SERVER: &str = "https://app.mythicshot.com";
+
+/// Every address of the hosted service: the one place they are listed. New profiles use the
+/// first ([`CLOUD_SERVER`]); profiles made on another one show as Cloud all the same.
+pub const CLOUD_SERVERS: &[&str] = &[CLOUD_SERVER, "https://tours.mythicshot.com"];
+
+/// Whether `server` is one of the hosted service's addresses ([`CLOUD_SERVERS`]), as the
+/// address rule writes them.
+pub fn is_cloud(server: &str) -> bool {
+    CLOUD_SERVERS.iter().any(|c| same_site(server, c))
+}
+
+/// The site as the Workspace page's site row shows it: "Mythicshot Cloud" for the hosted
+/// address, else [`site_address_label`].
+pub fn site_display(server: &str) -> String {
+    if is_cloud(server) { CLOUD.to_string() } else { site_address_label(server) }
+}
+
 /// The id of the profile the one connection of earlier versions became.
 pub const MIGRATED_ID: &str = "first";
 /// The longest profile name, in characters.
@@ -50,6 +70,15 @@ pub const NAME_MAX: usize = 60;
 // ---- What the windows say (the approved wording) ----
 
 pub const ACTIVE: &str = "Active";
+/// Proposed name, waiting for the owner: the hosted service, as the add form offers it and as
+/// the windows name a profile on it.
+pub const CLOUD: &str = "Mythicshot Cloud";
+/// Proposed: the short form after a profile's workspace ("Robin · Cloud").
+pub const CLOUD_SHORT: &str = "Cloud";
+/// Proposed name: the add form's other choice, a site the person runs or was given.
+pub const OWN_SERVER: &str = "Your own server";
+/// Proposed wording: under "Mythicshot Cloud" in the add form.
+pub const CLOUD_HINT: &str = "Mythicshot shows a code and opens the Connections page in your browser, where you type it.";
 pub const SIGN_IN_AGAIN: &str = "Sign in again";
 pub const ADD_PROFILE: &str = "+ Add profile…";
 /// The Workspace page's button beside its title: what "+ Add profile…" does.
@@ -95,6 +124,27 @@ pub fn exists(name: &str) -> String {
 
 /// The button beside "Switch to it" that signs in afresh.
 pub const TRY_DIFFERENT_ACCOUNT: &str = "Try a different account";
+
+/// Proposed wording, waiting for the owner: under the connected line once the sign-in was saved
+/// as a profile at once (it is the active one from then on).
+pub fn saved_active(name: &str) -> String {
+    format!("Saved as \"{name}\" and made the active profile. Everything you publish now goes to this account.")
+}
+
+/// Proposed wording: instead of [`saved_active`] when "Sign in again" for `original` came back
+/// as another account: it was saved as a profile of its own and not made active.
+pub fn saved_other_account(name: &str, original: &str) -> String {
+    format!("This sign-in was another account, so it was saved as its own profile \"{name}\". \"{original}\" stays as it was and stays active; switch profiles to publish with the new one.")
+}
+
+/// Proposed wording: under the name field of a profile that was just saved.
+pub const SAVED_HINT: &str = "You can change the name now or later. Cancel removes this profile again and disconnects this computer from the account.";
+
+/// Proposed wording: the one line a publish dialog shows when its profile is not the one the
+/// previous publish of this session went to.
+pub fn other_than_last(last: &str, now: &str) -> String {
+    format!("Your last publish went to \"{last}\". This one goes to \"{now}\".")
+}
 
 /// The second sentence under [`exists`], saying why the sign-in came back as an account that
 /// has a profile.
@@ -208,14 +258,31 @@ pub struct Profile {
 }
 
 impl Profile {
-    /// The line under the name in the dropdown: "robin's workspace · app.mythicshot.com".
+    /// The line under the name in the dropdown: "robin's workspace · tours.example.com" ("Robin · Cloud" on the hosted address), with
+    /// the account first when the site named one other than the workspace ("billing ·
+    /// robin's workspace · tours.example.com"), so two accounts on one address are told apart.
     pub fn detail(&self) -> String {
-        let site = site_label(&self.server);
-        match &self.workspace {
-            Some(ws) if !ws.is_empty() => format!("{ws} · {site}"),
-            _ => site,
-        }
+        let site = if is_cloud(&self.server) { CLOUD_SHORT.to_string() } else { site_label(&self.server) };
+        let ws = self.workspace.as_deref().filter(|w| !w.is_empty());
+        let account = self.account.as_deref().filter(|a| !a.is_empty() && Some(*a) != ws);
+        account.into_iter().chain(ws).chain(std::iter::once(site.as_str())).collect::<Vec<_>>().join(" · ")
     }
+}
+
+/// The line under each profile's name in the list, in the book's order: [`Profile::detail`],
+/// and where two of them would read the same (the same account on two hosted addresses), the
+/// one made on another hosted address than new profiles use says which: "Cloud
+/// (tours.mythicshot.com)". Nothing stored is changed or merged.
+pub fn details(book: &Book) -> Vec<String> {
+    let plain: Vec<String> = book.list.iter().map(Profile::detail).collect();
+    book.list
+        .iter()
+        .zip(&plain)
+        .map(|(p, d)| {
+            let twice = plain.iter().filter(|o| *o == d).count() > 1;
+            if twice && is_cloud(&p.server) && !same_site(&p.server, CLOUD_SERVER) { format!("{d} ({})", site_label(&p.server)) } else { d.clone() }
+        })
+        .collect()
 }
 
 /// The profiles, which one is active, and which one the connection of earlier versions became.
@@ -299,9 +366,24 @@ pub fn name_host(server: &str) -> String {
     label
 }
 
-/// The name a new profile is offered: "customer1 · mythicshot.com".
+/// The site as a default name writes it: "Cloud" for the hosted address, else [`name_host`].
+pub fn name_site(server: &str) -> String {
+    if is_cloud(server) { CLOUD_SHORT.to_string() } else { name_host(server) }
+}
+
+/// The name a new profile is offered: "customer1 · Cloud", "Acme · tours.acme.com".
 pub fn default_name(workspace: &str, server: &str) -> String {
-    clean_name(&format!("{} · {}", publish::share::plain_text(workspace), name_host(server)))
+    name_of(workspace, &name_site(server), "")
+}
+
+/// "<workspace> · <site><after>", at most [`NAME_MAX`] characters: when it must be shorter, the
+/// workspace is shortened and the site and `after` stay whole.
+fn name_of(workspace: &str, site: &str, after: &str) -> String {
+    let ws = publish::share::plain_text(workspace);
+    let tail = format!(" · {site}{after}");
+    let room = NAME_MAX.saturating_sub(tail.chars().count());
+    let ws: String = if ws.chars().count() > room { ws.chars().take(room.saturating_sub(1)).collect::<String>().trim_end().to_string() + "…" } else { ws };
+    clean_name(&format!("{ws}{tail}"))
 }
 
 /// A name as it is saved: plain text, trimmed, at most [`NAME_MAX`] characters.
@@ -347,6 +429,12 @@ impl Candidate {
     pub fn with_ids(server: &str, workspace: &str, workspace_id: &str, account_id: &str, token: &str) -> Candidate {
         let identity = Identity { workspace: format!("id:{workspace_id}"), account: Some(format!("id:{account_id}")) };
         Candidate { server: server.to_string(), account: None, workspace: workspace.to_string(), identity, token: Secret::new(token.to_string()) }
+    }
+
+    /// The fingerprint of its token (never the token): what a form that saved it checks before
+    /// it takes the profile away again.
+    pub fn fingerprint(&self) -> String {
+        publish::token_fingerprint(self.token.expose())
     }
 
     /// The name this sign-in is offered under.
@@ -412,23 +500,75 @@ fn new_id(book: &Book) -> String {
 /// "Save profile": store the token in a new entry, confirm it is there, then add the profile
 /// under `name` (the default name when empty) and make it the active one. When the store cannot
 /// take or confirm the token, the entry is removed again and no profile is added.
+// The app saves through `save_new_or_back`, which hands a sign-in it could not save back.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn save_new(book: &mut Book, store: &dyn KeyStore, c: Candidate, name: &str) -> Result<String, String> {
+    save_new_or_back(book, store, c, name).map_err(|(e, _)| e)
+}
+
+/// [`save_new`], handing the sign-in back when it could not be saved, so that its connection
+/// can be ended at its site.
+pub fn save_new_or_back(book: &mut Book, store: &dyn KeyStore, c: Candidate, name: &str) -> Result<String, (String, Box<Candidate>)> {
     if let Some(p) = find_same(book, &c) {
-        return Err(exists(&p.name));
+        return Err((exists(&p.name), Box::new(c)));
     }
     let id = new_id(book);
     let key = profile_key(&id);
     if let Err(e) = write_confirmed(store, &key, c.token.expose()) {
         let _ = store.delete(&key);
-        return Err(e);
+        return Err((e, Box::new(c)));
     }
     let name = match clean_name(name) {
-        n if n.is_empty() => c.default_name(),
+        n if n.is_empty() => unused_default_name(book, &c),
         n => n,
     };
     book.list.push(Profile { id: id.clone(), name, server: c.server.clone(), account: c.account.clone(), workspace: Some(c.workspace.clone()), identity: Some(c.identity.clone()), state: State::Ready, named: true });
     book.active = Some(id.clone());
     Ok(id)
+}
+
+/// Give profile `id` the name `name` (cleaned as every name is). An empty name, or no such
+/// profile, changes nothing. True when the name changed.
+pub fn rename(book: &mut Book, id: &str, name: &str) -> bool {
+    let name = clean_name(name);
+    match book.get_mut(id) {
+        Some(p) if !name.is_empty() && p.name != name => {
+            p.name = name;
+            p.named = true;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The line a publish dialog shows when more than one profile exists and the profile it would
+/// publish with (`selected`) is not the one the previous publish of this session went to
+/// (`last`): a switch is never silent. None otherwise, and when either is unknown.
+pub fn switch_notice(book: &Book, selected: Option<&str>, last: Option<&str>) -> Option<String> {
+    if book.list.len() < 2 {
+        return None;
+    }
+    let (now, last) = (book.get(selected?)?, book.get(last?)?);
+    (now.id != last.id).then(|| other_than_last(&last.name, &now.name))
+}
+
+/// The default name of sign-in `c`, told apart from every profile's name: with the account
+/// after it when another profile has it already ("Shared · example.com (second)"), and a number
+/// when that is taken too.
+fn unused_default_name(book: &Book, c: &Candidate) -> String {
+    let taken = |n: &str| book.list.iter().any(|p| p.name == n);
+    let plain = c.default_name();
+    if !taken(&plain) {
+        return plain;
+    }
+    let site = name_site(&c.server);
+    if let Some(account) = c.account.as_deref().map(publish::share::plain_text).filter(|a| !a.is_empty()) {
+        let with = name_of(&c.workspace, &site, &format!(" ({account})"));
+        if !taken(&with) {
+            return with;
+        }
+    }
+    (2..).map(|n| name_of(&c.workspace, &site, &format!(" ({n})"))).find(|n| !taken(n)).unwrap_or(plain)
 }
 
 /// What a new sign-in for an existing profile came to.
@@ -838,7 +978,9 @@ pub fn merge(before: &Book, current: &Book, new: &Book) -> Book {
             keep!(name, server, account, workspace, identity, state, named);
         }
     }
-    if new.active == before.active && current.active != before.active && current.active.as_deref().is_some_and(|id| out.get(id).is_some()) {
+    // A switch made while the change ran wins over the change's own choice (a new profile made
+    // active, say): the person chose it last.
+    if current.active != before.active && current.active.as_deref().is_some_and(|id| out.get(id).is_some()) {
         out.active = current.active.clone();
     }
     if new.legacy == before.legacy {
@@ -960,7 +1102,7 @@ pub fn migrate(settings: &mut Settings, store: &dyn KeyStore) -> Result<Option<S
     }
     let mut book = Book::of(settings);
     if book.get(MIGRATED_ID).is_none() {
-        book.list.insert(0, Profile { id: MIGRATED_ID.to_string(), name: name_host(&server), server, account: None, workspace: None, identity: None, state: State::Ready, named: false });
+        book.list.insert(0, Profile { id: MIGRATED_ID.to_string(), name: name_site(&server), server, account: None, workspace: None, identity: None, state: State::Ready, named: false });
     }
     if book.active().is_none() {
         book.active = Some(MIGRATED_ID.to_string());

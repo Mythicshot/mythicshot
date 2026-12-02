@@ -2,6 +2,14 @@
 
 Every merged fix or update gets the next version number (0.2.1, 0.2.2, and so on) and one entry here, newest first. The version shows in Mythicshot under Preferences.
 
+## 0.2.52 (2026-12-01)
+
+- Signing in to another account now saves it as a profile and makes it the active one at once. Before, the new account was not used until "Save profile" was pressed, so a publish could go to the account that was active before. "Cancel" on that screen removes the new profile again and disconnects this computer from that account.
+- Every publish dialog says which account it publishes to, and says so when that differs from your last publish.
+- Adding a profile offers "Mythicshot Cloud", with no address to type, or "Your own server". A profile on Mythicshot's own service shows as "Cloud" in the profile list.
+- "Sign in again" always renews the profile it was pressed on, at that profile's own address. If the sign-in turns out to be another account, it is saved as its own profile and the active one does not change.
+- Before "Update tour" replaces a tour that was changed on the site since this computer uploaded it, Mythicshot asks first. This works with sites that report a tour's revision.
+
 ## 0.2.51 (2026-12-01)
 
 - Once your workspace is no longer on a trial, Preferences › Output offers "Replace stamped uploads with clean copies". It replaces each stamped image and clip online with the clean copy kept on this computer, and every link stays the same.

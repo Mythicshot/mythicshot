@@ -47,6 +47,7 @@ pub(crate) mod direct_testkit;
 pub(crate) mod replace_testkit;
 #[cfg(test)]
 pub(crate) mod standin;
+pub mod revision;
 pub mod storage;
 #[cfg(test)]
 mod tour_direct_tests;
@@ -233,6 +234,9 @@ pub struct Published {
     /// Only for an upload sent with `stamped: true`: whether the site stored the mark (its
     /// answer to the create); None for an upload sent without it.
     pub stamped: Option<bool>,
+    /// The revision of the tour's draft this upload made (`draft_version` in the commit's
+    /// answer), from a site that says; None from one that does not.
+    pub draft_version: Option<u64>,
 }
 
 /// A tour that went public: its step count and its link, when the server gave a usable one.
@@ -428,6 +432,13 @@ pub fn workspace(server: &str, token: &str) -> Result<Workspace, String> {
 
 pub fn list_tours(server: &str, token: &str) -> Result<Vec<RemoteTour>, String> {
     Client::new(server, token, Timeouts::default())?.list_tours()
+}
+
+/// The revision of tour `tour_id`'s draft as the site has it now: the `draft_version` of its row
+/// in the tour list (`GET /api/v1/tours`). None when the site does not say (an older site), or
+/// does not list the tour.
+pub fn draft_version_of(server: &str, token: &str, tour_id: &str) -> Result<Option<u64>, String> {
+    Client::new(server, token, Timeouts::default())?.draft_version_of(tour_id)
 }
 
 /// Renames the tour; returns the title as the site saved it. The link stays the same.
@@ -1087,6 +1098,15 @@ impl Client {
             .ok_or_else(|| not_understood(what))
     }
 
+    /// The `draft_version` of tour `tour_id`'s row in the tour list; None without one.
+    fn draft_version_of(&self, tour_id: &str) -> Result<Option<u64>, String> {
+        let what = "Could not list the tours";
+        let reply = self.exchange(what, Method::Get, "/api/v1/tours", None)?;
+        let v = reply.json().ok_or_else(|| not_understood(what))?;
+        let rows = v.get("tours").and_then(Value::as_array).ok_or_else(|| not_understood(what))?;
+        Ok(rows.iter().find(|r| r.get("id").and_then(Value::as_str) == Some(tour_id)).and_then(|r| r.get("draft_version")).and_then(Value::as_u64))
+    }
+
     fn upload_bundle(&self, dir: &Path, target: &Target, mut progress: impl FnMut(f32) -> bool) -> Result<Published, String> {
         let what = "Could not start the upload";
         let replace = matches!(target, Target::Replace { .. });
@@ -1287,7 +1307,9 @@ impl Client {
             }
             Target::New | Target::Chapter(_) => None,
         };
-        Ok(Published { tour_id, chapter_id, steps, publish, stamped: None })
+        // A whole number only; an older site sends none.
+        let draft_version = v.get("draft_version").and_then(Value::as_u64);
+        Ok(Published { tour_id, chapter_id, steps, publish, stamped: None, draft_version })
     }
 }
 
@@ -2333,7 +2355,7 @@ pub(crate) mod tests {
             let seen = seen.into_inner();
             assert_eq!(seen.len(), 1);
             let (up, lines) = &seen[0];
-            assert_eq!(up, &Published { tour_id: TOUR.into(), chapter_id: CH.into(), steps: 2, publish: None, stamped: None });
+            assert_eq!(up, &Published { tour_id: TOUR.into(), chapter_id: CH.into(), steps: 2, publish: None, stamped: None, draft_version: None });
             assert!(lines.last().is_some_and(|l| l.ends_with("/commit")), "the commit had answered: {lines:?}");
             assert!(!lines.iter().any(|l| l == PUBLISH), "and the publish step had not begun");
         }
@@ -2490,7 +2512,7 @@ pub(crate) mod tests {
     fn upload_sends_create_then_each_image_then_commit() {
         let s = stub(platform);
         let out = upload(&s, 2, false, &Target::New).unwrap();
-        assert_eq!(out, Published { tour_id: "tour_aaaaaaaaaaaaaaaaaaaaaaaa".into(), chapter_id: CH.into(), steps: 2, publish: None, stamped: None });
+        assert_eq!(out, Published { tour_id: "tour_aaaaaaaaaaaaaaaaaaaaaaaa".into(), chapter_id: CH.into(), steps: 2, publish: None, stamped: None, draft_version: None });
         assert_eq!(
             s.lines(),
             [
@@ -3282,16 +3304,49 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_commit_answer_and_the_tour_list_give_the_revision_of_the_draft_when_the_site_says() {
+        let commit = |body: &'static str| {
+            publish_stub_over(
+                move |req, seen| {
+                    if req.line == "POST /api/v1/uploads" {
+                        reply(201, &created("[]", false))
+                    } else if req.line.ends_with("/commit") {
+                        reply(201, body)
+                    } else {
+                        platform(req, seen)
+                    }
+                },
+                |_| reply(200, LIVE),
+            )
+        };
+        let with = commit(r#"{"tour_id":"tour_aaaaaaaaaaaaaaaaaaaaaaaa","chapter_id":"ch_0123456789abcdef01234567","steps":3,"publish":"ready","draft_version":7}"#);
+        assert_eq!(upload(&with, 2, false, &replace_target()).unwrap().draft_version, Some(7));
+        let without = commit(r#"{"tour_id":"tour_aaaaaaaaaaaaaaaaaaaaaaaa","chapter_id":"ch_0123456789abcdef01234567","steps":3,"publish":"ready"}"#);
+        assert_eq!(upload(&without, 2, false, &replace_target()).unwrap().draft_version, None);
+        let odd = commit(r#"{"tour_id":"tour_aaaaaaaaaaaaaaaaaaaaaaaa","chapter_id":"ch_0123456789abcdef01234567","steps":3,"publish":"ready","draft_version":"7"}"#);
+        assert_eq!(upload(&odd, 2, false, &replace_target()).unwrap().draft_version, None, "only a whole number counts");
+        // The tour list's row.
+        let row = |id: &str, extra: &str| format!(r#"{{"id":"{id}","title":"T","status":"draft","chapters":1,"steps":3{extra}}}"#);
+        let body = format!(r#"{{"tours":[{},{},{}]}}"#, row("tour_a", r#","draft_version":12"#), row("tour_b", ""), row("tour_c", r#","draft_version":-1"#));
+        let s = stub(move |req, _| if req.line == "GET /api/v1/tours" { reply(200, &body) } else { reply(404, "") });
+        assert_eq!(draft_version_of(&s.base, TOKEN, "tour_a"), Ok(Some(12)));
+        assert_eq!(draft_version_of(&s.base, TOKEN, "tour_b"), Ok(None), "an older site says nothing");
+        assert_eq!(draft_version_of(&s.base, TOKEN, "tour_c"), Ok(None));
+        assert_eq!(draft_version_of(&s.base, TOKEN, "tour_gone"), Ok(None));
+        assert!(s.lines().iter().all(|l| l == "GET /api/v1/tours"), "only the list is asked");
+    }
+
+    #[test]
     fn the_commit_answer_gives_the_chapter_id_for_every_target() {
         for target in [Target::New, Target::Chapter(TOUR.into())] {
             let s = stub(platform);
             let out = upload(&s, 2, false, &target).unwrap();
-            assert_eq!(out, Published { tour_id: TOUR.into(), chapter_id: CH.into(), steps: 2, publish: None, stamped: None }, "{target:?}");
+            assert_eq!(out, Published { tour_id: TOUR.into(), chapter_id: CH.into(), steps: 2, publish: None, stamped: None, draft_version: None }, "{target:?}");
         }
         for (advice, means) in [("draft", PublishAdvice::Draft), ("ready", PublishAdvice::Ready), ("other_changes", PublishAdvice::OtherChanges)] {
             let s = replace_stub("[]", false, advice, |_| reply(200, LIVE));
             let out = upload(&s, 2, false, &replace_target()).unwrap();
-            assert_eq!(out, Published { tour_id: TOUR.into(), chapter_id: CH.into(), steps: 3, publish: Some(means), stamped: None });
+            assert_eq!(out, Published { tour_id: TOUR.into(), chapter_id: CH.into(), steps: 3, publish: Some(means), stamped: None, draft_version: None });
         }
         // An id that is not one is never handed on: it names a folder later.
         let other_tour = r#"{"tour_id":"tour_bbbbbbbbbbbbbbbbbbbbbbbb","chapter_id":"ch_0123456789abcdef01234567","steps":2,"publish":"ready"}"#;

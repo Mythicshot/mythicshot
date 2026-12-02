@@ -512,8 +512,35 @@ pub(crate) struct PublishState {
 /// `limit`: for a save that makes a new project, what to measure the saved recordings against
 /// afterwards, so the answer says when this save took them past it. `None` for an update, which
 /// saves over a project that was there already and never says so.
+///
+/// Then, whether the project was kept or not, the revision of the tour this commit made is noted
+/// in every saved chapter of the tour ([`note_revision`]).
 #[allow(clippy::too_many_arguments)]
 fn keep_recording(keeping: &Keeping, save: &SaveFn<'_>, limit: Option<&Limit<'_>>, keep_going: &dyn Fn() -> bool, server: &str, up: &Published, state: &PublishState, title: &str, tour_title: &str) -> Kept {
+    let kept = keep_project(keeping, save, limit, keep_going, server, up, state, title, tour_title);
+    note_revision(keeping, server, up);
+    kept
+}
+
+/// After every commit that answered: the revision of the tour's draft it made, noted in every
+/// saved chapter of that tour on that site (in the store the upload keeps its recording in, else
+/// this user's own), so the next "Update tour" of any of them compares with the right one. A note
+/// that cannot be written only means that update asks nothing.
+fn note_revision(keeping: &Keeping, server: &str, up: &Published) {
+    let store = match keeping {
+        Keeping::In(store) => Some(store.clone()),
+        Keeping::Off | Keeping::NoFolder => Store::default_root().map(Store::at),
+    };
+    let (Some(store), Ok(server)) = (store, crate::publish::check_server(server)) else { return };
+    let key = ProjectKey { server, tour_id: up.tour_id.clone(), chapter_id: up.chapter_id.clone() };
+    let noted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.note_draft_version(&key, up.draft_version)));
+    if let Ok(Err(e)) = noted {
+        eprintln!("Publish tour: could not note the revision of the tour: {e}");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn keep_project(keeping: &Keeping, save: &SaveFn<'_>, limit: Option<&Limit<'_>>, keep_going: &dyn Fn() -> bool, server: &str, up: &Published, state: &PublishState, title: &str, tour_title: &str) -> Kept {
     let store = match keeping {
         Keeping::Off => return Kept::Off,
         Keeping::NoFolder => return Kept::Failed(publish_ui::NO_FOLDER_FOR_RECORDINGS.to_string()),
@@ -972,6 +999,17 @@ pub(crate) struct Remembered {
     pub(crate) kept: bool,
 }
 
+/// What an "Update tour" was started with, while the site is asked whether the tour changed.
+struct PendingUpdate {
+    /// The profile and the profiles the update was started with: it starts with them, or not at all.
+    pin: profiles::Pin,
+    book: profiles::Book,
+    title: String,
+    target: EditTarget,
+    before: Before,
+    stamp: Option<crate::originals::Stamping>,
+}
+
 /// What a publish started from this editor goes to, until it has ended.
 #[derive(Debug, Clone, PartialEq)]
 struct Pending {
@@ -1306,6 +1344,9 @@ pub struct VideoState {
     /// The "Publish tour" dialog as the user left it when the running publish or update was
     /// started from it: it comes back like that when the site has no room for the tour.
     picker_left: Option<Picker>,
+    /// An "Update tour" held back until the site said whether the tour was changed there, and
+    /// then, if it was, until the person answered.
+    update_guard: Option<crate::publish::revision::Guard<PendingUpdate>>,
     /// The screen after a publish or a draft upload, until "Done".
     publish_result: Option<ResultDialog>,
     /// The "Add to site" dialog, while it is open.
@@ -1433,6 +1474,7 @@ impl Editor {
             picker_for: None,
             job_pin: None,
             picker_left: None,
+            update_guard: None,
             publish_result: None,
             site_dialog: None,
             exported: false,
@@ -1608,6 +1650,7 @@ impl Editor {
         let Some(v) = self.video.as_mut() else { return };
         // The "Publish tour" dialog. "Publish" or "Upload draft" either starts the upload or
         // keeps the dialog open with the reason it cannot.
+        let mut checking = false;
         match v.picker.as_mut().and_then(|p| p.show(ctx)) {
             None => {}
             Some(PickerOutcome::Cancel) => v.picker = None,
@@ -1635,8 +1678,60 @@ impl Editor {
                     }
                     None => {
                         v.picker_left = v.picker.take();
-                        self.start_update(title, target, before, stamp);
+                        // Nothing is sent before the site said whether the tour was changed there.
+                        let key = replaceable(v).map(|r| r.key);
+                        let pin = publish_ui::pin();
+                        let pending = PendingUpdate { pin: pin.clone(), book: publish_ui::book(), title, target, before, stamp };
+                        let tour_id = pending.target.tour_id.clone();
+                        checking = true;
+                        v.update_guard = Some(crate::publish::revision::Guard::begin(pending, move || {
+                            let remembered = key.as_ref().and_then(|k| Store::default_root().map(Store::at).and_then(|s| s.draft_version(k)));
+                            if remembered.is_none() {
+                                return crate::publish::revision::Check::Go;
+                            }
+                            match publish_ui::token_for_pin(&pin) {
+                                Ok(mut token) => {
+                                    let c = crate::publish::revision::check(remembered, &crate::publish::revision::Site { server: &pin.server, token: &token }, &tour_id);
+                                    publish_ui::wipe(&mut token);
+                                    c
+                                }
+                                Err(_) => crate::publish::revision::Check::Go,
+                            }
+                        }));
                     }
+                }
+            }
+        }
+        if checking {
+            self.notify(publish_ui::CHECKING_TOUR);
+        }
+        // An update waiting for the site, or for the question about changes made there.
+        let Some(v) = self.video.as_mut() else { return };
+        if let Some(guard) = v.update_guard.as_mut() {
+            use crate::publish::revision::{self, Polled};
+            let go = match guard.poll() {
+                Polled::Waiting => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    None
+                }
+                Polled::Go(p) => Some(p),
+                Polled::Ask => revision::ask_ui(ctx).and_then(|replace| guard.answer(replace)),
+            };
+            if guard.is_done() {
+                v.update_guard = None;
+            }
+            if let Some(p) = go {
+                // Only with the profile it was started with, and while nothing else runs; else
+                // the dialog comes back and says why. Nothing is dropped silently.
+                match publish_ui::pending_update_problem(&p.pin, &publish_ui::pin(), &publish_ui::book(), v.job.is_some()) {
+                    Some(why) => {
+                        v.picker = v.picker_left.take();
+                        if let Some(picker) = v.picker.as_mut() {
+                            picker.refuse(why.to_string());
+                        }
+                        self.notify(why);
+                    }
+                    None => self.start_update_with(p.title, p.target, p.before, p.stamp, p.pin, &p.book, Arc::new(publish_ui::token_for_pin)),
                 }
             }
         }
@@ -2026,6 +2121,7 @@ impl Editor {
             // The job keeps the profile it starts with, whatever is switched to meanwhile.
             let pin = publish_ui::pin_for(&server);
             // Held until the job ends: its token is not ended at the site under it.
+            publish_ui::note_published(&pin);
             let held = publish_ui::hold(&pin);
             crate::share_ui::ShareJob::spawn(share::Kind::Clip, move |r| {
                 let _held = held;
@@ -2068,6 +2164,7 @@ impl Editor {
     /// chapter on its own site, and never while another export runs. The project the editor
     /// was opened from stays its origin. `target.tour_title` is the tour's title as the site
     /// has it now: the result screen shows it, and the saved project takes it over.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn start_update(&mut self, title: String, target: EditTarget, before: Before, stamp: Option<crate::originals::Stamping>) {
         self.start_update_with(title, target, before, stamp, publish_ui::pin(), &publish_ui::book(), Arc::new(publish_ui::token_for_pin));
     }
@@ -2098,6 +2195,7 @@ impl Editor {
         let worker = run.clone();
         let tour_title = target.tour_title.clone();
         // Held until the job ends, however it ends: its token is not ended at the site under it.
+        publish_ui::note_published(&pin);
         let held = publish_ui::hold(&pin);
         let job = EncodeJob::spawn(move |progress| {
             let _held = held;
@@ -2134,6 +2232,7 @@ impl Editor {
         let kept_as = tour_title.clone();
         let pending = Pending { profile: pin.profile.clone().unwrap_or_default(), server: server.clone(), chapter_title: title.clone() };
         // Held until the job ends, however it ends: its token is not ended at the site under it.
+        publish_ui::note_published(&pin);
         let held = publish_ui::hold(&pin);
         let job = EncodeJob::spawn(move |progress| {
             let _held = held;
@@ -4586,7 +4685,7 @@ mod tests {
         // The save of an update is handed no limit at all, so there is nothing it could measure:
         // the same save with one, as a new tour's, is what reports.
         let state = state_of(&ed);
-        let up = Published { tour_id: TOUR.into(), chapter_id: CH.into(), steps: 3, publish: None, stamped: None };
+        let up = Published { tour_id: TOUR.into(), chapter_id: CH.into(), steps: 3, publish: None, stamped: None, draft_version: None };
         let read = std::cell::Cell::new(0);
         let totals = |store: &Store| {
             read.set(read.get() + 1);

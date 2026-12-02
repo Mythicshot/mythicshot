@@ -507,8 +507,6 @@ impl Store {
     }
 
     /// The projects of one tour on one site: one per saved chapter. `server` is matched exactly.
-    // Only the tests ask for one tour: the Tours page reads a whole site at once with `for_site`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn for_tour(&self, server: &str, tour_id: &str) -> Vec<ProjectInfo> {
         if !is_folder_id(tour_id) {
             return Vec::new();
@@ -827,6 +825,54 @@ impl Store {
         })?;
         self.bump();
         Ok(true)
+    }
+
+    /// The revision of the tour's draft that the project of `key` was saved with, when the site
+    /// said it ([`Store::note_draft_version`]); None for no project, or none noted.
+    pub fn draft_version(&self, key: &ProjectKey) -> Option<u64> {
+        let dir = self.project_dir(key)?;
+        read_project(&dir).ok()?.draft_version
+    }
+
+    /// Note in the project file of `key` the revision of the tour's draft that the upload it was
+    /// just saved for made (None: the site did not say, and any earlier one no longer holds).
+    /// Only the project file is rewritten, in one rename; its time of saving stays.
+    pub fn note_draft_version(&self, key: &ProjectKey, version: Option<u64>) -> Result<usize, String> {
+        // The revision is the tour's: every saved chapter of the tour on this site takes it.
+        let chapters = self.for_tour(&key.server, &key.tour_id);
+        let _changing = changing();
+        let mut noted = 0;
+        let mut failed = None;
+        for info in chapters {
+            let dir = info.dir;
+            if !is_project(&dir) || is_removing(&dir) {
+                continue;
+            }
+            let Ok(mut file) = read_project(&dir) else { continue };
+            if file.server != key.server || file.tour_id != key.tour_id {
+                continue;
+            }
+            noted += 1;
+            if file.draft_version == version {
+                continue;
+            }
+            file.draft_version = version;
+            let written = project_text(&file).and_then(|text| {
+                let path = dir.join(PROJECT_FILE);
+                let tmp = temp_beside(&path);
+                write_whole(&tmp, text.as_bytes()).and_then(|()| patient_rename(&tmp, &path)).map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp);
+                    reason("the project file could not be written", &e)
+                })
+            });
+            if let Err(e) = written {
+                failed = Some(e);
+            }
+        }
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(noted),
+        }
     }
 
     /// Finish what a swap that was cut off left, and clear away a video nobody names: run at
@@ -4908,5 +4954,48 @@ mod tests {
             scanner.join().unwrap();
             assert!(video_form(&w.dir(&key_1())));
         }
+    }
+
+    #[test]
+    fn the_revision_of_the_draft_is_kept_in_the_project_file_and_only_when_known() {
+        let w = World::new();
+        w.save(&key_1());
+        let before = std::fs::read_to_string(w.dir(&key_1()).join(PROJECT_FILE)).unwrap();
+        assert!(!before.contains("draft_version"), "a file without one reads as before");
+        assert_eq!(w.store.draft_version(&key_1()), None);
+        w.store.note_draft_version(&key_1(), Some(4)).unwrap();
+        assert_eq!(w.store.draft_version(&key_1()), Some(4));
+        let file = read_project(&w.dir(&key_1())).ok().expect("the project file reads");
+        assert_eq!((file.draft_version, file.title.as_str()), (Some(4), "Chapter one"), "nothing else changed");
+        // A save over it keeps the file whole; an upload whose site says nothing clears it.
+        w.store.note_draft_version(&key_1(), None).unwrap();
+        assert_eq!(w.store.draft_version(&key_1()), None);
+        assert_eq!(w.store.note_draft_version(&key(SITE_A, TOUR_2, CH_2), Some(1)), Ok(0), "no project of that tour, nothing written");
+    }
+
+    #[test]
+    fn the_revision_is_the_tours_and_every_saved_chapter_of_it_takes_it() {
+        struct Site(u64);
+        impl crate::publish::revision::Revisions for Site {
+            fn current(&self, _: &str) -> Result<Option<u64>, String> {
+                Ok(Some(self.0))
+            }
+        }
+        let w = World::new();
+        let (ch1, ch2, other) = (key(SITE_A, TOUR_1, CH_1), key(SITE_A, TOUR_1, CH_2), key(SITE_B, TOUR_1, CH_1));
+        w.save(&ch1);
+        w.save(&other);
+        w.store.note_draft_version(&ch1, Some(3)).unwrap();
+        w.store.note_draft_version(&other, Some(9)).unwrap();
+        // Chapter 2 is uploaded (revision 4); its own project is not kept, chapter 1's is noted.
+        assert_eq!(w.store.note_draft_version(&ch2, Some(4)), Ok(1));
+        assert_eq!(w.store.draft_version(&ch1), Some(4));
+        assert_eq!(w.store.draft_version(&other), Some(9), "another site's tour is another tour");
+        // "Update tour" on chapter 1 then asks nothing.
+        assert_eq!(crate::publish::revision::check(w.store.draft_version(&ch1), &Site(4), TOUR_1), crate::publish::revision::Check::Go);
+        // Kept too, it takes it as well.
+        w.save(&ch2);
+        assert_eq!(w.store.note_draft_version(&ch2, Some(5)), Ok(2));
+        assert_eq!((w.store.draft_version(&ch1), w.store.draft_version(&ch2)), (Some(5), Some(5)));
     }
 }

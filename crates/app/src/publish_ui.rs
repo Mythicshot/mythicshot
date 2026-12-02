@@ -81,6 +81,8 @@ struct Config {
     migrated: Option<String>,
     /// Why that update could not run at this start (the credential store's sentence).
     migration_problem: Option<String>,
+    /// The profile the previous publish of this run went with ([`note_published`]).
+    last_published: Option<String>,
 }
 
 static CONFIG: Mutex<Config> = Mutex::new(Config {
@@ -95,6 +97,7 @@ static CONFIG: Mutex<Config> = Mutex::new(Config {
     profiles_request: None,
     migrated: None,
     migration_problem: None,
+    last_published: None,
 });
 
 /// The decisions about the profiles that the shared state takes, apart from it, so they are
@@ -415,10 +418,77 @@ pub fn pin_for(server: &str) -> Pin {
     Pin { server: server.to_string(), ..pin() }
 }
 
-/// The profile a job starting now uses, and the address it sends to.
+/// The profile a job starting now uses, and the address it sends to: always the active profile,
+/// the one the Workspace page shows. Nothing else (such as the profile published to last) picks it.
 pub fn pin() -> Pin {
-    let c = config();
-    Pin { profile: c.wired.book.active().map(|p| p.id.clone()), server: c.test_server.clone().unwrap_or_else(|| c.server.clone()) }
+    let book = book();
+    let server = {
+        let c = config();
+        c.test_server.clone().unwrap_or_else(|| c.server.clone())
+    };
+    pin_in(&book, server)
+}
+
+/// The profile the previous publish of this run went with: a publish dialog says so when its
+/// own profile is another one. Only ever said, never used to pick a profile.
+pub fn last_published() -> Option<String> {
+    config().last_published.clone()
+}
+
+/// A publish (an image, a clip or a tour) starts now with the profile `pin` names.
+pub fn note_published(pin: &Pin) {
+    if let Some(id) = &pin.profile {
+        config().last_published = Some(id.clone());
+    }
+}
+
+/// Proposed wording: the status line while "Update tour" asks the site whether the tour was
+/// changed there.
+pub const CHECKING_TOUR: &str = "Checking the tour…";
+/// Proposed wording: the dialog's refusal when the profile changed while the tour was checked.
+pub const PROFILE_CHANGED_WHILE_CHECKING: &str = "The profile changed while the tour was being checked, so nothing was updated. Check the profile and update again.";
+/// Proposed wording: the same when another publish started meanwhile.
+pub const JOB_STARTED_WHILE_CHECKING: &str = "Another upload started while the tour was being checked, so nothing was updated. Update again once it has finished.";
+
+/// Why an "Update tour" held back for the check may not start now: the profile it was started
+/// with (`started`) is no longer the active one (`now`) or is gone from `book`, or another job
+/// runs. None when it may.
+pub fn pending_update_problem(started: &Pin, now: &Pin, book: &Book, job_running: bool) -> Option<&'static str> {
+    let same = started.profile == now.profile && started.server == now.server && started.profile.as_deref().is_none_or(|id| book.get(id).is_some());
+    if !same {
+        return Some(PROFILE_CHANGED_WHILE_CHECKING);
+    }
+    job_running.then_some(JOB_STARTED_WHILE_CHECKING)
+}
+
+/// What the tour dialog says under its heading: where the tour goes ([`share_ui::destination_line`]
+/// for the active profile), then the line a switch since the last publish of this session (`last`)
+/// gets ([`profiles::switch_notice`]). Empty without an active profile.
+pub fn destination_lines(book: &Book, last: Option<&str>) -> Vec<String> {
+    let Some(p) = book.active() else { return Vec::new() };
+    let mut lines: Vec<String> = share_ui::destination_line(p.workspace.as_deref(), &p.server, p.account.as_deref()).into_iter().collect();
+    lines.extend(profiles::switch_notice(book, Some(&p.id), last));
+    lines
+}
+
+/// [`destination_lines`] for the app's own profiles, drawn under a tour dialog's heading: where
+/// it goes muted, a switch since the last publish in the app's caution box.
+fn destination_ui(ui: &mut egui::Ui) {
+    for (i, line) in destination_lines(&book(), last_published().as_deref()).iter().enumerate() {
+        ui.add_space(theme::SPACE_1);
+        if i == 0 {
+            ui.add(egui::Label::new(RichText::new(line).color(theme::MUTED)).wrap());
+        } else {
+            theme::caution_box(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(line).color(theme::CAUTION_TEXT)).wrap());
+            });
+        }
+    }
+}
+
+/// The profile a job starting now with the profiles `book` uses, sending to `server`.
+pub fn pin_in(book: &Book, server: String) -> Pin {
+    Pin { profile: book.active().map(|p| p.id.clone()), server }
 }
 
 /// The token of the profile `pin` names, for `pin.server` only; see [`profiles::token_for`].
@@ -2120,6 +2190,7 @@ impl Picker {
                     crate::profiles_ui::dropdown(ui, "publish-picker", true);
                 });
             });
+            destination_ui(ui);
             ui.add_space(theme::SPACE_1);
             let hint = |ui: &mut egui::Ui, text: &str| {
                 ui.horizontal(|ui| {
@@ -2550,6 +2621,7 @@ impl Picker {
                     crate::profiles_ui::dropdown(ui, "publish-picker", true);
                 });
             });
+            destination_ui(ui);
             ui.add_space(theme::SPACE_1);
             let into = self.goes();
             let restricted = self.who_shown(&Shown::OnlyNew(None)) == WhoShown::Choice && self.who.chosen() != who::Choice::Anyone;
@@ -4708,5 +4780,36 @@ pub(crate) mod tests {
         assert_eq!(p.main_label(), "Publish");
         assert_eq!(p.hint_line(Mode::PublishNow, Goes::DraftTour, false), Some("Publishes the whole tour with this chapter. Anyone with the link can view it."));
         assert!(matches!(draw(&mut p, key_press(egui::Key::Enter)), Some(PickerOutcome::Upload { access: Access::Public, .. })));
+    }
+
+    // ---- Publishing to the right account ----
+
+    #[test]
+    fn the_tour_dialog_says_where_it_goes_and_a_switch_since_the_last_publish() {
+        use crate::profiles::{Profile, State};
+        let p = |id: &str, name: &str, account: &str, ws: &str| Profile { id: id.into(), name: name.into(), server: "https://tours.example.com".into(), account: Some(account.into()), workspace: Some(ws.into()), identity: None, state: State::Ready, named: true };
+        let book = Book { list: vec![p("pa", "Cowfee Raid Tools · tours.example.com", "alex", "Cowfee Raid Tools"), p("pb", "billingtest · tours.example.com", "billingtest", "billingtest")], active: Some("pb".into()), legacy: None };
+        assert_eq!(destination_lines(&book, None), vec!["To billingtest at tours.example.com, signed in as billingtest".to_string()]);
+        assert_eq!(destination_lines(&book, Some("pb")).len(), 1);
+        assert_eq!(destination_lines(&book, Some("pa"))[1], profiles::other_than_last("Cowfee Raid Tools · tours.example.com", "billingtest · tours.example.com"));
+        assert!(destination_lines(&Book::default(), Some("pa")).is_empty());
+        // A publish started now goes with the active profile.
+        assert_eq!(pin_in(&book, "https://tours.example.com".into()).profile.as_deref(), Some("pb"));
+    }
+
+    #[test]
+    fn an_update_held_for_the_check_starts_only_with_the_profile_it_was_started_with() {
+        use crate::profiles::{Profile, State};
+        let p = |id: &str| Profile { id: id.into(), name: id.into(), server: "https://tours.example.com".into(), account: None, workspace: None, identity: None, state: State::Ready, named: true };
+        let book = Book { list: vec![p("pa"), p("pb")], active: Some("pa".into()), legacy: None };
+        let pin = |id: &str| Pin { profile: Some(id.into()), server: "https://tours.example.com".into() };
+        assert_eq!(pending_update_problem(&pin("pa"), &pin("pa"), &book, false), None);
+        assert_eq!(pending_update_problem(&pin("pa"), &pin("pb"), &book, false), Some(PROFILE_CHANGED_WHILE_CHECKING), "switched meanwhile");
+        let gone = Book { list: vec![p("pb")], active: Some("pb".into()), legacy: None };
+        assert_eq!(pending_update_problem(&pin("pa"), &pin("pa"), &gone, false), Some(PROFILE_CHANGED_WHILE_CHECKING), "removed meanwhile");
+        let moved = Pin { server: "https://other.example.com".into(), ..pin("pa") };
+        assert_eq!(pending_update_problem(&pin("pa"), &moved, &book, false), Some(PROFILE_CHANGED_WHILE_CHECKING));
+        assert_eq!(pending_update_problem(&pin("pa"), &pin("pa"), &book, true), Some(JOB_STARTED_WHILE_CHECKING));
+        assert_eq!(CHECKING_TOUR, "Checking the tour…");
     }
 }

@@ -1530,10 +1530,12 @@ pub(crate) mod tests {
         let tours = drawn(&ctx, &mut s);
         assert!(tours.lines().any(|l| l == tours_ui::RECORD_A_TOUR) && !tours.contains("Recent"), "{tours}");
         assert!(tours.contains(tours_ui::NOT_CONNECTED) || tours.contains(tours_ui::CHECKING), "{tours}");
-        // Workspace, with no profile: the add form, with "Save profile" not usable yet, and no site is asked.
+        // Workspace, with no profile: the add form on Mythicshot Cloud (no address to type), with
+        // "Save profile" not usable yet, and no site is asked.
         s.nav.go(Page::Workspace);
         let workspace = drawn(&ctx, &mut s);
-        for word in ["Workspace", crate::profiles::SITE_ADDRESS, crate::profiles::SIGN_IN, crate::profiles::ADDRESS_HINT, crate::profiles::CANCEL, crate::profiles::SAVE_PROFILE] {
+        assert!(!workspace.lines().any(|l| l == crate::profiles::SITE_ADDRESS), "{workspace}");
+        for word in ["Workspace", crate::profiles::CLOUD, crate::profiles::OWN_SERVER, crate::profiles::SIGN_IN, crate::profiles::CLOUD_HINT, crate::profiles::CANCEL, crate::profiles::SAVE_PROFILE] {
             assert!(workspace.lines().any(|l| l == word), "Workspace is missing {word:?} in:\n{workspace}");
         }
         assert!(!workspace.contains("Recent"));

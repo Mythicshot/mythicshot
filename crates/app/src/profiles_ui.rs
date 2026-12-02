@@ -32,8 +32,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// What a change of the profiles came to.
 #[derive(Debug)]
 pub enum Done {
-    /// A new profile was saved, and is the active one.
-    Saved,
+    /// A new profile was saved under this id, and is the active one.
+    Saved(String),
+    /// The new profile's name was changed.
+    Renamed,
+    /// Cancel found the profile was no longer the one this form saved: nothing was changed.
+    Untouched,
     /// The profile with this id was signed in again.
     Renewed(String),
     /// The sign-in was for another account than the profile's: nothing was stored.
@@ -231,7 +235,7 @@ fn end_counted(shelf: &dyn Shelf, endings: &Endings, ending: Ending, after: Afte
 pub struct Entry {
     pub id: String,
     pub name: String,
-    /// "robin's workspace · app.mythicshot.com".
+    /// "robin's workspace · tours.example.com".
     pub detail: String,
     pub active: bool,
     /// Amber, "Sign in again": it cannot be used until it is signed in again.
@@ -242,9 +246,10 @@ pub struct Entry {
 pub fn entries(book: &Book, refused: bool) -> Vec<Entry> {
     book.list
         .iter()
-        .map(|p| {
+        .zip(profiles::details(book))
+        .map(|(p, detail)| {
             let active = book.active.as_deref() == Some(p.id.as_str());
-            Entry { id: p.id.clone(), name: p.name.clone(), detail: p.detail(), active, waiting: p.state == State::SignInAgain || (active && refused) }
+            Entry { id: p.id.clone(), name: p.name.clone(), detail, active, waiting: p.state == State::SignInAgain || (active && refused) }
         })
         .collect()
 }
@@ -454,6 +459,23 @@ impl OwnerPrompt {
 const PASTE_HINT: &str = "Paste the token from the site's setup page";
 const CHECK_PASTE: &str = "Test connection";
 
+/// Where a new profile signs in: the add form's two choices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// The built-in hosted address ([`profiles::CLOUD_SERVER`]): no address to type.
+    Cloud,
+    /// An address the person types.
+    Own,
+}
+
+impl Place {
+    /// The choice a form for `address` starts with: Mythicshot Cloud for none (a new profile) or
+    /// the hosted address; your own server for any other.
+    pub fn of(address: &str) -> Place {
+        if address.trim().is_empty() || profiles::is_cloud(address) { Place::Cloud } else { Place::Own }
+    }
+}
+
 /// What a sign-in is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Purpose {
@@ -466,13 +488,16 @@ pub enum Purpose {
 pub enum Step {
     /// The address, and Sign in. "Save profile" cannot be pressed yet.
     Address,
-    /// The sign-in passed the check: the name, and "Save profile".
-    Checked { candidate: Candidate, name: String },
+    /// The sign-in passed the check and is being saved as a profile, at once.
+    Saving,
     /// A profile for this site and account is there already.
     Same { candidate: Candidate, id: String, name: String },
     /// A sign-in for profile `id` passed the check and is that profile's account: what it is, and
     /// "Save profile" to take it. Nothing is stored before.
     Renew { candidate: Candidate, id: String },
+    /// The sign-in was saved as a profile at once, under its default name, and is the active
+    /// profile: the name can still be changed ("Save profile"); Cancel removes it again.
+    Saved { id: String, name: String },
     /// Saved, switched, renewed or cancelled: the form is done.
     Finished,
 }
@@ -506,11 +531,18 @@ pub fn add_work(server: String, slot: Arc<Mutex<Option<Candidate>>>, clock: Arc<
     }
 }
 
-/// The add form (and "Sign in again"): an address, a browser sign-in, the check, then the name
-/// and "Save profile". Nothing is stored before "Save profile" (or a renewal of the same
-/// account); a failed, cancelled or unanswered sign-in leaves nothing behind.
+/// The add form (and "Sign in again"): an address, a browser sign-in and the check. A new
+/// sign-in that passed the check is saved at once as a profile under its default name and made
+/// the active one, so that what is published next goes to it; its name can then be changed
+/// ("Save profile"), or Cancel removes it again and ends its connection at the site. A renewal
+/// is stored only once it is confirmed. A failed, cancelled or unanswered sign-in leaves nothing
+/// behind.
 pub struct AddFlow {
     pub purpose: Purpose,
+    /// Mythicshot Cloud or your own server.
+    pub place: Place,
+    /// The built-in hosted address; a test hands in a stand-in.
+    pub cloud: String,
     pub address: String,
     step: Step,
     sign_in: Option<SignInDialog>,
@@ -533,6 +565,20 @@ pub struct AddFlow {
     /// The candidate the form holds came from a browser sign-in (not from a pasted token, which
     /// is the site's own setup token and is never ended here).
     signed_in: bool,
+    /// What the site said of the sign-in being saved: the account's name and the workspace's.
+    connected: Option<(Option<String>, String)>,
+    /// The profile that was active before the sign-in was saved: active again after a Cancel.
+    previous: Option<String>,
+    /// "Sign in again" for the profile of this name came back as another account: saved as its
+    /// own profile, and not made active.
+    other_of: Option<String>,
+    /// The name the sign-in was saved under.
+    saved_name: String,
+    /// The token fingerprint of the sign-in being saved, until the save answers.
+    saving: Option<String>,
+    /// The profile this form itself saved in this run, and its token's fingerprint: the only
+    /// profile its Cancel may take away, and the only token it may end at the site.
+    created: Option<(String, String)>,
     shelf: Arc<dyn Shelf>,
     open: Opener,
     clock: Arc<dyn Clock + Send + Sync>,
@@ -546,7 +592,7 @@ impl Drop for AddFlow {
 
 impl AddFlow {
     pub fn new(purpose: Purpose, address: String, shelf: Arc<dyn Shelf>, open: Opener, clock: Arc<dyn Clock + Send + Sync>) -> AddFlow {
-        AddFlow { purpose, address, step: Step::Address, sign_in: None, slot: Arc::default(), working: false, done: Arc::default(), error: None, pasting: false, paste: String::new(), pasted: Arc::default(), checking_paste: false, endings: Endings::default(), signed_in: false, shelf, open, clock }
+        AddFlow { purpose, place: Place::of(&address), cloud: profiles::CLOUD_SERVER.to_string(), address, step: Step::Address, sign_in: None, slot: Arc::default(), working: false, done: Arc::default(), error: None, pasting: false, paste: String::new(), pasted: Arc::default(), checking_paste: false, endings: Endings::default(), signed_in: false, connected: None, previous: None, other_of: None, saved_name: String::new(), saving: None, created: None, shelf, open, clock }
     }
 
     /// The form for the app's own profiles, the real browser and the real clock.
@@ -575,12 +621,22 @@ impl AddFlow {
 
     /// Whether Sign in can be pressed: the address passes the address rule and nothing runs.
     pub fn can_sign_in(&self) -> bool {
-        matches!(self.step, Step::Address) && !self.working && self.sign_in.is_none() && publish::check_server(&self.address).is_ok()
+        matches!(self.step, Step::Address) && !self.working && self.sign_in.is_none() && self.sign_in_server().is_ok()
+    }
+
+    /// Where Sign in goes: the built-in hosted address for Mythicshot Cloud, the typed address
+    /// (after the address rule) for your own server. Nothing is ever sent to the other one.
+    fn sign_in_server(&self) -> Result<String, String> {
+        match (&self.purpose, self.place) {
+            // "Sign in again" always goes to the profile's own address, whichever it is.
+            (Purpose::Renew(_), _) | (Purpose::New, Place::Own) => publish::check_server(&self.address),
+            (Purpose::New, Place::Cloud) => publish::check_server(&self.cloud),
+        }
     }
 
     /// Whether "Save profile" can be pressed: only once the sign-in passed the check.
     pub fn can_save(&self) -> bool {
-        matches!(self.step, Step::Checked { .. } | Step::Renew { .. }) && !self.working
+        matches!(self.step, Step::Saved { .. } | Step::Renew { .. }) && !self.working
     }
 
     /// Sign in: the browser window for the address, after the address check.
@@ -588,7 +644,7 @@ impl AddFlow {
         if !self.can_sign_in() {
             return;
         }
-        let Ok(server) = publish::check_server(&self.address) else { return };
+        let Ok(server) = self.sign_in_server() else { return };
         self.error = None;
         *lock(&self.slot) = None;
         let (slot, clock) = (self.slot.clone(), self.clock.clone());
@@ -618,8 +674,10 @@ impl AddFlow {
         match self.purpose.clone() {
             // The profile's account: confirmed by "Save profile" before anything is stored.
             Purpose::Renew(id) if profiles::would_renew(&self.shelf.book(), &id, &candidate) => self.step = Step::Renew { candidate, id },
-            // Another account: offered as a profile of its own; the old one stays as it was.
-            Purpose::Renew(_) => {
+            // Another account: saved as a profile of its own, not made active; the old one stays
+            // as it was.
+            Purpose::Renew(id) => {
+                self.other_of = Some(self.shelf.book().get(&id).map(|p| p.name.clone()).unwrap_or_default());
                 self.purpose = Purpose::New;
                 self.offer(candidate);
             }
@@ -627,34 +685,84 @@ impl AddFlow {
         }
     }
 
-    /// A sign-in that is not a renewal: "Switch to it" when its profile is there, else the name.
+    /// A sign-in that is not a renewal: "Switch to it" when its profile is there, else it is
+    /// saved as a profile at once.
     fn offer(&mut self, candidate: Candidate) {
         let book = self.shelf.book();
-        self.step = match profiles::find_same(&book, &candidate) {
-            Some(p) => Step::Same { candidate, id: p.id.clone(), name: p.name.clone() },
-            None => {
-                let name = candidate.default_name();
-                Step::Checked { candidate, name }
-            }
-        };
+        match profiles::find_same(&book, &candidate) {
+            Some(p) => self.step = Step::Same { candidate, id: p.id.clone(), name: p.name.clone() },
+            None => self.save_at_once(candidate, book.active.clone()),
+        }
     }
 
-    /// The name field of the checked step.
+    /// Save `candidate` as a new profile under its default name and make it the active one, on
+    /// a thread of its own; `previous` is the profile active until then.
+    fn save_at_once(&mut self, candidate: Candidate, previous: Option<String>) {
+        self.previous = previous;
+        self.saving = Some(candidate.fingerprint());
+        self.connected = Some((candidate.account.clone(), candidate.workspace.clone()));
+        self.step = Step::Saving;
+        self.working = true;
+        // Another account from "Sign in again" is not made active.
+        let (activate, signed_in) = (self.other_of.is_none(), self.signed_in);
+        spawn_change(
+            &self.shelf,
+            &self.done,
+            &self.endings,
+            Box::new(move |book, store| {
+                let before = book.active.clone();
+                match profiles::save_new_or_back(book, store, candidate, "") {
+                    Ok(id) => {
+                        if !activate {
+                            book.active = before;
+                        }
+                        Done::Saved(id)
+                    }
+                    // The site gave this computer a connection that is not kept: ended there (a
+                    // pasted setup token never is), with the usual check that nothing here holds it.
+                    Err((e, c)) => match (*c).into_ending() {
+                        Some(ending) if signed_in => Done::ThenEnd { then: Box::new(Done::Failed(e)), ending, after: AfterEnd::Abandoned },
+                        _ => Done::Failed(e),
+                    },
+                }
+            }),
+        );
+    }
+
+    /// The name field of the saved step.
     #[cfg(test)]
     pub fn name_mut(&mut self) -> Option<&mut String> {
         match &mut self.step {
-            Step::Checked { name, .. } => Some(name),
+            Step::Saved { name, .. } => Some(name),
             _ => None,
         }
     }
 
-    /// "Save profile".
+    /// "Save profile": the saved profile keeps the name in the field (a changed one is taken),
+    /// and the form is done; or a renewal that was confirmed is stored.
     pub fn save(&mut self) {
         if !self.can_save() {
             return;
         }
-        let (candidate, name) = match std::mem::replace(&mut self.step, Step::Address) {
-            Step::Checked { candidate, name } => (candidate, name),
+        match std::mem::replace(&mut self.step, Step::Address) {
+            Step::Saved { id, name } => {
+                let wanted = profiles::clean_name(&name);
+                if wanted.is_empty() || wanted == self.saved_name {
+                    self.step = Step::Finished;
+                    return;
+                }
+                self.step = Step::Saved { id: id.clone(), name };
+                self.working = true;
+                spawn_change(
+                    &self.shelf,
+                    &self.done,
+                    &self.endings,
+                    Box::new(move |book, _| {
+                        profiles::rename(book, &id, &wanted);
+                        Done::Renamed
+                    }),
+                );
+            }
             Step::Renew { candidate, id } => {
                 self.working = true;
                 spawn_change(
@@ -669,23 +777,9 @@ impl AddFlow {
                         Err(e) => Done::Failed(e),
                     }),
                 );
-                return;
             }
-            other => {
-                self.step = other;
-                return;
-            }
-        };
-        self.working = true;
-        spawn_change(
-            &self.shelf,
-            &self.done,
-            &self.endings,
-            Box::new(move |book, store| match profiles::save_new(book, store, candidate, &name) {
-                Ok(_) => Done::Saved,
-                Err(e) => Done::Failed(e),
-            }),
-        );
+            other => self.step = other,
+        }
     }
 
     /// "Switch to it": the profile that is there already becomes the active one. When it was
@@ -731,7 +825,7 @@ impl AddFlow {
     /// Whether the pasted token can be checked: an address the address rule takes, a token, and
     /// nothing else running.
     pub fn can_check_paste(&self) -> bool {
-        matches!(self.step, Step::Address) && self.pasting && !self.working && !self.checking_paste && self.sign_in.is_none() && !self.paste.trim().is_empty() && publish::check_server(&self.address).is_ok()
+        matches!(self.step, Step::Address) && self.place == Place::Own && self.pasting && !self.working && !self.checking_paste && self.sign_in.is_none() && !self.paste.trim().is_empty() && publish::check_server(&self.address).is_ok()
     }
 
     /// Check the pasted token with the site, as a sign-in is checked, before anything is saved.
@@ -761,19 +855,66 @@ impl AddFlow {
         self.checking_paste
     }
 
-    /// Cancel: whatever was signed in goes, unstored. Not while a save or renewal runs.
+    /// Cancel: whatever was signed in goes, unstored; a sign-in saved already is removed again,
+    /// its connection ended at the site (a pasted token only goes from this computer), and the
+    /// profile active before is active again. Not while a save or renewal runs.
     pub fn cancel(&mut self) {
         if self.working {
             return;
         }
         publish_ui::wipe(&mut self.paste);
         self.sign_in = None;
+        if let Step::Saved { id, .. } = &self.step {
+            // Only the profile this form saved in this run, while it still holds the token this
+            // form saved: anything else is left exactly as it is.
+            let Some((created, fingerprint)) = self.created.clone().filter(|(c, _)| c == id) else {
+                self.step = Step::Finished;
+                return;
+            };
+            let (id, previous, signed_in) = (created, self.previous.clone(), self.signed_in);
+            self.working = true;
+            spawn_change(
+                &self.shelf,
+                &self.done,
+                &self.endings,
+                Box::new(move |book, store| {
+                    let was_active = book.active.as_deref() == Some(id.as_str());
+                    let holds = match publish::load_token_at(store, &publish::profile_key(&id)) {
+                        Ok(Some(mut token)) => {
+                            let same = publish::token_fingerprint(&token) == fingerprint;
+                            publish_ui::wipe(&mut token);
+                            same
+                        }
+                        _ => false,
+                    };
+                    if !holds || book.get(&id).is_none() {
+                        return Done::Untouched;
+                    }
+                    match profiles::remove(book, store, &id) {
+                    Ok(ending) => {
+                        // Back to the profile active before, only while this one still was the
+                        // active one: a switch made meanwhile is kept.
+                        if let (true, Some(previous)) = (was_active, previous.as_deref()) {
+                            book.switch(previous);
+                        }
+                        match ending {
+                            // Said on the Workspace page when the site did not end it.
+                            Some(ending) if signed_in => Done::ThenEnd { then: Box::new(Done::Removed), ending, after: AfterEnd::Notice },
+                            _ => Done::Removed,
+                        }
+                    }
+                    Err(e) => Done::Failed(e),
+                    }
+                }),
+            );
+            return;
+        }
         // A sign-in that passed and is left here is ended at its site; nothing was stored.
         if let Some(candidate) = lock(&self.slot).take() {
             self.signed_in = true;
             self.abandon(candidate);
         }
-        if let Step::Checked { candidate, .. } | Step::Same { candidate, .. } | Step::Renew { candidate, .. } = std::mem::replace(&mut self.step, Step::Finished) {
+        if let Step::Same { candidate, .. } | Step::Renew { candidate, .. } = std::mem::replace(&mut self.step, Step::Finished) {
             self.abandon(candidate);
         }
     }
@@ -815,19 +956,31 @@ impl AddFlow {
             done = *then;
         }
         match done {
-            Done::Saved | Done::Removed | Done::ThenEnd { .. } => self.step = Step::Finished,
+            Done::Saved(id) => {
+                self.created = self.saving.take().map(|fingerprint| (id.clone(), fingerprint));
+                let name = self.shelf.book().get(&id).map(|p| p.name.clone()).unwrap_or_default();
+                self.saved_name = name.clone();
+                self.step = Step::Saved { id, name };
+            }
+            Done::Renamed | Done::Removed | Done::Untouched | Done::ThenEnd { .. } => self.step = Step::Finished,
             Done::Renewed(id) => {
                 self.shelf.switch(&id);
                 self.step = Step::Finished;
             }
-            // Another account than the profile's: offered as a profile of its own.
+            // Another account than the profile's: saved as a profile of its own, not active.
             Done::Other(candidate) => {
+                if let Purpose::Renew(id) = &self.purpose {
+                    self.other_of = Some(self.shelf.book().get(id).map(|p| p.name.clone()).unwrap_or_default());
+                }
                 self.purpose = Purpose::New;
                 self.offer(candidate);
             }
             Done::Failed(e) => {
                 self.error = Some(e);
-                self.step = Step::Address;
+                // A saved profile that could not be removed stays, and says why.
+                if !matches!(self.step, Step::Saved { .. }) {
+                    self.step = Step::Address;
+                }
             }
         }
     }
@@ -861,11 +1014,35 @@ impl AddFlow {
                 let renewing = matches!(self.purpose, Purpose::Renew(_));
                 let signing = self.sign_in.is_some();
                 let at_address = matches!(self.step, Step::Address);
-                let can = at_address && !self.working && !signing && publish::check_server(&self.address).is_ok();
+                let can = at_address && !self.working && !signing && self.sign_in_server().is_ok();
                 let can_check = at_address && !self.working && !self.checking_paste && !signing && !self.paste.trim().is_empty() && publish::check_server(&self.address).is_ok();
                 let (working, checking_paste, pasting) = (self.working, self.checking_paste, self.pasting);
                 let mut paste_instead = false;
+                // The two choices, for a new profile only: Sign in again keeps its own address.
+                if !renewing {
+                    ui.add_enabled_ui(!working && !signing, |ui| {
+                        for (place, label) in [(Place::Cloud, profiles::CLOUD), (Place::Own, profiles::OWN_SERVER)] {
+                            if theme::choices(ui, |ui| ui.radio(self.place == place, label)).clicked() {
+                                self.place = place;
+                            }
+                        }
+                    });
+                    theme::block_gap(ui);
+                }
+                let cloud = self.place == Place::Cloud;
                 let (address, paste) = (&mut self.address, &mut self.paste);
+                if cloud {
+                    theme::card(ui, |rows| {
+                        rows.full(|ui| {
+                            theme::caption(ui, profiles::CLOUD_HINT);
+                        });
+                        rows.full(|ui| {
+                            if ui.add_enabled(can, theme::primary_button(profiles::SIGN_IN)).clicked() {
+                                pressed = Some(profiles::SIGN_IN);
+                            }
+                        });
+                    });
+                } else {
                 theme::card(ui, |rows| {
                     let problem = publish::check_server(address).err().filter(|_| !address.trim().is_empty());
                     rows.row_under(
@@ -907,6 +1084,7 @@ impl AddFlow {
                         }
                     });
                 });
+                }
                 if paste_instead {
                     self.begin_paste();
                 }
@@ -923,12 +1101,31 @@ impl AddFlow {
                     }
                 });
             }
-            Step::Checked { candidate, name } => {
-                note(ui, Tone::Ok, &profiles::connected(candidate.account.as_deref(), &candidate.workspace));
+            Step::Saving => {
+                if let Some((account, workspace)) = &self.connected {
+                    note(ui, Tone::Ok, &profiles::connected(account.as_deref(), workspace));
+                }
+                ui.add(egui::Spinner::new());
+            }
+            Step::Saved { id, name } => {
+                if let Some((account, workspace)) = &self.connected {
+                    note(ui, Tone::Ok, &profiles::connected(account.as_deref(), workspace));
+                    theme::block_gap(ui);
+                }
+                let saved = self.shelf.book().get(id).map(|p| p.name.clone()).unwrap_or_else(|| name.clone());
+                let line = match &self.other_of {
+                    Some(original) => profiles::saved_other_account(&saved, original),
+                    None => profiles::saved_active(&saved),
+                };
+                note(ui, Tone::Ok, &line);
                 theme::block_gap(ui);
                 theme::card(ui, |rows| {
                     rows.row(profiles::PROFILE_NAME, |ui| drop(ui.add(egui::TextEdit::singleline(name).char_limit(profiles::NAME_MAX).desired_width(f32::INFINITY))), |_| {});
+                    rows.full(|ui| drop(theme::caption(ui, profiles::SAVED_HINT)));
                 });
+                if let Some(e) = &self.error {
+                    note(ui, Tone::Bad, e);
+                }
                 ui.horizontal(|ui| {
                     if ui.add_enabled(!self.working, egui::Button::new(profiles::CANCEL)).clicked() {
                         pressed = Some(profiles::CANCEL);
@@ -1035,13 +1232,17 @@ impl Panel {
 
     /// "+ Add profile…": the empty form.
     pub fn add(&mut self) {
-        self.mode = Mode::Add(Box::new((self.make)(Purpose::New, String::new())));
+        let mut flow = (self.make)(Purpose::New, String::new());
+        // What the form's Cancel leaves to say shows here, with the removals' lines.
+        flow.endings = self.endings.clone();
+        self.mode = Mode::Add(Box::new(flow));
     }
 
     /// "Sign in again" for profile `id`: its address, and the browser at once.
     pub fn sign_in_again(&mut self, id: &str) {
         let Some(p) = self.shelf.book().get(id).cloned() else { return };
         let mut flow = (self.make)(Purpose::Renew(p.id.clone()), p.server.clone());
+        flow.endings = self.endings.clone();
         flow.begin_sign_in();
         self.mode = Mode::Add(Box::new(flow));
     }

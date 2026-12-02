@@ -98,7 +98,12 @@ fn fixture(kind: Kind) -> Fixture {
     let active = book.active().cloned();
     let shelf: Arc<dyn Shelf> = Arc::new(MemShelf(Mutex::new(book)));
     let make_shelf = shelf.clone();
-    let make = Arc::new(move |purpose, address| AddFlow::new(purpose, address, make_shelf.clone(), Arc::new(|_: &str| Ok(())), Arc::new(crate::publish::connect::RealClock::new())));
+    let make = Arc::new(move |purpose, address| {
+        let mut flow = AddFlow::new(purpose, address, make_shelf.clone(), Arc::new(|_: &str| Ok(())), Arc::new(crate::publish::connect::RealClock::new()));
+        // The address field's layout is what these pictures check: "Your own server".
+        flow.place = crate::profiles_ui::Place::Own;
+        flow
+    });
     let mut panel = Panel::with(shelf, make);
     let token = if kind == Kind::Add { TokenStatus::Missing } else { TokenStatus::Saved };
     let refused = kind == Kind::SignInAgain;

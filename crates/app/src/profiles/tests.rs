@@ -518,7 +518,7 @@ fn save_profile_stores_the_token_confirms_it_and_only_then_adds_the_profile() {
     // An empty name is the default one.
     let id2 = save_new(&mut b, &store, Candidate::for_test("https://app.mythicshot.com", None, "customer1", TOKEN_B), "").unwrap();
     assert_ne!(id, id2);
-    assert_eq!(b.get(&id2).unwrap().name, "customer1 · mythicshot.com");
+    assert_eq!(b.get(&id2).unwrap().name, "customer1 · Cloud");
 }
 
 #[test]
@@ -602,7 +602,7 @@ fn a_check_with_the_profiles_own_token_records_its_identity_and_only_for_that_pr
     // The answer to a request made for the first profile, arriving while B is active.
     assert!(note_check(&mut b, MIGRATED_ID, "https://app.mythicshot.com", &ws("Robin", Some("w1"), Some("a1"))));
     let first = b.get(MIGRATED_ID).unwrap();
-    assert_eq!((first.name.as_str(), first.identity.clone()), ("Robin · mythicshot.com", Some(Identity { workspace: "id:w1".into(), account: Some("id:a1".into()) })));
+    assert_eq!((first.name.as_str(), first.identity.clone()), ("Robin · Cloud", Some(Identity { workspace: "id:w1".into(), account: Some("id:a1".into()) })));
     assert_eq!(b.get("pb"), Some(&pb), "the active profile is not touched");
     // An answer from another address than the profile's changes nothing.
     assert!(!note_check(&mut b, "pb", "https://other.example.com", &ws("X", Some("x"), None)));
@@ -612,7 +612,7 @@ fn a_check_with_the_profiles_own_token_records_its_identity_and_only_for_that_pr
     assert_eq!(b.get(MIGRATED_ID).unwrap().identity, Some(Identity { workspace: "id:w2".into(), account: None }));
     // A name once given stays when the workspace is renamed.
     note_check(&mut b, MIGRATED_ID, "https://app.mythicshot.com", &ws("Robin & co", Some("w2"), None));
-    assert_eq!(b.get(MIGRATED_ID).unwrap().name, "Robin · mythicshot.com");
+    assert_eq!(b.get(MIGRATED_ID).unwrap().name, "Robin · Cloud");
 }
 
 #[test]
@@ -680,13 +680,13 @@ fn two_profiles_that_turn_out_to_be_one_account_stay_two_and_keep_their_own_tour
 
 #[test]
 fn a_default_name_is_the_workspace_and_the_site() {
-    assert_eq!(default_name("customer1", "https://app.mythicshot.com"), "customer1 · mythicshot.com");
+    assert_eq!(default_name("customer1", "https://app.mythicshot.com"), "customer1 · Cloud");
     assert_eq!(default_name("Acme", "https://www.acme.com/tours/"), "Acme · acme.com");
     assert_eq!(default_name("Sandbox", "http://localhost:3000"), "Sandbox · localhost:3000");
     assert_eq!(default_name("Me", "https://app.io"), "Me · app.io");
     assert_eq!(clean_name(&"x".repeat(100)).chars().count(), NAME_MAX);
     assert_eq!(clean_name(" a\u{202e}b\n "), "ab");
-    assert_eq!(profile("p1", "n", "https://app.mythicshot.com", None, Some("robin's workspace")).detail(), "robin's workspace · app.mythicshot.com");
+    assert_eq!(profile("p1", "n", "https://app.mythicshot.com", None, Some("robin's workspace")).detail(), "robin's workspace · Cloud");
     assert_eq!(profile("p1", "n", "http://localhost:3000", None, None).detail(), "localhost:3000");
 }
 
@@ -1168,4 +1168,173 @@ fn the_log_line_after_a_renewal_names_the_site_and_never_the_token() {
     assert!(lines[3].contains("could not connect to the server"));
     assert_eq!(lines.iter().collect::<std::collections::BTreeSet<_>>().len(), 5, "each outcome its own line");
     assert!(lines[4].contains("keeps") && lines[4].contains("not a sign-in connection"), "{}", lines[4]);
+}
+
+// ---- 12. Publishing to the right account ----
+
+#[test]
+fn a_profile_is_renamed_only_to_a_name_that_is_one() {
+    let mut b = book(vec![profile("pa", "Old name", SITE, None, Some("Acme"))], "pa");
+    assert!(rename(&mut b, "pa", "  New name\u{202e} "));
+    assert_eq!(b.get("pa").unwrap().name, "New name");
+    assert!(!rename(&mut b, "pa", "New name"), "the same name is no change");
+    assert!(!rename(&mut b, "pa", "   "), "an empty name keeps the old one");
+    assert!(!rename(&mut b, "nobody", "X"));
+    assert_eq!(b.get("pa").unwrap().name, "New name");
+}
+
+#[test]
+fn a_switch_since_the_last_publish_of_the_session_is_said_once_there_is_more_than_one_profile() {
+    let two = book(vec![profile("pa", "Cowfee Raid Tools · tours.example.com", SITE, Some("alex"), Some("Cowfee Raid Tools")), profile("pb", "billingtest · tours.example.com", SITE, Some("billingtest"), Some("billingtest"))], "pb");
+    assert_eq!(switch_notice(&two, Some("pb"), Some("pa")).as_deref(), Some("Your last publish went to \"Cowfee Raid Tools · tours.example.com\". This one goes to \"billingtest · tours.example.com\"."));
+    // The same profile, nothing published yet this session, or nothing selected: no line.
+    assert_eq!(switch_notice(&two, Some("pb"), Some("pb")), None);
+    assert_eq!(switch_notice(&two, Some("pb"), None), None);
+    assert_eq!(switch_notice(&two, None, Some("pa")), None);
+    // One profile only: nothing to mix up.
+    let one = book(vec![profile("pb", "billingtest", SITE, None, Some("billingtest"))], "pb");
+    assert_eq!(switch_notice(&one, Some("pb"), Some("pa")), None);
+}
+
+#[test]
+fn two_accounts_on_the_same_site_address_are_told_apart_by_account_and_workspace() {
+    let store = FakeKeys::default();
+    let mut b = Book::default();
+    let a = save_new(&mut b, &store, Candidate::for_test(SITE, Some("alex"), "Cowfee Raid Tools", TOKEN_A), "").unwrap();
+    let c = save_new(&mut b, &store, Candidate::for_test(SITE, Some("billingtest"), "billingtest", TOKEN_B), "").unwrap();
+    let (pa, pc) = (b.get(&a).unwrap().clone(), b.get(&c).unwrap().clone());
+    assert_ne!(pa.name, pc.name);
+    assert_ne!(pa.detail(), pc.detail());
+    assert!(pc.detail().contains("billingtest") && pa.detail().contains("Cowfee Raid Tools"), "{} / {}", pa.detail(), pc.detail());
+    // The same workspace name for two accounts at one address: the default names still differ,
+    // by the account, and so do the lines under them.
+    let mut b = Book::default();
+    let x = save_new(&mut b, &store, Candidate::with_ids(SITE, "Shared", WS_ID, "acc-1", TOKEN_A), "").unwrap();
+    let y = save_new(&mut b, &store, Candidate { account: Some("second".into()), ..Candidate::with_ids(SITE, "Shared", WS_ID, "acc-2", TOKEN_B) }, "").unwrap();
+    let (px, py) = (b.get(&x).unwrap().clone(), b.get(&y).unwrap().clone());
+    assert_ne!(px.name, py.name, "two profiles never share a default name");
+    assert!(py.name.contains("second"), "{}", py.name);
+    assert!(py.detail().contains("second"), "{}", py.detail());
+    // A name the person typed is kept as typed, even when another profile has it.
+    let z = save_new(&mut b, &store, Candidate { account: Some("third".into()), ..Candidate::with_ids(SITE, "Shared", WS_ID, "acc-3", TOKEN_A) }, &px.name).unwrap();
+    assert_eq!(b.get(&z).unwrap().name, px.name);
+}
+
+// ---- 13. Mythicshot Cloud ----
+
+#[test]
+fn the_built_in_hosted_address_is_one_constant_and_only_it_is_cloud() {
+    assert_eq!(CLOUD_SERVER, "https://app.mythicshot.com");
+    assert_eq!(CLOUD_SERVERS, &[CLOUD_SERVER, "https://tours.mythicshot.com"], "the one list of the hosted addresses; new profiles use the first");
+    for cloud in ["https://app.mythicshot.com", "https://app.mythicshot.com/", "https://APP.Mythicshot.com", "https://tours.mythicshot.com", "https://Tours.mythicshot.com/"] {
+        assert!(is_cloud(cloud), "{cloud}");
+    }
+    for own in ["https://img.mythicshot.com", "https://tours.mythicshot.com.example.test", "https://app.mythicshot.com.example.test", "https://mythicshot.com", "https://app.mythicshot.com/demo", "http://localhost:3000", "", "not an address"] {
+        assert!(!is_cloud(own), "{own}");
+    }
+}
+
+#[test]
+fn a_profile_on_the_hosted_address_is_labelled_cloud_and_a_self_hosted_one_keeps_its_address() {
+    // Default names follow the same rule.
+    assert_eq!(default_name("customer1", CLOUD_SERVER), "customer1 · Cloud");
+    assert_eq!(default_name("Acme", "https://tours.acme.com"), "Acme · tours.acme.com");
+    assert_eq!(profile("pc", "n", CLOUD_SERVER, None, Some("Robin")).detail(), "Robin · Cloud");
+    assert_eq!(profile("pc", "n", CLOUD_SERVER, None, None).detail(), "Cloud");
+    assert_eq!(profile("pc", "n", "https://tours.acme.com", Some("billing"), Some("Acme")).detail(), "billing · Acme · tours.acme.com");
+    // The Workspace page's site row.
+    assert_eq!(site_display(CLOUD_SERVER), "Mythicshot Cloud");
+    assert_eq!(site_display("https://tours.example.com/demo/"), "tours.example.com/demo");
+}
+
+#[test]
+fn a_saved_profile_on_the_hosted_address_shows_as_cloud_with_its_stored_data_and_name_untouched() {
+    // As an earlier version saved it: a default name of that time, and a name the person typed.
+    let old = Profile { named: true, ..profile("pa", "Robin · mythicshot.com", "https://app.mythicshot.com", None, Some("Robin")) };
+    let typed = profile("pb", "My own name", "https://app.mythicshot.com/", None, Some("Robin"));
+    let mut settings = Settings::default();
+    book(vec![old.clone(), typed.clone()], "pa").write_to(&mut settings);
+    let text = serde_json::to_string(&settings.profiles).unwrap();
+    let back = Book::of(&settings);
+    assert_eq!(back.list, vec![old.clone(), typed.clone()], "nothing stored is changed");
+    assert!(!text.contains("Cloud"), "the label is never stored: {text}");
+    assert_eq!((back.list[0].name.as_str(), back.list[0].detail()), ("Robin · mythicshot.com", "Robin · Cloud".to_string()));
+    assert_eq!((back.list[1].name.as_str(), back.list[1].detail()), ("My own name", "Robin · Cloud".to_string()));
+    // A check that passes names the workspace again and leaves a chosen name alone.
+    let mut b = back.clone();
+    note_check(&mut b, "pb", "https://app.mythicshot.com", &ws("Robin", None, None));
+    assert_eq!(b.get("pb").unwrap().name, "My own name");
+}
+
+#[test]
+fn a_profile_made_on_the_other_hosted_address_shows_as_cloud_without_a_migration() {
+    // The owner's profile, as an earlier version saved it.
+    let owner = profile("pa", "Cowfee Raid Tools · tours.mythicshot.com", "https://tours.mythicshot.com", Some("alex"), Some("Cowfee Raid Tools"));
+    let mut settings = Settings::default();
+    book(vec![owner.clone()], "pa").write_to(&mut settings);
+    let back = Book::of(&settings);
+    assert_eq!(back.list, vec![owner.clone()], "nothing stored is changed");
+    assert_eq!(back.list[0].name, "Cowfee Raid Tools · tours.mythicshot.com", "the name it was saved with stays");
+    assert_eq!(back.list[0].detail(), "alex · Cowfee Raid Tools · Cloud");
+    assert_eq!(site_display("https://tours.mythicshot.com"), CLOUD);
+    // A default name made there now reads Cloud too.
+    assert_eq!(default_name("Cowfee Raid Tools", "https://tours.mythicshot.com"), "Cowfee Raid Tools · Cloud");
+}
+
+#[test]
+fn the_same_account_on_both_hosted_addresses_is_two_profiles_told_apart_and_never_merged() {
+    let store = FakeKeys::default();
+    let mut b = book(vec![Profile { identity: Some(ided(WS_ID, "acc-alex")), ..profile("pa", "Cowfee Raid Tools · tours.mythicshot.com", "https://tours.mythicshot.com", Some("alex"), Some("Cowfee Raid Tools")) }], "pa");
+    // The same account signs in on the address new profiles use: a profile of its own (a token
+    // belongs to one address), never matched to the old one, and the old one is untouched.
+    let c = Candidate { account: Some("alex".into()), ..Candidate::with_ids(CLOUD_SERVER, "Cowfee Raid Tools", WS_ID, "acc-alex", TOKEN_A) };
+    assert!(find_same(&b, &c).is_none());
+    let before = b.get("pa").unwrap().clone();
+    let id = save_new(&mut b, &store, c, "").unwrap();
+    assert_eq!(b.get("pa"), Some(&before));
+    let (old, new) = (b.get("pa").unwrap(), b.get(&id).unwrap());
+    assert_eq!(new.name, "Cowfee Raid Tools · Cloud");
+    // Both say Cloud; the list tells them apart by the address the old one was made on.
+    assert_eq!((old.detail(), new.detail()), ("alex · Cowfee Raid Tools · Cloud".to_string(), "alex · Cowfee Raid Tools · Cloud".to_string()));
+    assert_eq!(details(&b), ["alex · Cowfee Raid Tools · Cloud (tours.mythicshot.com)", "alex · Cowfee Raid Tools · Cloud"]);
+    // Alone, the old one is plain Cloud.
+    b.list.retain(|p| p.id == "pa");
+    assert_eq!(details(&b), ["alex · Cowfee Raid Tools · Cloud"]);
+}
+
+// ---- 14. Review fixes ----
+
+#[test]
+fn a_switch_made_while_a_change_ran_is_kept() {
+    let before = book(vec![profile("pa", "A", SITE, None, None), profile("pb", "B", SITE, None, None)], "pa");
+    // The user switched to B while a new profile was being saved on a copy.
+    let mut current = before.clone();
+    current.switch("pb");
+    let store = FakeKeys::default();
+    let mut new = before.clone();
+    let id = save_new(&mut new, &store, Candidate::for_test(SITE, None, "C", TOKEN_A), "").unwrap();
+    let merged = merge(&before, &current, &new);
+    assert!(merged.get(&id).is_some(), "the new profile is kept");
+    assert_eq!(merged.active.as_deref(), Some("pb"), "the switch made meanwhile wins");
+    // Without a switch meanwhile, the change's own active profile stands.
+    assert_eq!(merge(&before, &before, &new).active.as_deref(), Some(id.as_str()));
+}
+
+#[test]
+fn a_long_workspace_name_is_shortened_and_the_site_stays_whole() {
+    let long = "W".repeat(80);
+    let cloud = default_name(&long, CLOUD_SERVER);
+    assert!(cloud.ends_with(" · Cloud") && cloud.chars().count() <= NAME_MAX, "{cloud}");
+    assert!(cloud.starts_with("WWWW"));
+    let own = default_name(&long, "https://tours.example.com");
+    assert!(own.ends_with(" · tours.example.com") && own.chars().count() <= NAME_MAX, "{own}");
+    // Told apart by the account: the account and the site both stay whole.
+    let store = FakeKeys::default();
+    let mut b = Book::default();
+    save_new(&mut b, &store, Candidate::with_ids(SITE, &long, WS_ID, "acc-1", TOKEN_A), "").unwrap();
+    let id = save_new(&mut b, &store, Candidate { account: Some("second".into()), ..Candidate::with_ids(SITE, &long, WS_ID, "acc-2", TOKEN_B) }, "").unwrap();
+    let name = b.get(&id).unwrap().name.clone();
+    assert!(name.ends_with(" · tours.example.com (second)") && name.chars().count() <= NAME_MAX, "{name}");
+    // A short name is as before.
+    assert_eq!(default_name("Acme", CLOUD_SERVER), "Acme · Cloud");
 }
