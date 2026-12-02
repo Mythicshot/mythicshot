@@ -772,3 +772,15 @@ fn the_sites_own_413s_keep_their_meaning_with_a_restriction() {
     let s = site(2_000_000, "/i/x", |req, _| (req.line == CREATE).then(|| reply(413, r#"{"error":"media_too_large","max_bytes":500,"max_side":8192}"#)));
     assert!(matches!(run_as(&s, &image(1000), &Access::Me), Err(ShareError::TooLarge(TooLarge::Bytes { max: 500, .. }))));
 }
+
+/// A person's own shared item opened for viewing from the app carries the marker the site shows
+/// "Back to dashboard" for; an address with a fragment of its own (a tour's step) is left alone.
+#[test]
+fn a_link_opened_for_viewing_is_marked_and_one_with_a_fragment_is_left_alone() {
+    assert_eq!(VIEWING_MARKER, "#from=dashboard");
+    assert_eq!(viewing_link("https://img.mythicshot.com/i/abc123"), "https://img.mythicshot.com/i/abc123#from=dashboard");
+    assert_eq!(viewing_link("https://tours.example.com/t/abc?x=1"), "https://tours.example.com/t/abc?x=1#from=dashboard");
+    assert_eq!(viewing_link("https://tours.example.com/t/abc#step-3"), "https://tours.example.com/t/abc#step-3");
+    assert_eq!(viewing_link("https://tours.example.com/t/abc#"), "https://tours.example.com/t/abc#");
+    assert_eq!(viewing_link(""), "");
+}

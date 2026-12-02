@@ -211,9 +211,11 @@ fn the_result_puts_the_link_on_the_clipboard_and_says_so_only_when_that_worked()
         assert_eq!(v.lines, if works { vec![Line::Muted("The link was copied. Paste it to whoever should see it.".into())] } else { vec![] });
         assert_eq!(v.buttons, vec![Button::CopyLink, Button::Open, Button::Done]);
         assert_eq!(v.buttons.iter().map(|b| v.label(*b)).collect::<Vec<_>>(), [if works { "Copied" } else { "Copy link" }, "Open in browser", "Done"]);
-        assert_eq!(d.press(Button::Open, &mut |t| copy(&log, t)), Some(ShareAction::Open(link.into())));
+        assert_eq!(d.press(Button::Open, &mut |t| copy(&log, t)), Some(ShareAction::Open(format!("{link}#from=dashboard"))), "opened for viewing: the site shows Back to dashboard");
         assert_eq!(d.press(Button::CopyLink, &mut |t| copy(&log, t)), None);
         assert_eq!(log.borrow().len(), 2, "Copy link copies again");
+        assert!(log.borrow().iter().all(|t| t == link && !t.contains('#')), "what is copied never carries the marker: {:?}", log.borrow());
+        assert!(!d.view().link.unwrap_or_default().contains('#'), "nor the link shown");
         // The button says it, not a line of its own.
         assert_eq!(d.view().copied, works);
         assert!(!d.view().texts().iter().any(|t| t == "Link copied"));
@@ -565,7 +567,7 @@ fn online_offers_copy_link_then_open_in_browser_then_done_for_every_kind() {
         assert_eq!(v.buttons, vec![Button::CopyLink, Button::Open, Button::Done], "the order keyboard focus goes in");
         assert_eq!(v.buttons.iter().map(|b| v.label(*b)).collect::<Vec<_>>(), ["Copy link", "Open in browser", "Done"]);
         let (log, copy) = copier(true);
-        assert_eq!(d.press(Button::Open, &mut |t| copy(&log, t)), Some(ShareAction::Open(LINK.into())), "Open in browser opens the link, as Open did");
+        assert_eq!(d.press(Button::Open, &mut |t| copy(&log, t)), Some(ShareAction::Open(format!("{LINK}#from=dashboard"))), "Open in browser opens the link, marked as opened from Mythicshot");
         assert_eq!(d.press(Button::Done, &mut |t| copy(&log, t)), Some(ShareAction::Closed(None)));
         // Without a link there is nothing to copy or open: only Done, and the sentence as before.
         d.stage = Stage::Online { link: None, copied: false };
@@ -921,7 +923,7 @@ fn clicks_on_open_in_browser_and_done_reach_the_editor() {
     let (open, done) = (button_rect(&out, "Open in browser").center(), button_rect(&out, "Done").center());
     let (log, copier_fn) = copier(true);
     let (asked, _) = click_share(&ctx, &mut d, open, &mut |t| copier_fn(&log, t));
-    assert_eq!(asked, vec![ShareAction::Open(LINK.into())]);
+    assert_eq!(asked, vec![ShareAction::Open(format!("{LINK}#from=dashboard"))]);
     let (asked, _) = click_share(&ctx, &mut d, done, &mut |t| copier_fn(&log, t));
     assert_eq!(asked, vec![ShareAction::Closed(None)]);
     assert!(log.borrow().is_empty(), "neither copies");
