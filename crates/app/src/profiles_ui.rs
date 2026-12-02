@@ -244,9 +244,10 @@ pub struct Entry {
 pub fn entries(book: &Book, refused: bool) -> Vec<Entry> {
     book.list
         .iter()
-        .map(|p| {
+        .zip(profiles::details(book))
+        .map(|(p, detail)| {
             let active = book.active.as_deref() == Some(p.id.as_str());
-            Entry { id: p.id.clone(), name: p.name.clone(), detail: p.detail(), active, waiting: p.state == State::SignInAgain || (active && refused) }
+            Entry { id: p.id.clone(), name: p.name.clone(), detail, active, waiting: p.state == State::SignInAgain || (active && refused) }
         })
         .collect()
 }

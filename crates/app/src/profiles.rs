@@ -48,12 +48,12 @@ pub const CLOUD_SERVER: &str = "https://app.mythicshot.com";
 
 /// Every address of the hosted service: the one place they are listed. New profiles use the
 /// first ([`CLOUD_SERVER`]); profiles made on another one show as Cloud all the same.
-pub const CLOUD_SERVERS: &[&str] = &[CLOUD_SERVER];
+pub const CLOUD_SERVERS: &[&str] = &[CLOUD_SERVER, "https://tours.mythicshot.com"];
 
-/// Whether `server` is the built-in hosted address ([`CLOUD_SERVER`]), as the address rule
-/// writes both.
+/// Whether `server` is one of the hosted service's addresses ([`CLOUD_SERVERS`]), as the
+/// address rule writes them.
 pub fn is_cloud(server: &str) -> bool {
-    same_site(server, CLOUD_SERVER)
+    CLOUD_SERVERS.iter().any(|c| same_site(server, c))
 }
 
 /// The site as the Workspace page's site row shows it: "Mythicshot Cloud" for the hosted
@@ -261,6 +261,22 @@ impl Profile {
         let account = self.account.as_deref().filter(|a| !a.is_empty() && Some(*a) != ws);
         account.into_iter().chain(ws).chain(std::iter::once(site.as_str())).collect::<Vec<_>>().join(" · ")
     }
+}
+
+/// The line under each profile's name in the list, in the book's order: [`Profile::detail`],
+/// and where two of them would read the same (the same account on two hosted addresses), the
+/// one made on another hosted address than new profiles use says which: "Cloud
+/// (tours.mythicshot.com)". Nothing stored is changed or merged.
+pub fn details(book: &Book) -> Vec<String> {
+    let plain: Vec<String> = book.list.iter().map(Profile::detail).collect();
+    book.list
+        .iter()
+        .zip(&plain)
+        .map(|(p, d)| {
+            let twice = plain.iter().filter(|o| *o == d).count() > 1;
+            if twice && is_cloud(&p.server) && !same_site(&p.server, CLOUD_SERVER) { format!("{d} ({})", site_label(&p.server)) } else { d.clone() }
+        })
+        .collect()
 }
 
 /// The profiles, which one is active, and which one the connection of earlier versions became.

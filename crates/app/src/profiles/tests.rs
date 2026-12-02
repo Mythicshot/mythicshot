@@ -1295,7 +1295,9 @@ fn the_same_account_on_both_hosted_addresses_is_two_profiles_told_apart_and_neve
     let (old, new) = (b.get("pa").unwrap(), b.get(&id).unwrap());
     assert_eq!(new.name, "Cowfee Raid Tools · Cloud");
     // Both say Cloud; the list tells them apart by the address the old one was made on.
-    assert_eq!(new.detail(), "alex · Cowfee Raid Tools · Cloud");
-    assert_eq!(old.detail(), "alex · Cowfee Raid Tools · Cloud (tours.mythicshot.com)");
-    assert_ne!(old.detail(), new.detail());
+    assert_eq!((old.detail(), new.detail()), ("alex · Cowfee Raid Tools · Cloud".to_string(), "alex · Cowfee Raid Tools · Cloud".to_string()));
+    assert_eq!(details(&b), ["alex · Cowfee Raid Tools · Cloud (tours.mythicshot.com)", "alex · Cowfee Raid Tools · Cloud"]);
+    // Alone, the old one is plain Cloud.
+    b.list.retain(|p| p.id == "pa");
+    assert_eq!(details(&b), ["alex · Cowfee Raid Tools · Cloud"]);
 }
