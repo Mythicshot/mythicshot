@@ -81,6 +81,8 @@ struct Config {
     migrated: Option<String>,
     /// Why that update could not run at this start (the credential store's sentence).
     migration_problem: Option<String>,
+    /// The profile the previous publish of this run went with ([`note_published`]).
+    last_published: Option<String>,
 }
 
 static CONFIG: Mutex<Config> = Mutex::new(Config {
@@ -95,6 +97,7 @@ static CONFIG: Mutex<Config> = Mutex::new(Config {
     profiles_request: None,
     migrated: None,
     migration_problem: None,
+    last_published: None,
 });
 
 /// The decisions about the profiles that the shared state takes, apart from it, so they are
@@ -415,24 +418,58 @@ pub fn pin_for(server: &str) -> Pin {
     Pin { server: server.to_string(), ..pin() }
 }
 
-/// The profile a job starting now uses, and the address it sends to.
+/// The profile a job starting now uses, and the address it sends to: always the active profile,
+/// the one the Workspace page shows. Nothing else (such as the profile published to last) picks it.
 pub fn pin() -> Pin {
-    let c = config();
-    Pin { profile: c.wired.book.active().map(|p| p.id.clone()), server: c.test_server.clone().unwrap_or_else(|| c.server.clone()) }
+    let book = book();
+    let server = {
+        let c = config();
+        c.test_server.clone().unwrap_or_else(|| c.server.clone())
+    };
+    pin_in(&book, server)
+}
+
+/// The profile the previous publish of this run went with: a publish dialog says so when its
+/// own profile is another one. Only ever said, never used to pick a profile.
+pub fn last_published() -> Option<String> {
+    config().last_published.clone()
+}
+
+/// A publish (an image, a clip or a tour) starts now with the profile `pin` names.
+pub fn note_published(pin: &Pin) {
+    if let Some(id) = &pin.profile {
+        config().last_published = Some(id.clone());
+    }
 }
 
 /// What the tour dialog says under its heading: where the tour goes ([`share_ui::destination_line`]
 /// for the active profile), then the line a switch since the last publish of this session (`last`)
 /// gets ([`profiles::switch_notice`]). Empty without an active profile.
 pub fn destination_lines(book: &Book, last: Option<&str>) -> Vec<String> {
-    let _ = (book, last);
-    Vec::new()
+    let Some(p) = book.active() else { return Vec::new() };
+    let mut lines: Vec<String> = share_ui::destination_line(p.workspace.as_deref(), &p.server, p.account.as_deref()).into_iter().collect();
+    lines.extend(profiles::switch_notice(book, Some(&p.id), last));
+    lines
+}
+
+/// [`destination_lines`] for the app's own profiles, drawn under a tour dialog's heading: where
+/// it goes muted, a switch since the last publish in the app's caution box.
+fn destination_ui(ui: &mut egui::Ui) {
+    for (i, line) in destination_lines(&book(), last_published().as_deref()).iter().enumerate() {
+        ui.add_space(theme::SPACE_1);
+        if i == 0 {
+            ui.add(egui::Label::new(RichText::new(line).color(theme::MUTED)).wrap());
+        } else {
+            theme::caution_box(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(line).color(theme::CAUTION_TEXT)).wrap());
+            });
+        }
+    }
 }
 
 /// The profile a job starting now with the profiles `book` uses, sending to `server`.
 pub fn pin_in(book: &Book, server: String) -> Pin {
-    let _ = book;
-    Pin { profile: None, server }
+    Pin { profile: book.active().map(|p| p.id.clone()), server }
 }
 
 /// The token of the profile `pin` names, for `pin.server` only; see [`profiles::token_for`].
@@ -2134,6 +2171,7 @@ impl Picker {
                     crate::profiles_ui::dropdown(ui, "publish-picker", true);
                 });
             });
+            destination_ui(ui);
             ui.add_space(theme::SPACE_1);
             let hint = |ui: &mut egui::Ui, text: &str| {
                 ui.horizontal(|ui| {
@@ -2564,6 +2602,7 @@ impl Picker {
                     crate::profiles_ui::dropdown(ui, "publish-picker", true);
                 });
             });
+            destination_ui(ui);
             ui.add_space(theme::SPACE_1);
             let into = self.goes();
             let restricted = self.who_shown(&Shown::OnlyNew(None)) == WhoShown::Choice && self.who.chosen() != who::Choice::Anyone;

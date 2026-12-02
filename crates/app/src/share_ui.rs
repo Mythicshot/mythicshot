@@ -119,8 +119,11 @@ pub fn to_line(workspace: Option<&str>, server: &str) -> Option<String> {
 /// billingtest at tours.example.com, signed in as billingtest". Two accounts on one address are
 /// told apart by it.
 pub fn destination_line(workspace: Option<&str>, server: &str, account: Option<&str>) -> Option<String> {
-    let _ = account;
-    to_line(workspace, server)
+    let line = to_line(workspace, server)?;
+    Some(match account.map(share::plain_text).filter(|a| !a.is_empty()) {
+        Some(account) => format!("{line}, signed in as {}", publish_ui::short_title(&account, publish_ui::ROW_TITLE_MAX)),
+        None => line,
+    })
 }
 
 /// "1920 × 1080 · PNG · 1.4 MB".
@@ -504,7 +507,7 @@ impl ShareDialog {
             clock: Box::new(Instant::now),
             copy_failed: false,
             profile: publish_ui::pin().profile,
-            last_publish: None,
+            last_publish: publish_ui::last_published(),
         }
     }
 
@@ -824,7 +827,11 @@ impl ShareDialog {
         match &self.stage {
             Stage::Form => {
                 let name = self.workspace.lock().ok().and_then(|n| n.clone());
-                v.lines.extend(to_line(name.as_deref(), &self.server).map(Line::Muted));
+                // Where it goes, and who it goes as; then a switch since the last publish.
+                let book = publish_ui::book();
+                let account = self.profile.as_deref().and_then(|id| book.get(id)).and_then(|p| p.account.clone());
+                v.lines.extend(destination_line(name.as_deref(), &self.server, account.as_deref()).map(Line::Muted));
+                v.lines.extend(crate::profiles::switch_notice(&book, self.profile.as_deref(), self.last_publish.as_deref()).map(Line::Warning));
                 v.lines.push(Line::Title);
                 // A trial uploads the stamped picture: its size is the one that counts.
                 let details = match &self.stamped_details {
@@ -1234,6 +1241,7 @@ impl Editor {
         let starter: Starter = Box::new(move |server, title, access, stamping| {
             // The job keeps the profile it starts with, whatever is switched to meanwhile.
             let pin = publish_ui::pin_for(&server);
+            publish_ui::note_published(&pin);
             // Held until the job ends: its token is not ended at the site under it.
             let held = publish_ui::hold(&pin);
             ShareJob::spawn(Kind::Image, move |r| {

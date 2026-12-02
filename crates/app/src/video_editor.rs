@@ -2026,6 +2026,7 @@ impl Editor {
             // The job keeps the profile it starts with, whatever is switched to meanwhile.
             let pin = publish_ui::pin_for(&server);
             // Held until the job ends: its token is not ended at the site under it.
+            publish_ui::note_published(&pin);
             let held = publish_ui::hold(&pin);
             crate::share_ui::ShareJob::spawn(share::Kind::Clip, move |r| {
                 let _held = held;
@@ -2098,6 +2099,7 @@ impl Editor {
         let worker = run.clone();
         let tour_title = target.tour_title.clone();
         // Held until the job ends, however it ends: its token is not ended at the site under it.
+        publish_ui::note_published(&pin);
         let held = publish_ui::hold(&pin);
         let job = EncodeJob::spawn(move |progress| {
             let _held = held;
@@ -2134,6 +2136,7 @@ impl Editor {
         let kept_as = tour_title.clone();
         let pending = Pending { profile: pin.profile.clone().unwrap_or_default(), server: server.clone(), chapter_title: title.clone() };
         // Held until the job ends, however it ends: its token is not ended at the site under it.
+        publish_ui::note_published(&pin);
         let held = publish_ui::hold(&pin);
         let job = EncodeJob::spawn(move |progress| {
             let _held = held;

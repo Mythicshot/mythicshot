@@ -223,13 +223,14 @@ pub struct Profile {
 }
 
 impl Profile {
-    /// The line under the name in the dropdown: "robin's workspace · app.mythicshot.com".
+    /// The line under the name in the dropdown: "robin's workspace · app.mythicshot.com", with
+    /// the account first when the site named one other than the workspace ("billing ·
+    /// robin's workspace · app.mythicshot.com"), so two accounts on one address are told apart.
     pub fn detail(&self) -> String {
         let site = site_label(&self.server);
-        match &self.workspace {
-            Some(ws) if !ws.is_empty() => format!("{ws} · {site}"),
-            _ => site,
-        }
+        let ws = self.workspace.as_deref().filter(|w| !w.is_empty());
+        let account = self.account.as_deref().filter(|a| !a.is_empty() && Some(*a) != ws);
+        account.into_iter().chain(ws).chain(std::iter::once(site.as_str())).collect::<Vec<_>>().join(" · ")
     }
 }
 
@@ -438,7 +439,7 @@ pub fn save_new(book: &mut Book, store: &dyn KeyStore, c: Candidate, name: &str)
         return Err(e);
     }
     let name = match clean_name(name) {
-        n if n.is_empty() => c.default_name(),
+        n if n.is_empty() => unused_default_name(book, &c),
         n => n,
     };
     book.list.push(Profile { id: id.clone(), name, server: c.server.clone(), account: c.account.clone(), workspace: Some(c.workspace.clone()), identity: Some(c.identity.clone()), state: State::Ready, named: true });
@@ -449,16 +450,45 @@ pub fn save_new(book: &mut Book, store: &dyn KeyStore, c: Candidate, name: &str)
 /// Give profile `id` the name `name` (cleaned as every name is). An empty name, or no such
 /// profile, changes nothing. True when the name changed.
 pub fn rename(book: &mut Book, id: &str, name: &str) -> bool {
-    let _ = (book, id, name);
-    false
+    let name = clean_name(name);
+    match book.get_mut(id) {
+        Some(p) if !name.is_empty() && p.name != name => {
+            p.name = name;
+            p.named = true;
+            true
+        }
+        _ => false,
+    }
 }
 
 /// The line a publish dialog shows when more than one profile exists and the profile it would
 /// publish with (`selected`) is not the one the previous publish of this session went to
 /// (`last`): a switch is never silent. None otherwise, and when either is unknown.
 pub fn switch_notice(book: &Book, selected: Option<&str>, last: Option<&str>) -> Option<String> {
-    let _ = (book, selected, last);
-    None
+    if book.list.len() < 2 {
+        return None;
+    }
+    let (now, last) = (book.get(selected?)?, book.get(last?)?);
+    (now.id != last.id).then(|| other_than_last(&last.name, &now.name))
+}
+
+/// The default name of sign-in `c`, told apart from every profile's name: with the account
+/// after it when another profile has it already ("Shared · example.com (second)"), and a number
+/// when that is taken too.
+fn unused_default_name(book: &Book, c: &Candidate) -> String {
+    let taken = |n: &str| book.list.iter().any(|p| p.name == n);
+    let plain = c.default_name();
+    if !taken(&plain) {
+        return plain;
+    }
+    let base = format!("{} · {}", publish::share::plain_text(&c.workspace), name_host(&c.server));
+    if let Some(account) = c.account.as_deref().filter(|a| !a.is_empty()) {
+        let with = clean_name(&format!("{base} ({account})"));
+        if !taken(&with) {
+            return with;
+        }
+    }
+    (2..).map(|n| clean_name(&format!("{base} ({n})"))).find(|n| !taken(n)).unwrap_or(plain)
 }
 
 /// What a new sign-in for an existing profile came to.
