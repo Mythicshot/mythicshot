@@ -839,7 +839,7 @@ impl Store {
     /// Note in the project file of `key` the revision of the tour's draft that the upload it was
     /// just saved for made (None: the site did not say, and any earlier one no longer holds).
     /// Only the project file is rewritten, in one rename; its time of saving stays.
-    pub fn note_draft_version(&self, key: &ProjectKey, version: Option<u64>) -> Result<(), String> {
+    pub fn note_draft_version(&self, key: &ProjectKey, version: Option<u64>) -> Result<usize, String> {
         let _changing = changing();
         let dir = self.project_dir(key).ok_or("this tour's id cannot be used as a folder name.")?;
         if !is_project(&dir) || is_removing(&dir) {
@@ -847,7 +847,7 @@ impl Store {
         }
         let mut file = read_project(&dir).map_err(|_| "the project file could not be read.".to_string())?;
         if file.draft_version == version {
-            return Ok(());
+            return Ok(1);
         }
         file.draft_version = version;
         let text = project_text(&file)?;
@@ -857,7 +857,7 @@ impl Store {
             let _ = std::fs::remove_file(&tmp);
             reason("the project file could not be written", &e)
         })?;
-        Ok(())
+        Ok(1)
     }
 
     /// Finish what a swap that was cut off left, and clear away a video nobody names: run at
@@ -4955,6 +4955,32 @@ mod tests {
         // A save over it keeps the file whole; an upload whose site says nothing clears it.
         w.store.note_draft_version(&key_1(), None).unwrap();
         assert_eq!(w.store.draft_version(&key_1()), None);
-        assert!(w.store.note_draft_version(&key(SITE_A, TOUR_2, CH_2), Some(1)).is_err(), "no project, nothing written");
+        assert_eq!(w.store.note_draft_version(&key(SITE_A, TOUR_2, CH_2), Some(1)), Ok(0), "no project of that tour, nothing written");
+    }
+
+    #[test]
+    fn the_revision_is_the_tours_and_every_saved_chapter_of_it_takes_it() {
+        struct Site(u64);
+        impl crate::publish::revision::Revisions for Site {
+            fn current(&self, _: &str) -> Result<Option<u64>, String> {
+                Ok(Some(self.0))
+            }
+        }
+        let w = World::new();
+        let (ch1, ch2, other) = (key(SITE_A, TOUR_1, CH_1), key(SITE_A, TOUR_1, CH_2), key(SITE_B, TOUR_1, CH_1));
+        w.save(&ch1);
+        w.save(&other);
+        w.store.note_draft_version(&ch1, Some(3)).unwrap();
+        w.store.note_draft_version(&other, Some(9)).unwrap();
+        // Chapter 2 is uploaded (revision 4); its own project is not kept, chapter 1's is noted.
+        assert_eq!(w.store.note_draft_version(&ch2, Some(4)), Ok(1));
+        assert_eq!(w.store.draft_version(&ch1), Some(4));
+        assert_eq!(w.store.draft_version(&other), Some(9), "another site's tour is another tour");
+        // "Update tour" on chapter 1 then asks nothing.
+        assert_eq!(crate::publish::revision::check(w.store.draft_version(&ch1), &Site(4), TOUR_1), crate::publish::revision::Check::Go);
+        // Kept too, it takes it as well.
+        w.save(&ch2);
+        assert_eq!(w.store.note_draft_version(&ch2, Some(5)), Ok(2));
+        assert_eq!((w.store.draft_version(&ch1), w.store.draft_version(&ch2)), (Some(5), Some(5)));
     }
 }

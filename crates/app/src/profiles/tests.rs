@@ -1301,3 +1301,40 @@ fn the_same_account_on_both_hosted_addresses_is_two_profiles_told_apart_and_neve
     b.list.retain(|p| p.id == "pa");
     assert_eq!(details(&b), ["alex · Cowfee Raid Tools · Cloud"]);
 }
+
+// ---- 14. Review fixes ----
+
+#[test]
+fn a_switch_made_while_a_change_ran_is_kept() {
+    let before = book(vec![profile("pa", "A", SITE, None, None), profile("pb", "B", SITE, None, None)], "pa");
+    // The user switched to B while a new profile was being saved on a copy.
+    let mut current = before.clone();
+    current.switch("pb");
+    let store = FakeKeys::default();
+    let mut new = before.clone();
+    let id = save_new(&mut new, &store, Candidate::for_test(SITE, None, "C", TOKEN_A), "").unwrap();
+    let merged = merge(&before, &current, &new);
+    assert!(merged.get(&id).is_some(), "the new profile is kept");
+    assert_eq!(merged.active.as_deref(), Some("pb"), "the switch made meanwhile wins");
+    // Without a switch meanwhile, the change's own active profile stands.
+    assert_eq!(merge(&before, &before, &new).active.as_deref(), Some(id.as_str()));
+}
+
+#[test]
+fn a_long_workspace_name_is_shortened_and_the_site_stays_whole() {
+    let long = "W".repeat(80);
+    let cloud = default_name(&long, CLOUD_SERVER);
+    assert!(cloud.ends_with(" · Cloud") && cloud.chars().count() <= NAME_MAX, "{cloud}");
+    assert!(cloud.starts_with("WWWW"));
+    let own = default_name(&long, "https://tours.example.com");
+    assert!(own.ends_with(" · tours.example.com") && own.chars().count() <= NAME_MAX, "{own}");
+    // Told apart by the account: the account and the site both stay whole.
+    let store = FakeKeys::default();
+    let mut b = Book::default();
+    save_new(&mut b, &store, Candidate::with_ids(SITE, &long, WS_ID, "acc-1", TOKEN_A), "").unwrap();
+    let id = save_new(&mut b, &store, Candidate { account: Some("second".into()), ..Candidate::with_ids(SITE, &long, WS_ID, "acc-2", TOKEN_B) }, "").unwrap();
+    let name = b.get(&id).unwrap().name.clone();
+    assert!(name.ends_with(" · tours.example.com (second)") && name.chars().count() <= NAME_MAX, "{name}");
+    // A short name is as before.
+    assert_eq!(default_name("Acme", CLOUD_SERVER), "Acme · Cloud");
+}

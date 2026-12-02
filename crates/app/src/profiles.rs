@@ -131,6 +131,13 @@ pub fn saved_active(name: &str) -> String {
     format!("Saved as \"{name}\" and made the active profile. Everything you publish now goes to this account.")
 }
 
+/// Proposed wording: instead of [`saved_active`] when "Sign in again" for `original` came back
+/// as another account: it was saved as a profile of its own and not made active.
+pub fn saved_other_account(name: &str, original: &str) -> String {
+    let _ = original;
+    saved_active(name)
+}
+
 /// Proposed wording: under the name field of a profile that was just saved.
 pub const SAVED_HINT: &str = "You can change the name now or later. Cancel removes this profile again and disconnects this computer from the account.";
 

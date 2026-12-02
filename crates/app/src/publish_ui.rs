@@ -442,6 +442,22 @@ pub fn note_published(pin: &Pin) {
     }
 }
 
+/// Proposed wording: the status line while "Update tour" asks the site whether the tour was
+/// changed there.
+pub const CHECKING_TOUR: &str = "Checking the tour…";
+/// Proposed wording: the dialog's refusal when the profile changed while the tour was checked.
+pub const PROFILE_CHANGED_WHILE_CHECKING: &str = "The profile changed while the tour was being checked, so nothing was updated. Check the profile and update again.";
+/// Proposed wording: the same when another publish started meanwhile.
+pub const JOB_STARTED_WHILE_CHECKING: &str = "Another upload started while the tour was being checked, so nothing was updated. Update again once it has finished.";
+
+/// Why an "Update tour" held back for the check may not start now: the profile it was started
+/// with (`started`) is no longer the active one (`now`) or is gone from `book`, or another job
+/// runs. None when it may.
+pub fn pending_update_problem(started: &Pin, now: &Pin, book: &Book, job_running: bool) -> Option<&'static str> {
+    let _ = (started, now, book, job_running);
+    None
+}
+
 /// What the tour dialog says under its heading: where the tour goes ([`share_ui::destination_line`]
 /// for the active profile), then the line a switch since the last publish of this session (`last`)
 /// gets ([`profiles::switch_notice`]). Empty without an active profile.
@@ -4776,5 +4792,21 @@ pub(crate) mod tests {
         assert!(destination_lines(&Book::default(), Some("pa")).is_empty());
         // A publish started now goes with the active profile.
         assert_eq!(pin_in(&book, "https://tours.example.com".into()).profile.as_deref(), Some("pb"));
+    }
+
+    #[test]
+    fn an_update_held_for_the_check_starts_only_with_the_profile_it_was_started_with() {
+        use crate::profiles::{Profile, State};
+        let p = |id: &str| Profile { id: id.into(), name: id.into(), server: "https://tours.example.com".into(), account: None, workspace: None, identity: None, state: State::Ready, named: true };
+        let book = Book { list: vec![p("pa"), p("pb")], active: Some("pa".into()), legacy: None };
+        let pin = |id: &str| Pin { profile: Some(id.into()), server: "https://tours.example.com".into() };
+        assert_eq!(pending_update_problem(&pin("pa"), &pin("pa"), &book, false), None);
+        assert_eq!(pending_update_problem(&pin("pa"), &pin("pb"), &book, false), Some(PROFILE_CHANGED_WHILE_CHECKING), "switched meanwhile");
+        let gone = Book { list: vec![p("pb")], active: Some("pb".into()), legacy: None };
+        assert_eq!(pending_update_problem(&pin("pa"), &pin("pa"), &gone, false), Some(PROFILE_CHANGED_WHILE_CHECKING), "removed meanwhile");
+        let moved = Pin { server: "https://other.example.com".into(), ..pin("pa") };
+        assert_eq!(pending_update_problem(&pin("pa"), &moved, &book, false), Some(PROFILE_CHANGED_WHILE_CHECKING));
+        assert_eq!(pending_update_problem(&pin("pa"), &pin("pa"), &book, true), Some(JOB_STARTED_WHILE_CHECKING));
+        assert_eq!(CHECKING_TOUR, "Checking the tour…");
     }
 }

@@ -1723,3 +1723,89 @@ fn cancel_leaves_a_created_profile_whose_token_changed_meanwhile() {
     assert!(shelf.keys().contains(&(publish::profile_key(&id), TOKEN_A.to_string())));
     assert!(ends_after(&s, &f).is_empty(), "{:?}", ends(&s));
 }
+
+// ---- 15. Review fixes ----
+
+#[test]
+fn sign_in_again_on_a_hosted_profile_signs_in_at_its_own_address_and_renews_it_in_place() {
+    let shelf = TestShelf::with(Book::default(), FakeKeys::default());
+    // The other hosted address: Cloud, but its own address, never the one new profiles use.
+    let g = flow(&shelf, Purpose::Renew("pt".into()), "https://tours.mythicshot.com");
+    assert_eq!(g.place, Place::Cloud);
+    assert_eq!(g.sign_in_server().as_deref(), Ok("https://tours.mythicshot.com"));
+    // On stand-ins: the profile's own site, whatever the built-in address is.
+    let own = working_site();
+    let cloud = working_site();
+    let pc = profile("pc", "customer1 test", &own.base, Some(ACCOUNT), Some("customer1"), State::SignInAgain);
+    let shelf = TestShelf::with(Book { legacy: None, list: vec![pc], active: Some("pc".into()) }, FakeKeys::with(&[("profile-pc", TOKEN_B)]));
+    let mut f = flow(&shelf, Purpose::Renew("pc".into()), &own.base);
+    f.place = Place::Cloud;
+    f.cloud = cloud.base.clone();
+    sign_in(&mut f);
+    settle(&mut f);
+    assert!(matches!(f.step(), Step::Renew { .. }));
+    f.save();
+    settle(&mut f);
+    assert!(f.is_finished());
+    assert_eq!(shelf.book().list.len(), 1, "renewed in place");
+    assert_eq!(shelf.keys(), vec![("profile-pc".to_string(), NEW_TOKEN.to_string())]);
+    assert!(cloud.requests().is_empty(), "nothing went to the built-in address");
+}
+
+#[test]
+fn cancel_keeps_a_switch_made_after_the_save() {
+    let s = abandoning_site("acc-new", 204);
+    let pa = profile("pa", "A", &s.base, None, Some("A"), State::Ready);
+    let pb = profile("pb", "B", &s.base, None, Some("B"), State::Ready);
+    let shelf = TestShelf::with(Book { legacy: None, list: vec![pa, pb], active: Some("pa".into()) }, FakeKeys::with(&[("profile-pa", TOKEN_A), ("profile-pb", TOKEN_B)]));
+    let mut f = flow(&shelf, Purpose::New, &s.base);
+    sign_in(&mut f);
+    settle(&mut f);
+    assert!(matches!(f.step(), Step::Saved { .. }));
+    // A deliberate switch to B before Cancel.
+    shelf.switch("pb");
+    f.cancel();
+    settle(&mut f);
+    let book = shelf.book();
+    assert_eq!((book.list.len(), book.active.as_deref()), (2, Some("pb")), "the switch is kept");
+}
+
+#[test]
+fn sign_in_again_that_comes_back_as_another_account_is_saved_but_not_made_active() {
+    let s = abandoning_site("acc-other", 204);
+    let shelf = shelf_with_pc(&s, State::SignInAgain);
+    let pc = shelf.book().get("pc").cloned();
+    let mut f = flow(&shelf, Purpose::Renew("pc".into()), &s.base);
+    sign_in(&mut f);
+    settle(&mut f);
+    let Step::Saved { id, name } = f.step() else { panic!("not saved") };
+    let (id, name) = (id.clone(), name.clone());
+    let book = shelf.book();
+    assert!(book.get(&id).is_some());
+    assert_eq!(book.active.as_deref(), Some("pc"), "the original stays the active profile");
+    assert_eq!(book.get("pc").cloned(), pc, "and as it was");
+    assert!(shelf.keys().contains(&("profile-pc".to_string(), TOKEN_B.to_string())));
+    let texts = form_texts(&mut f).join(" ");
+    assert!(texts.contains(&profiles::saved_other_account(&name, "customer1 test")), "{texts}");
+    assert_ne!(profiles::saved_other_account(&name, "customer1 test"), profiles::saved_active(&name));
+}
+
+#[test]
+fn a_save_that_fails_after_the_sign_in_ends_that_connection_at_the_site() {
+    let s = abandoning_site("acc-new", 204);
+    let shelf = TestShelf::with(Book::default(), FakeKeys { garble: true, ..FakeKeys::default() });
+    let mut f = flow(&shelf, Purpose::New, &s.base);
+    sign_in(&mut f);
+    settle(&mut f);
+    assert!(f.error.is_some() && matches!(f.step(), Step::Address));
+    assert_eq!(ended_once(&s, &f), vec![bearer(NEW_TOKEN)], "nothing is left listed under Connections");
+    assert!(shelf.book().list.is_empty() && shelf.keys().is_empty());
+    // A pasted token (the site's setup token) is never ended.
+    let s = abandoning_site("acc-new", 204);
+    let shelf = TestShelf::with(Book::default(), FakeKeys { garble: true, ..FakeKeys::default() });
+    let mut g = flow(&shelf, Purpose::New, &s.base);
+    check_paste(&mut g, TOKEN_A);
+    settle(&mut g);
+    assert!(g.error.is_some());
+    assert!(ends_after(&s, &g).is_empty());
+}
