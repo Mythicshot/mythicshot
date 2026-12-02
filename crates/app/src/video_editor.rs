@@ -512,8 +512,35 @@ pub(crate) struct PublishState {
 /// `limit`: for a save that makes a new project, what to measure the saved recordings against
 /// afterwards, so the answer says when this save took them past it. `None` for an update, which
 /// saves over a project that was there already and never says so.
+///
+/// Then, whether the project was kept or not, the revision of the tour this commit made is noted
+/// in every saved chapter of the tour ([`note_revision`]).
 #[allow(clippy::too_many_arguments)]
 fn keep_recording(keeping: &Keeping, save: &SaveFn<'_>, limit: Option<&Limit<'_>>, keep_going: &dyn Fn() -> bool, server: &str, up: &Published, state: &PublishState, title: &str, tour_title: &str) -> Kept {
+    let kept = keep_project(keeping, save, limit, keep_going, server, up, state, title, tour_title);
+    note_revision(keeping, server, up);
+    kept
+}
+
+/// After every commit that answered: the revision of the tour's draft it made, noted in every
+/// saved chapter of that tour on that site (in the store the upload keeps its recording in, else
+/// this user's own), so the next "Update tour" of any of them compares with the right one. A note
+/// that cannot be written only means that update asks nothing.
+fn note_revision(keeping: &Keeping, server: &str, up: &Published) {
+    let store = match keeping {
+        Keeping::In(store) => Some(store.clone()),
+        Keeping::Off | Keeping::NoFolder => Store::default_root().map(Store::at),
+    };
+    let (Some(store), Ok(server)) = (store, crate::publish::check_server(server)) else { return };
+    let key = ProjectKey { server, tour_id: up.tour_id.clone(), chapter_id: up.chapter_id.clone() };
+    let noted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.note_draft_version(&key, up.draft_version)));
+    if let Ok(Err(e)) = noted {
+        eprintln!("Publish tour: could not note the revision of the tour: {e}");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn keep_project(keeping: &Keeping, save: &SaveFn<'_>, limit: Option<&Limit<'_>>, keep_going: &dyn Fn() -> bool, server: &str, up: &Published, state: &PublishState, title: &str, tour_title: &str) -> Kept {
     let store = match keeping {
         Keeping::Off => return Kept::Off,
         Keeping::NoFolder => return Kept::Failed(publish_ui::NO_FOLDER_FOR_RECORDINGS.to_string()),
@@ -524,13 +551,7 @@ fn keep_recording(keeping: &Keeping, save: &SaveFn<'_>, limit: Option<&Limit<'_>
         let server = crate::publish::check_server(server).map_err(|_| publish_ui::KEEPING_BROKE_OFF.to_string())?;
         let key = ProjectKey { server, tour_id: up.tour_id.clone(), chapter_id: up.chapter_id.clone() };
         let snap = Snapshot { profile: &state.profile, rec: &state.rec, title, tour_title, steps: u32::try_from(up.steps).unwrap_or(u32::MAX), edit: &state.edit, events: &state.events, items: &state.items };
-        let saved = save(store, &key, &snap, keep_going)?;
-        // The revision this upload made, for the next "Update tour" to compare with the site's.
-        // A note that cannot be written only means that update asks nothing.
-        if let Err(e) = store.note_draft_version(&key, up.draft_version) {
-            eprintln!("Publish tour: could not note the revision of the tour: {e}");
-        }
-        Ok(saved)
+        save(store, &key, &snap, keep_going)
     }));
     match saved {
         Ok(Ok(saved)) => {
@@ -980,6 +1001,9 @@ pub(crate) struct Remembered {
 
 /// What an "Update tour" was started with, while the site is asked whether the tour changed.
 struct PendingUpdate {
+    /// The profile and the profiles the update was started with: it starts with them, or not at all.
+    pin: profiles::Pin,
+    book: profiles::Book,
     title: String,
     target: EditTarget,
     before: Before,
@@ -1626,6 +1650,7 @@ impl Editor {
         let Some(v) = self.video.as_mut() else { return };
         // The "Publish tour" dialog. "Publish" or "Upload draft" either starts the upload or
         // keeps the dialog open with the reason it cannot.
+        let mut checking = false;
         match v.picker.as_mut().and_then(|p| p.show(ctx)) {
             None => {}
             Some(PickerOutcome::Cancel) => v.picker = None,
@@ -1656,8 +1681,10 @@ impl Editor {
                         // Nothing is sent before the site said whether the tour was changed there.
                         let key = replaceable(v).map(|r| r.key);
                         let pin = publish_ui::pin();
-                        let tour_id = target.tour_id.clone();
-                        v.update_guard = Some(crate::publish::revision::Guard::begin(PendingUpdate { title, target, before, stamp }, move || {
+                        let pending = PendingUpdate { pin: pin.clone(), book: publish_ui::book(), title, target, before, stamp };
+                        let tour_id = pending.target.tour_id.clone();
+                        checking = true;
+                        v.update_guard = Some(crate::publish::revision::Guard::begin(pending, move || {
                             let remembered = key.as_ref().and_then(|k| Store::default_root().map(Store::at).and_then(|s| s.draft_version(k)));
                             if remembered.is_none() {
                                 return crate::publish::revision::Check::Go;
@@ -1675,6 +1702,9 @@ impl Editor {
                 }
             }
         }
+        if checking {
+            self.notify(publish_ui::CHECKING_TOUR);
+        }
         // An update waiting for the site, or for the question about changes made there.
         let Some(v) = self.video.as_mut() else { return };
         if let Some(guard) = v.update_guard.as_mut() {
@@ -1691,7 +1721,18 @@ impl Editor {
                 v.update_guard = None;
             }
             if let Some(p) = go {
-                self.start_update(p.title, p.target, p.before, p.stamp);
+                // Only with the profile it was started with, and while nothing else runs; else
+                // the dialog comes back and says why. Nothing is dropped silently.
+                match publish_ui::pending_update_problem(&p.pin, &publish_ui::pin(), &publish_ui::book(), v.job.is_some()) {
+                    Some(why) => {
+                        v.picker = v.picker_left.take();
+                        if let Some(picker) = v.picker.as_mut() {
+                            picker.refuse(why.to_string());
+                        }
+                        self.notify(why);
+                    }
+                    None => self.start_update_with(p.title, p.target, p.before, p.stamp, p.pin, &p.book, Arc::new(publish_ui::token_for_pin)),
+                }
             }
         }
         // The screen after a publish: "Done" closes it, "Try again" publishes the uploaded draft.

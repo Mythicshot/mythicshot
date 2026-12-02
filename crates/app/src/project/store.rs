@@ -507,8 +507,6 @@ impl Store {
     }
 
     /// The projects of one tour on one site: one per saved chapter. `server` is matched exactly.
-    // Only the tests ask for one tour: the Tours page reads a whole site at once with `for_site`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn for_tour(&self, server: &str, tour_id: &str) -> Vec<ProjectInfo> {
         if !is_folder_id(tour_id) {
             return Vec::new();
@@ -840,24 +838,41 @@ impl Store {
     /// just saved for made (None: the site did not say, and any earlier one no longer holds).
     /// Only the project file is rewritten, in one rename; its time of saving stays.
     pub fn note_draft_version(&self, key: &ProjectKey, version: Option<u64>) -> Result<usize, String> {
+        // The revision is the tour's: every saved chapter of the tour on this site takes it.
+        let chapters = self.for_tour(&key.server, &key.tour_id);
         let _changing = changing();
-        let dir = self.project_dir(key).ok_or("this tour's id cannot be used as a folder name.")?;
-        if !is_project(&dir) || is_removing(&dir) {
-            return Err("this tour's saved recording is not there.".into());
+        let mut noted = 0;
+        let mut failed = None;
+        for info in chapters {
+            let dir = info.dir;
+            if !is_project(&dir) || is_removing(&dir) {
+                continue;
+            }
+            let Ok(mut file) = read_project(&dir) else { continue };
+            if file.server != key.server || file.tour_id != key.tour_id {
+                continue;
+            }
+            noted += 1;
+            if file.draft_version == version {
+                continue;
+            }
+            file.draft_version = version;
+            let written = project_text(&file).and_then(|text| {
+                let path = dir.join(PROJECT_FILE);
+                let tmp = temp_beside(&path);
+                write_whole(&tmp, text.as_bytes()).and_then(|()| patient_rename(&tmp, &path)).map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp);
+                    reason("the project file could not be written", &e)
+                })
+            });
+            if let Err(e) = written {
+                failed = Some(e);
+            }
         }
-        let mut file = read_project(&dir).map_err(|_| "the project file could not be read.".to_string())?;
-        if file.draft_version == version {
-            return Ok(1);
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(noted),
         }
-        file.draft_version = version;
-        let text = project_text(&file)?;
-        let path = dir.join(PROJECT_FILE);
-        let tmp = temp_beside(&path);
-        write_whole(&tmp, text.as_bytes()).and_then(|()| patient_rename(&tmp, &path)).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            reason("the project file could not be written", &e)
-        })?;
-        Ok(1)
     }
 
     /// Finish what a swap that was cut off left, and clear away a video nobody names: run at

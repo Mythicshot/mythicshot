@@ -454,8 +454,11 @@ pub const JOB_STARTED_WHILE_CHECKING: &str = "Another upload started while the t
 /// with (`started`) is no longer the active one (`now`) or is gone from `book`, or another job
 /// runs. None when it may.
 pub fn pending_update_problem(started: &Pin, now: &Pin, book: &Book, job_running: bool) -> Option<&'static str> {
-    let _ = (started, now, book, job_running);
-    None
+    let same = started.profile == now.profile && started.server == now.server && started.profile.as_deref().is_none_or(|id| book.get(id).is_some());
+    if !same {
+        return Some(PROFILE_CHANGED_WHILE_CHECKING);
+    }
+    job_running.then_some(JOB_STARTED_WHILE_CHECKING)
 }
 
 /// What the tour dialog says under its heading: where the tour goes ([`share_ui::destination_line`]

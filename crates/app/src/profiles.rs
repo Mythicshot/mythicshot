@@ -134,8 +134,7 @@ pub fn saved_active(name: &str) -> String {
 /// Proposed wording: instead of [`saved_active`] when "Sign in again" for `original` came back
 /// as another account: it was saved as a profile of its own and not made active.
 pub fn saved_other_account(name: &str, original: &str) -> String {
-    let _ = original;
-    saved_active(name)
+    format!("This sign-in was another account, so it was saved as its own profile \"{name}\". \"{original}\" stays as it was and stays active; switch profiles to publish with the new one.")
 }
 
 /// Proposed wording: under the name field of a profile that was just saved.
@@ -374,7 +373,17 @@ pub fn name_site(server: &str) -> String {
 
 /// The name a new profile is offered: "customer1 · Cloud", "Acme · tours.acme.com".
 pub fn default_name(workspace: &str, server: &str) -> String {
-    clean_name(&format!("{} · {}", publish::share::plain_text(workspace), name_site(server)))
+    name_of(workspace, &name_site(server), "")
+}
+
+/// "<workspace> · <site><after>", at most [`NAME_MAX`] characters: when it must be shorter, the
+/// workspace is shortened and the site and `after` stay whole.
+fn name_of(workspace: &str, site: &str, after: &str) -> String {
+    let ws = publish::share::plain_text(workspace);
+    let tail = format!(" · {site}{after}");
+    let room = NAME_MAX.saturating_sub(tail.chars().count());
+    let ws: String = if ws.chars().count() > room { ws.chars().take(room.saturating_sub(1)).collect::<String>().trim_end().to_string() + "…" } else { ws };
+    clean_name(&format!("{ws}{tail}"))
 }
 
 /// A name as it is saved: plain text, trimmed, at most [`NAME_MAX`] characters.
@@ -492,14 +501,20 @@ fn new_id(book: &Book) -> String {
 /// under `name` (the default name when empty) and make it the active one. When the store cannot
 /// take or confirm the token, the entry is removed again and no profile is added.
 pub fn save_new(book: &mut Book, store: &dyn KeyStore, c: Candidate, name: &str) -> Result<String, String> {
+    save_new_or_back(book, store, c, name).map_err(|(e, _)| e)
+}
+
+/// [`save_new`], handing the sign-in back when it could not be saved, so that its connection
+/// can be ended at its site.
+pub fn save_new_or_back(book: &mut Book, store: &dyn KeyStore, c: Candidate, name: &str) -> Result<String, (String, Candidate)> {
     if let Some(p) = find_same(book, &c) {
-        return Err(exists(&p.name));
+        return Err((exists(&p.name), c));
     }
     let id = new_id(book);
     let key = profile_key(&id);
     if let Err(e) = write_confirmed(store, &key, c.token.expose()) {
         let _ = store.delete(&key);
-        return Err(e);
+        return Err((e, c));
     }
     let name = match clean_name(name) {
         n if n.is_empty() => unused_default_name(book, &c),
@@ -544,14 +559,14 @@ fn unused_default_name(book: &Book, c: &Candidate) -> String {
     if !taken(&plain) {
         return plain;
     }
-    let base = format!("{} · {}", publish::share::plain_text(&c.workspace), name_site(&c.server));
-    if let Some(account) = c.account.as_deref().filter(|a| !a.is_empty()) {
-        let with = clean_name(&format!("{base} ({account})"));
+    let site = name_site(&c.server);
+    if let Some(account) = c.account.as_deref().map(publish::share::plain_text).filter(|a| !a.is_empty()) {
+        let with = name_of(&c.workspace, &site, &format!(" ({account})"));
         if !taken(&with) {
             return with;
         }
     }
-    (2..).map(|n| clean_name(&format!("{base} ({n})"))).find(|n| !taken(n)).unwrap_or(plain)
+    (2..).map(|n| name_of(&c.workspace, &site, &format!(" ({n})"))).find(|n| !taken(n)).unwrap_or(plain)
 }
 
 /// What a new sign-in for an existing profile came to.
@@ -961,7 +976,9 @@ pub fn merge(before: &Book, current: &Book, new: &Book) -> Book {
             keep!(name, server, account, workspace, identity, state, named);
         }
     }
-    if new.active == before.active && current.active != before.active && current.active.as_deref().is_some_and(|id| out.get(id).is_some()) {
+    // A switch made while the change ran wins over the change's own choice (a new profile made
+    // active, say): the person chose it last.
+    if current.active != before.active && current.active.as_deref().is_some_and(|id| out.get(id).is_some()) {
         out.active = current.active.clone();
     }
     if new.legacy == before.legacy {

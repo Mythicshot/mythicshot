@@ -569,6 +569,9 @@ pub struct AddFlow {
     connected: Option<(Option<String>, String)>,
     /// The profile that was active before the sign-in was saved: active again after a Cancel.
     previous: Option<String>,
+    /// "Sign in again" for the profile of this name came back as another account: saved as its
+    /// own profile, and not made active.
+    other_of: Option<String>,
     /// The name the sign-in was saved under.
     saved_name: String,
     /// The token fingerprint of the sign-in being saved, until the save answers.
@@ -589,7 +592,7 @@ impl Drop for AddFlow {
 
 impl AddFlow {
     pub fn new(purpose: Purpose, address: String, shelf: Arc<dyn Shelf>, open: Opener, clock: Arc<dyn Clock + Send + Sync>) -> AddFlow {
-        AddFlow { purpose, place: Place::of(&address), cloud: profiles::CLOUD_SERVER.to_string(), address, step: Step::Address, sign_in: None, slot: Arc::default(), working: false, done: Arc::default(), error: None, pasting: false, paste: String::new(), pasted: Arc::default(), checking_paste: false, endings: Endings::default(), signed_in: false, connected: None, previous: None, saved_name: String::new(), saving: None, created: None, shelf, open, clock }
+        AddFlow { purpose, place: Place::of(&address), cloud: profiles::CLOUD_SERVER.to_string(), address, step: Step::Address, sign_in: None, slot: Arc::default(), working: false, done: Arc::default(), error: None, pasting: false, paste: String::new(), pasted: Arc::default(), checking_paste: false, endings: Endings::default(), signed_in: false, connected: None, previous: None, other_of: None, saved_name: String::new(), saving: None, created: None, shelf, open, clock }
     }
 
     /// The form for the app's own profiles, the real browser and the real clock.
@@ -624,9 +627,10 @@ impl AddFlow {
     /// Where Sign in goes: the built-in hosted address for Mythicshot Cloud, the typed address
     /// (after the address rule) for your own server. Nothing is ever sent to the other one.
     fn sign_in_server(&self) -> Result<String, String> {
-        match self.place {
-            Place::Cloud => publish::check_server(&self.cloud),
-            Place::Own => publish::check_server(&self.address),
+        match (&self.purpose, self.place) {
+            // "Sign in again" always goes to the profile's own address, whichever it is.
+            (Purpose::Renew(_), _) | (Purpose::New, Place::Own) => publish::check_server(&self.address),
+            (Purpose::New, Place::Cloud) => publish::check_server(&self.cloud),
         }
     }
 
@@ -670,8 +674,10 @@ impl AddFlow {
         match self.purpose.clone() {
             // The profile's account: confirmed by "Save profile" before anything is stored.
             Purpose::Renew(id) if profiles::would_renew(&self.shelf.book(), &id, &candidate) => self.step = Step::Renew { candidate, id },
-            // Another account: offered as a profile of its own; the old one stays as it was.
-            Purpose::Renew(_) => {
+            // Another account: saved as a profile of its own, not made active; the old one stays
+            // as it was.
+            Purpose::Renew(id) => {
+                self.other_of = Some(self.shelf.book().get(&id).map(|p| p.name.clone()).unwrap_or_default());
                 self.purpose = Purpose::New;
                 self.offer(candidate);
             }
@@ -697,13 +703,28 @@ impl AddFlow {
         self.connected = Some((candidate.account.clone(), candidate.workspace.clone()));
         self.step = Step::Saving;
         self.working = true;
+        // Another account from "Sign in again" is not made active.
+        let (activate, signed_in) = (self.other_of.is_none(), self.signed_in);
         spawn_change(
             &self.shelf,
             &self.done,
             &self.endings,
-            Box::new(move |book, store| match profiles::save_new(book, store, candidate, "") {
-                Ok(id) => Done::Saved(id),
-                Err(e) => Done::Failed(e),
+            Box::new(move |book, store| {
+                let before = book.active.clone();
+                match profiles::save_new_or_back(book, store, candidate, "") {
+                    Ok(id) => {
+                        if !activate {
+                            book.active = before;
+                        }
+                        Done::Saved(id)
+                    }
+                    // The site gave this computer a connection that is not kept: ended there (a
+                    // pasted setup token never is), with the usual check that nothing here holds it.
+                    Err((e, c)) => match c.into_ending() {
+                        Some(ending) if signed_in => Done::ThenEnd { then: Box::new(Done::Failed(e)), ending, after: AfterEnd::Abandoned },
+                        _ => Done::Failed(e),
+                    },
+                }
             }),
         );
     }
@@ -857,6 +878,7 @@ impl AddFlow {
                 &self.done,
                 &self.endings,
                 Box::new(move |book, store| {
+                    let was_active = book.active.as_deref() == Some(id.as_str());
                     let holds = match publish::load_token_at(store, &publish::profile_key(&id)) {
                         Ok(Some(mut token)) => {
                             let same = publish::token_fingerprint(&token) == fingerprint;
@@ -870,7 +892,9 @@ impl AddFlow {
                     }
                     match profiles::remove(book, store, &id) {
                     Ok(ending) => {
-                        if let Some(previous) = previous.as_deref() {
+                        // Back to the profile active before, only while this one still was the
+                        // active one: a switch made meanwhile is kept.
+                        if let (true, Some(previous)) = (was_active, previous.as_deref()) {
                             book.switch(previous);
                         }
                         match ending {
@@ -943,8 +967,11 @@ impl AddFlow {
                 self.shelf.switch(&id);
                 self.step = Step::Finished;
             }
-            // Another account than the profile's: offered as a profile of its own.
+            // Another account than the profile's: saved as a profile of its own, not active.
             Done::Other(candidate) => {
+                if let Purpose::Renew(id) = &self.purpose {
+                    self.other_of = Some(self.shelf.book().get(id).map(|p| p.name.clone()).unwrap_or_default());
+                }
                 self.purpose = Purpose::New;
                 self.offer(candidate);
             }
@@ -1086,7 +1113,11 @@ impl AddFlow {
                     theme::block_gap(ui);
                 }
                 let saved = self.shelf.book().get(id).map(|p| p.name.clone()).unwrap_or_else(|| name.clone());
-                note(ui, Tone::Ok, &profiles::saved_active(&saved));
+                let line = match &self.other_of {
+                    Some(original) => profiles::saved_other_account(&saved, original),
+                    None => profiles::saved_active(&saved),
+                };
+                note(ui, Tone::Ok, &line);
                 theme::block_gap(ui);
                 theme::card(ui, |rows| {
                     rows.row(profiles::PROFILE_NAME, |ui| drop(ui.add(egui::TextEdit::singleline(name).char_limit(profiles::NAME_MAX).desired_width(f32::INFINITY))), |_| {});

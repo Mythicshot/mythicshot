@@ -1054,15 +1054,10 @@ fn no_other_path_ends_a_token() {
     sign_in(&mut f);
     settle(&mut f);
     assert!(matches!(f.step(), Step::Saved { .. }), "saved as a new profile");
-    // ...and its save fails: the store cannot take it.
-    let failing = TestShelf::with(Book { legacy: None, list: vec![pc.clone()], active: Some("pc".into()) }, FakeKeys { garble: true, ..FakeKeys::with(&[("profile-pc", TOKEN_B)]) });
-    let mut g = flow(&failing, Purpose::New, &s.base);
-    sign_in(&mut g);
-    settle(&mut g);
-    assert!(g.error.is_some(), "the save failed");
+    // (A save that fails ends only the new connection it was given, never a profile's token:
+    // see `a_save_that_fails_after_the_sign_in_ends_that_connection_at_the_site`.)
     wait_flow_ended(&f);
-    wait_flow_ended(&g);
-    shelves.extend([shelf.clone(), failing.clone()]);
+    shelves.push(shelf.clone());
 
     // A refused sign-in.
     let shelf = TestShelf::with(Book { legacy: None, list: vec![pc.clone()], active: Some("pc".into()) }, FakeKeys::with(&[("profile-pc", TOKEN_B)]));
