@@ -602,7 +602,8 @@ impl Settings {
         let problem = |backup: Option<PathBuf>, partly_read: bool| Some(LoadProblem { path: path.to_path_buf(), backup, partly_read });
         let bytes = match read(path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Settings::default().upgrade(),
+            // A first start: the first-run tour may show (see `onboarding::is_fresh`).
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Settings { first_start: true, ..Settings::default().upgrade() },
             // Locked, no permission, a drive error: what is in it is unknown, so it is left alone.
             Err(_) => return Settings { load_problem: problem(None, false), ..Settings::default().upgrade() },
         };

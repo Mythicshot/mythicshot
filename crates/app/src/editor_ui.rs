@@ -724,6 +724,8 @@ impl Editor {
             self.ask_to_close();
         }
         self.shift = ctx.input(|i| i.modifiers.shift);
+        // The first-run tour's card keys come before the editor's own (Escape is Skip there).
+        let tour_keys = if self.tour_side.is_some() { crate::onboarding::keys_pressed(&ctx) } else { None };
         // A pick for the guide card's spot ends when the window loses the keyboard, but not while a
         // button is held: the release would otherwise land as a click that unselects the card.
         if ctx.input(|i| !i.pointer.any_down() && i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))) {
@@ -767,6 +769,20 @@ impl Editor {
         self.share_window(&ctx);
         if self.confirm_close {
             self.confirm_close_dialog(&ctx);
+        }
+        // The first-run tour's cards over this editor, last, on its real controls.
+        if let Some(trip) = self.tour_side.as_mut() {
+            match crate::onboarding::side_ui(&ctx, trip, tour_keys) {
+                Some(crate::onboarding::SideOut::Back) => {
+                    self.tour_side = None;
+                    self.tour_back = true;
+                }
+                Some(crate::onboarding::SideOut::Skip) => {
+                    self.tour_side = None;
+                    self.tour_skip = true;
+                }
+                None => {}
+            }
         }
     }
 
@@ -1394,8 +1410,12 @@ impl Editor {
             if icons::button(ui, Icon::Folder, ICON, false, "Open captures folder").clicked() {
                 crate::platform::open_folder(&self.dest.output_dir);
             }
-        } else if icons::button(ui, Icon::Save, ICON, false, &self.key_hint(EditorAction::Save)).clicked() {
-            self.save();
+        } else {
+            let save = icons::button(ui, Icon::Save, ICON, false, &self.key_hint(EditorAction::Save));
+            crate::onboarding::mark(ui.ctx(), crate::onboarding::Target::Save, save.rect);
+            if save.clicked() {
+                self.save();
+            }
         }
         if self.video.is_none() {
             if icons::button(ui, Icon::SaveAs, ICON, false, "Save as…").clicked() {
@@ -1405,6 +1425,7 @@ impl Editor {
                 self.copy();
             }
             let send = icons::button(ui, Icon::Send, ICON, false, "Send to…");
+            crate::onboarding::mark(ui.ctx(), crate::onboarding::Target::SendTo, send.rect);
             egui::Popup::menu(&send).style(theme::menu_style).show(|ui| {
                 for (d, icon) in [(DestId::Print, Icon::Print), (DestId::Email, Icon::Email), (DestId::Clipboard, Icon::Copy)] {
                     if icons::menu_row(ui, icon, d.label()).on_hover_text(d.help()).clicked() {
@@ -1675,7 +1696,7 @@ impl Editor {
 
     /// A narrow column of tool icons, in groups of related tools.
     fn tool_rail(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::left("editor-tools").resizable(false).exact_size(RAIL).frame(egui::Frame::new().fill(theme::SURFACE).inner_margin(egui::Margin::symmetric(4, 6))).show(ui, |ui| {
+        let rail = egui::Panel::left("editor-tools").resizable(false).exact_size(RAIL).frame(egui::Frame::new().fill(theme::SURFACE).inner_margin(egui::Margin::symmetric(4, 6))).show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
             egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                 for (title, tools) in RAIL_GROUPS {
@@ -1694,6 +1715,7 @@ impl Editor {
                 }
             });
         });
+        crate::onboarding::mark(ui.ctx(), crate::onboarding::Target::Tools, rail.response.rect);
     }
 
     /// A tool button with its key in the corner, like a palette.

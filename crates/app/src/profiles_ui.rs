@@ -569,6 +569,8 @@ pub struct AddFlow {
     connected: Option<(Option<String>, String)>,
     /// The profile that was active before the sign-in was saved: active again after a Cancel.
     previous: Option<String>,
+    /// A sign-in was saved or renewed: the first-run tour moves on.
+    succeeded: bool,
     /// "Sign in again" for the profile of this name came back as another account: saved as its
     /// own profile, and not made active.
     other_of: Option<String>,
@@ -592,7 +594,7 @@ impl Drop for AddFlow {
 
 impl AddFlow {
     pub fn new(purpose: Purpose, address: String, shelf: Arc<dyn Shelf>, open: Opener, clock: Arc<dyn Clock + Send + Sync>) -> AddFlow {
-        AddFlow { purpose, place: Place::of(&address), cloud: profiles::CLOUD_SERVER.to_string(), address, step: Step::Address, sign_in: None, slot: Arc::default(), working: false, done: Arc::default(), error: None, pasting: false, paste: String::new(), pasted: Arc::default(), checking_paste: false, endings: Endings::default(), signed_in: false, connected: None, previous: None, other_of: None, saved_name: String::new(), saving: None, created: None, shelf, open, clock }
+        AddFlow { purpose, place: Place::of(&address), cloud: profiles::CLOUD_SERVER.to_string(), address, step: Step::Address, sign_in: None, slot: Arc::default(), working: false, done: Arc::default(), error: None, pasting: false, paste: String::new(), pasted: Arc::default(), checking_paste: false, endings: Endings::default(), signed_in: false, connected: None, previous: None, succeeded: false, other_of: None, saved_name: String::new(), saving: None, created: None, shelf, open, clock }
     }
 
     /// The form for the app's own profiles, the real browser and the real clock.
@@ -957,6 +959,7 @@ impl AddFlow {
         }
         match done {
             Done::Saved(id) => {
+                self.succeeded = true;
                 self.created = self.saving.take().map(|fingerprint| (id.clone(), fingerprint));
                 let name = self.shelf.book().get(&id).map(|p| p.name.clone()).unwrap_or_default();
                 self.saved_name = name.clone();
@@ -964,6 +967,7 @@ impl AddFlow {
             }
             Done::Renamed | Done::Removed | Done::Untouched | Done::ThenEnd { .. } => self.step = Step::Finished,
             Done::Renewed(id) => {
+                self.succeeded = true;
                 self.shelf.switch(&id);
                 self.step = Step::Finished;
             }
@@ -1018,6 +1022,8 @@ impl AddFlow {
                 let can_check = at_address && !self.working && !self.checking_paste && !signing && !self.paste.trim().is_empty() && publish::check_server(&self.address).is_ok();
                 let (working, checking_paste, pasting) = (self.working, self.checking_paste, self.pasting);
                 let mut paste_instead = false;
+                // Where the form starts, for the first-run tour's light.
+                let form_top = ui.cursor().top();
                 // The two choices, for a new profile only: Sign in again keeps its own address.
                 if !renewing {
                     ui.add_enabled_ui(!working && !signing, |ui| {
@@ -1085,6 +1091,8 @@ impl AddFlow {
                     });
                 });
                 }
+                let form = egui::Rect::from_min_max(egui::pos2(ui.min_rect().left(), form_top), egui::pos2(ui.max_rect().right(), ui.min_rect().bottom()));
+                crate::onboarding::mark(ui.ctx(), crate::onboarding::Target::AddForm, form);
                 if paste_instead {
                     self.begin_paste();
                 }
@@ -1207,11 +1215,13 @@ pub struct Panel {
     /// The active profile's token as the page sees it, and whether its site refused it:
     /// [`publish_ui::token_status`] and [`publish_ui::token_refused`]; tests hand in their own.
     pub token_state: Arc<dyn Fn() -> (publish_ui::TokenStatus, bool) + Send + Sync>,
+    /// A sign-in of the add form succeeded since the last [`Panel::take_signed_in`].
+    signed_in: bool,
 }
 
 impl Default for Panel {
     fn default() -> Self {
-        Panel { mode: Mode::Details, removing: None, working: false, done: Arc::default(), error: None, endings: Endings::default(), notices: Vec::new(), shelf: Arc::new(AppShelf), make: Arc::new(AddFlow::for_app), token_state: Arc::new(|| (publish_ui::token_status(), publish_ui::token_refused())) }
+        Panel { mode: Mode::Details, removing: None, working: false, done: Arc::default(), error: None, endings: Endings::default(), notices: Vec::new(), shelf: Arc::new(AppShelf), make: Arc::new(AddFlow::for_app), token_state: Arc::new(|| (publish_ui::token_status(), publish_ui::token_refused())), signed_in: false }
     }
 }
 
@@ -1297,9 +1307,24 @@ impl Panel {
         }
         if let Mode::Add(flow) = &mut self.mode {
             flow.poll();
+            self.signed_in |= std::mem::take(&mut flow.succeeded);
             if flow.is_finished() {
                 self.mode = Mode::Details;
             }
+        }
+    }
+
+    /// Whether a sign-in of the add form succeeded since the last call: the first-run tour's
+    /// Cloud path moves on by itself.
+    pub fn take_signed_in(&mut self) -> bool {
+        std::mem::take(&mut self.signed_in)
+    }
+
+    /// The first-run tour's "Choose Mythicshot Cloud": the add form, Mythicshot Cloud chosen,
+    /// unless a new profile's form is open already.
+    pub fn add_for_tour(&mut self) {
+        if !matches!(&self.mode, Mode::Add(flow) if flow.purpose == Purpose::New) {
+            self.add();
         }
     }
 
@@ -1398,6 +1423,7 @@ impl Panel {
         match &mut self.mode {
             Mode::Add(flow) => {
                 flow.ui(ui);
+                self.signed_in |= std::mem::take(&mut flow.succeeded);
                 if flow.is_finished() {
                     self.mode = Mode::Details;
                 }

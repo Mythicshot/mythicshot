@@ -278,6 +278,9 @@ impl Shared {
         if out.edit_project.is_some() {
             self.edit_project = out.edit_project;
         }
+        if let Some(page) = self.tour.take_go_to() {
+            self.nav.go(page);
+        }
         if out.open_image.is_some() {
             self.open_image = out.open_image;
         }
@@ -322,6 +325,7 @@ impl Shared {
             Entry::Preferences(tab) => self.open_preferences(tab),
             Entry::About => self.open_preferences(settings_ui::Tab::General),
             Entry::CheckForUpdates => self.check_for_updates(),
+            Entry::ShowMeAround => self.tour.welcome(),
             Entry::CloseWindow => self.close_window(),
             entry => {
                 if let Some(request) = entry.app_request() {
@@ -628,6 +632,16 @@ type WorkspaceGiven = (Option<crate::profiles::Profile>, workspace_ui::Conn);
 /// [`window_ui_with`] with the Workspace page's active profile and connection given too.
 fn window_ui_given(ui: &mut egui::Ui, s: &mut Shared, tours_conn: &tours_ui::Conn, workspace: Option<&WorkspaceGiven>) {
     theme::window_background(ui);
+    // The first-run tour: the page and the add form its step wants, before the page is drawn,
+    // and the shortcuts it names as the settings have them now.
+    if let Some(page) = s.tour.take_go_to() {
+        s.nav.go(page);
+    }
+    if s.tour.take_add_form() {
+        s.profiles.add_for_tour();
+    }
+    s.tour.keys = crate::onboarding::Keys::of(&s.prefs.settings);
+    crate::onboarding::take_dialog();
     let mut out = PageOut::default();
     let menu = s.menu_state();
     let bar = menu_bar::bar(ui, "main-menu-bar", &menu);
@@ -647,7 +661,26 @@ fn window_ui_given(ui: &mut egui::Ui, s: &mut Shared, tours_conn: &tours_ui::Con
     if let Some(path) = s.drop.frame_from_input(ui.ctx(), below_bar) {
         out.open_image = Some(OpenImage::Dropped(path));
     }
+    let captured = out.capture;
     s.take(out);
+    // The tour over everything but the popup after an update: a capture the person started at
+    // step 1 is followed, a sign-in moves the Cloud path on, and off its page or behind a dialog
+    // it hides.
+    if let Some(cmd) = captured {
+        s.tour.own_capture(cmd);
+    }
+    if s.profiles.take_signed_in() {
+        s.tour.signed_in();
+    }
+    let dialog = crate::onboarding::take_dialog() || s.update.notice().is_some();
+    s.tour.observe(s.nav.page(), dialog, s.nav.is_open());
+    if let Some(cmd) = crate::onboarding::window_ui(ui.ctx(), &mut s.tour, dialog) {
+        s.capture = Some(cmd);
+    }
+    if let Some(page) = s.tour.take_go_to() {
+        s.nav.go(page);
+        ui.ctx().request_repaint();
+    }
     // The popup at the start after an in-app update, over everything else in the window.
     if crate::update_ui::notice_ui(ui.ctx(), &mut s.update) {
         s.nav.close();
@@ -671,7 +704,14 @@ fn nav_ui(ui: &mut egui::Ui, current: Page, given: Option<&WorkspaceGiven>, out:
     ui.add_space(theme::ITEM_GAP);
     ui.spacing_mut().item_spacing.y = theme::GRID;
     for page in Page::ALL {
-        if theme::nav_item(ui, page.label(), Some(page.icon()), current == page).clicked() {
+        let item = theme::nav_item(ui, page.label(), Some(page.icon()), current == page);
+        // The first-run tour lights these two.
+        match page {
+            Page::Preferences => crate::onboarding::mark(ui.ctx(), crate::onboarding::Target::NavPreferences, item.rect),
+            Page::Workspace => crate::onboarding::mark(ui.ctx(), crate::onboarding::Target::NavWorkspace, item.rect),
+            Page::Home | Page::Tours => {}
+        }
+        if item.clicked() {
             out.go_to = Some(page);
         }
     }

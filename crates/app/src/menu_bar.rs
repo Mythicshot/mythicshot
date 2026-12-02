@@ -269,6 +269,7 @@ pub fn menus(state: &State) -> Vec<Menu> {
     // The help, then the ways to reach the makers. Check for updates is always usable: with a
     // check running it starts none, and only shows the section, whose status line says so.
     let help = vec![
+        vec![item(Entry::ShowMeAround, true, "")],
         vec![item(Entry::Troubleshooting, true, ""), item(Entry::LogFolder, true, ""), item(Entry::DownloadPage, true, "")],
         vec![item(Entry::ReportProblem, true, ""), item(Entry::SendFeedback, true, "")],
         vec![item(Entry::CheckForUpdates, true, "")],
@@ -534,9 +535,11 @@ pub(crate) mod tests {
             for label in ["Report a problem", "Send feedback"] {
                 assert_eq!(all.iter().flat_map(|m| m.items()).filter(|i| i.entry.label() == label).count(), 1, "{label} once in all the menus");
             }
-            assert_eq!(help.groups[1].iter().map(|i| i.entry).collect::<Vec<_>>(), [Entry::ReportProblem, Entry::SendFeedback]);
-            assert!(help.groups[0].iter().any(|i| i.entry == Entry::DownloadPage) && help.groups[2].iter().any(|i| i.entry == Entry::CheckForUpdates));
-            for it in &help.groups[1] {
+            // "Show me around" first, in a group of its own.
+            assert_eq!(help.groups[0].iter().map(|i| i.entry).collect::<Vec<_>>(), [Entry::ShowMeAround]);
+            assert_eq!(help.groups[2].iter().map(|i| i.entry).collect::<Vec<_>>(), [Entry::ReportProblem, Entry::SendFeedback]);
+            assert!(help.groups[1].iter().any(|i| i.entry == Entry::DownloadPage) && help.groups[3].iter().any(|i| i.entry == Entry::CheckForUpdates));
+            for it in &help.groups[2] {
                 assert!(it.enabled && it.checked.is_none() && it.shortcut.is_empty(), "{it:?}");
             }
         }

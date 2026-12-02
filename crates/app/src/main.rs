@@ -348,6 +348,13 @@ impl App {
             if let Some(after) = after {
                 update::log(&format!("after update: {after}"));
             }
+            // The first run after a fresh install: no settings file was there, and nothing was
+            // saved before. The main window opens on Home with the tour's welcome card. Never
+            // after an update, whose settings file is there.
+            if settings.first_start && !settings.onboarding_seen && onboarding::is_fresh(true, project::Store::default_root().as_deref()) {
+                s.tour.welcome();
+                window_request = Some(main_window::Request::Page(main_window::Page::Home));
+            }
         }
         // Deletes a past run could not finish: the Tours page offers to carry them on.
         if let Ok(s) = window.lock() {
@@ -794,6 +801,10 @@ impl App {
             p.end(finish);
         }
         self.settings.magnifier = ov.magnifier;
+        // A capture the tour waited for at step 1 was cancelled: step 1 again, in the window.
+        if !matches!(outcome, Outcome::Capture(_)) && !ov.record {
+            self.tour_capture_ended();
+        }
         if let Outcome::Capture(rect) = outcome {
             self.settings.last_region = Some([rect.x, rect.y, rect.w as i32, rect.h as i32]);
             self.save_settings();
@@ -1027,6 +1038,45 @@ impl App {
             let list: Vec<DestId> = self.settings.destinations().to_vec();
             self.send_to(img, title, &list);
         }
+        // A capture the tour waited for that opened no editor (saved or copied only): step 1 again.
+        self.tour_capture_ended();
+    }
+
+    /// A capture the first-run tour was waiting for ended without an editor to follow into: the
+    /// tour shows step 1 again, unchanged, in the main window.
+    fn tour_capture_ended(&mut self) {
+        let back = self.window.lock().is_ok_and(|mut s| s.tour.capture_cancelled());
+        if back && tray::allowed(Command::OpenApp, self.activity()) {
+            self.window_request = Some(main_window::Request::Page(main_window::Page::Home));
+        }
+    }
+
+    /// The first-run tour and the editors: an editor opened from a capture at step 1 gets the
+    /// side trip's cards; "Back to the tour" there (or that editor closing) brings the main window
+    /// back with step 2; Skip there ends the tour. The editor itself is never closed by the tour.
+    fn tour_editors(&mut self) {
+        let followed = self.window.lock().ok().and_then(|s| s.tour.editor());
+        let (mut back, mut skip) = (false, false);
+        let mut open = false;
+        for (w, _) in &self.editors {
+            if let Ok(mut e) = w.editor.lock() {
+                back |= e.take_tour_back();
+                skip |= e.take_tour_skip();
+                open |= Some(w.id) == followed && !e.closed;
+            }
+        }
+        if followed.is_some() && !open {
+            back = true;
+        }
+        if !(back || skip) {
+            return;
+        }
+        if let Ok(mut s) = self.window.lock() {
+            if skip { s.tour.skip() } else { s.tour.back_from_editor() }
+        }
+        if back && !skip && tray::allowed(Command::OpenApp, self.activity()) {
+            self.window_request = Some(main_window::Request::Page(main_window::Page::Home));
+        }
     }
 
     /// Run destinations in order and confirm with one toast.
@@ -1087,6 +1137,17 @@ impl App {
     fn open_editor(&mut self, img: image::RgbaImage, title: String) {
         let editor = editor_ui::Editor::new(img, title.clone(), self.settings.editor_keys.clone(), self.settings.dest_context(&title), self.settings.editor.clone());
         self.add_editor(editor);
+        // A picture taken at the tour's step 1 (its "Try it now", the lit tile or the shortcut):
+        // the tour follows it into this editor.
+        let Some((w, _)) = self.editors.last() else { return };
+        let trip = self.window.lock().ok().and_then(|mut s| {
+            let path = s.tour.path?;
+            let of = s.tour.steps().len();
+            s.tour.follow_into_editor(w.id).then(|| onboarding::SideTrip::new(path, of, &onboarding::EditorFacts::of(&self.settings)))
+        });
+        if let (Some(trip), Ok(mut e)) = (trip, w.editor.lock()) {
+            e.tour_side = Some(trip);
+        }
     }
 
     /// Open a recording in the editor's video mode (the GIF editor).
@@ -1204,6 +1265,7 @@ impl App {
             self.menu_request(ctx, request);
         }
         self.tick_quit(ctx);
+        self.tour_editors();
         self.editors.retain(|(w, _)| !w.is_closed());
         for (w, first) in &mut self.editors {
             w.show(ctx, self.icon.clone(), std::mem::take(first));
@@ -1283,7 +1345,15 @@ impl App {
                     self.window_request = Some(main_window::Request::Page(main_window::Page::Preferences));
                 }
             }
-            AppRequest::ShowMeAround => {}
+            // Help › Show me around: the main window on Home, with the tour's welcome card.
+            AppRequest::ShowMeAround => {
+                if tray::allowed(Command::OpenApp, self.activity()) {
+                    if let Ok(mut s) = self.window.lock() {
+                        s.tour.welcome();
+                    }
+                    self.window_request = Some(main_window::Request::Page(main_window::Page::Home));
+                }
+            }
             AppRequest::LogFolder => {
                 // `crash.log` and `capture.log` are beside the settings file.
                 if let Some(dir) = Settings::path().parent() {
@@ -1532,6 +1602,14 @@ impl App {
             let edited = if actions.is_empty() { None } else { Some(s.prefs.settings.clone()) };
             (actions, edited, s.prefs.state.tab, s.capture.take(), s.edit_project.take(), std::mem::take(&mut s.app_requests), s.open_image.take(), s.size_to_save.take())
         };
+        // The first-run tour was finished or skipped: it never starts by itself again.
+        if self.window.lock().is_ok_and(|mut s| s.tour.take_seen()) {
+            self.settings.onboarding_seen = true;
+            if let Ok(mut s) = self.window.lock() {
+                s.prefs.settings.onboarding_seen = true;
+            }
+            self.save_settings();
+        }
         // The user gave the main window a size by hand: it opens at that size from now on.
         if main_window::size_changes(&mut self.settings, window_size) {
             self.save_settings();
