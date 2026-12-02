@@ -655,7 +655,7 @@ pub fn ui(ui: &mut egui::Ui, p: &mut WorkspaceState, server: &mut String, conn: 
                     }
                     // The address is the profile's own.
                     None if p.profile_mode => {
-                        theme::value(ui, crate::profiles::site_address_label(server));
+                        theme::value(ui, crate::profiles::site_display(server));
                     }
                     None => {
                         if ui.add(egui::TextEdit::singleline(server).hint_text("https://tours.example.com").desired_width(f32::INFINITY)).changed() {

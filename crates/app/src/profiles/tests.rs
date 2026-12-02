@@ -602,7 +602,7 @@ fn a_check_with_the_profiles_own_token_records_its_identity_and_only_for_that_pr
     // The answer to a request made for the first profile, arriving while B is active.
     assert!(note_check(&mut b, MIGRATED_ID, "https://app.mythicshot.com", &ws("Robin", Some("w1"), Some("a1"))));
     let first = b.get(MIGRATED_ID).unwrap();
-    assert_eq!((first.name.as_str(), first.identity.clone()), ("Robin · mythicshot.com", Some(Identity { workspace: "id:w1".into(), account: Some("id:a1".into()) })));
+    assert_eq!((first.name.as_str(), first.identity.clone()), ("Robin · Cloud", Some(Identity { workspace: "id:w1".into(), account: Some("id:a1".into()) })));
     assert_eq!(b.get("pb"), Some(&pb), "the active profile is not touched");
     // An answer from another address than the profile's changes nothing.
     assert!(!note_check(&mut b, "pb", "https://other.example.com", &ws("X", Some("x"), None)));
@@ -612,7 +612,7 @@ fn a_check_with_the_profiles_own_token_records_its_identity_and_only_for_that_pr
     assert_eq!(b.get(MIGRATED_ID).unwrap().identity, Some(Identity { workspace: "id:w2".into(), account: None }));
     // A name once given stays when the workspace is renamed.
     note_check(&mut b, MIGRATED_ID, "https://app.mythicshot.com", &ws("Robin & co", Some("w2"), None));
-    assert_eq!(b.get(MIGRATED_ID).unwrap().name, "Robin · mythicshot.com");
+    assert_eq!(b.get(MIGRATED_ID).unwrap().name, "Robin · Cloud");
 }
 
 #[test]

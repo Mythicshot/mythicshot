@@ -233,7 +233,7 @@ fn end_counted(shelf: &dyn Shelf, endings: &Endings, ending: Ending, after: Afte
 pub struct Entry {
     pub id: String,
     pub name: String,
-    /// "robin's workspace · app.mythicshot.com".
+    /// "robin's workspace · tours.example.com".
     pub detail: String,
     pub active: bool,
     /// Amber, "Sign in again": it cannot be used until it is signed in again.
@@ -469,8 +469,7 @@ impl Place {
     /// The choice a form for `address` starts with: Mythicshot Cloud for none (a new profile) or
     /// the hosted address; your own server for any other.
     pub fn of(address: &str) -> Place {
-        let _ = address;
-        Place::Own
+        if address.trim().is_empty() || profiles::is_cloud(address) { Place::Cloud } else { Place::Own }
     }
 }
 
@@ -611,7 +610,16 @@ impl AddFlow {
 
     /// Whether Sign in can be pressed: the address passes the address rule and nothing runs.
     pub fn can_sign_in(&self) -> bool {
-        matches!(self.step, Step::Address) && !self.working && self.sign_in.is_none() && publish::check_server(&self.address).is_ok()
+        matches!(self.step, Step::Address) && !self.working && self.sign_in.is_none() && self.sign_in_server().is_ok()
+    }
+
+    /// Where Sign in goes: the built-in hosted address for Mythicshot Cloud, the typed address
+    /// (after the address rule) for your own server. Nothing is ever sent to the other one.
+    fn sign_in_server(&self) -> Result<String, String> {
+        match self.place {
+            Place::Cloud => publish::check_server(&self.cloud),
+            Place::Own => publish::check_server(&self.address),
+        }
     }
 
     /// Whether "Save profile" can be pressed: only once the sign-in passed the check.
@@ -624,7 +632,7 @@ impl AddFlow {
         if !self.can_sign_in() {
             return;
         }
-        let Ok(server) = publish::check_server(&self.address) else { return };
+        let Ok(server) = self.sign_in_server() else { return };
         self.error = None;
         *lock(&self.slot) = None;
         let (slot, clock) = (self.slot.clone(), self.clock.clone());
@@ -787,7 +795,7 @@ impl AddFlow {
     /// Whether the pasted token can be checked: an address the address rule takes, a token, and
     /// nothing else running.
     pub fn can_check_paste(&self) -> bool {
-        matches!(self.step, Step::Address) && self.pasting && !self.working && !self.checking_paste && self.sign_in.is_none() && !self.paste.trim().is_empty() && publish::check_server(&self.address).is_ok()
+        matches!(self.step, Step::Address) && self.place == Place::Own && self.pasting && !self.working && !self.checking_paste && self.sign_in.is_none() && !self.paste.trim().is_empty() && publish::check_server(&self.address).is_ok()
     }
 
     /// Check the pasted token with the site, as a sign-in is checked, before anything is saved.
@@ -950,11 +958,35 @@ impl AddFlow {
                 let renewing = matches!(self.purpose, Purpose::Renew(_));
                 let signing = self.sign_in.is_some();
                 let at_address = matches!(self.step, Step::Address);
-                let can = at_address && !self.working && !signing && publish::check_server(&self.address).is_ok();
+                let can = at_address && !self.working && !signing && self.sign_in_server().is_ok();
                 let can_check = at_address && !self.working && !self.checking_paste && !signing && !self.paste.trim().is_empty() && publish::check_server(&self.address).is_ok();
                 let (working, checking_paste, pasting) = (self.working, self.checking_paste, self.pasting);
                 let mut paste_instead = false;
+                // The two choices, for a new profile only: Sign in again keeps its own address.
+                if !renewing {
+                    ui.add_enabled_ui(!working && !signing, |ui| {
+                        for (place, label) in [(Place::Cloud, profiles::CLOUD), (Place::Own, profiles::OWN_SERVER)] {
+                            if theme::choices(ui, |ui| ui.radio(self.place == place, label)).clicked() {
+                                self.place = place;
+                            }
+                        }
+                    });
+                    theme::block_gap(ui);
+                }
+                let cloud = self.place == Place::Cloud;
                 let (address, paste) = (&mut self.address, &mut self.paste);
+                if cloud {
+                    theme::card(ui, |rows| {
+                        rows.full(|ui| {
+                            theme::caption(ui, profiles::CLOUD_HINT);
+                        });
+                        rows.full(|ui| {
+                            if ui.add_enabled(can, theme::primary_button(profiles::SIGN_IN)).clicked() {
+                                pressed = Some(profiles::SIGN_IN);
+                            }
+                        });
+                    });
+                } else {
                 theme::card(ui, |rows| {
                     let problem = publish::check_server(address).err().filter(|_| !address.trim().is_empty());
                     rows.row_under(
@@ -996,6 +1028,7 @@ impl AddFlow {
                         }
                     });
                 });
+                }
                 if paste_instead {
                     self.begin_paste();
                 }

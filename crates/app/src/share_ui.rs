@@ -109,6 +109,13 @@ pub fn no_link(kind: Kind) -> String {
 pub fn to_line(workspace: Option<&str>, server: &str) -> Option<String> {
     let host = publish::host_of(server)?;
     let name = workspace.map(share::plain_text).filter(|n| !n.is_empty());
+    // The hosted service is named, not its address: "To Acme on Mythicshot Cloud".
+    if crate::profiles::is_cloud(server) {
+        return Some(match name {
+            Some(name) => format!("To {} on {}", publish_ui::short_title(&name, publish_ui::ROW_TITLE_MAX), crate::profiles::CLOUD),
+            None => format!("To {}", crate::profiles::CLOUD),
+        });
+    }
     Some(match name {
         Some(name) => format!("To {} at {host}", publish_ui::short_title(&name, publish_ui::ROW_TITLE_MAX)),
         None => format!("To {host}"),

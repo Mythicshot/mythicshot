@@ -49,14 +49,13 @@ pub const CLOUD_SERVER: &str = "https://app.mythicshot.com";
 /// Whether `server` is the built-in hosted address ([`CLOUD_SERVER`]), as the address rule
 /// writes both.
 pub fn is_cloud(server: &str) -> bool {
-    let _ = server;
-    false
+    same_site(server, CLOUD_SERVER)
 }
 
 /// The site as the Workspace page's site row shows it: "Mythicshot Cloud" for the hosted
 /// address, else [`site_address_label`].
 pub fn site_display(server: &str) -> String {
-    site_address_label(server)
+    if is_cloud(server) { CLOUD.to_string() } else { site_address_label(server) }
 }
 
 /// The id of the profile the one connection of earlier versions became.
@@ -249,11 +248,11 @@ pub struct Profile {
 }
 
 impl Profile {
-    /// The line under the name in the dropdown: "robin's workspace · app.mythicshot.com", with
+    /// The line under the name in the dropdown: "robin's workspace · tours.example.com" ("Robin · Cloud" on the hosted address), with
     /// the account first when the site named one other than the workspace ("billing ·
-    /// robin's workspace · app.mythicshot.com"), so two accounts on one address are told apart.
+    /// robin's workspace · tours.example.com"), so two accounts on one address are told apart.
     pub fn detail(&self) -> String {
-        let site = site_label(&self.server);
+        let site = if is_cloud(&self.server) { CLOUD_SHORT.to_string() } else { site_label(&self.server) };
         let ws = self.workspace.as_deref().filter(|w| !w.is_empty());
         let account = self.account.as_deref().filter(|a| !a.is_empty() && Some(*a) != ws);
         account.into_iter().chain(ws).chain(std::iter::once(site.as_str())).collect::<Vec<_>>().join(" · ")
@@ -341,9 +340,14 @@ pub fn name_host(server: &str) -> String {
     label
 }
 
-/// The name a new profile is offered: "customer1 · mythicshot.com".
+/// The site as a default name writes it: "Cloud" for the hosted address, else [`name_host`].
+pub fn name_site(server: &str) -> String {
+    if is_cloud(server) { CLOUD_SHORT.to_string() } else { name_host(server) }
+}
+
+/// The name a new profile is offered: "customer1 · Cloud", "Acme · tours.acme.com".
 pub fn default_name(workspace: &str, server: &str) -> String {
-    clean_name(&format!("{} · {}", publish::share::plain_text(workspace), name_host(server)))
+    clean_name(&format!("{} · {}", publish::share::plain_text(workspace), name_site(server)))
 }
 
 /// A name as it is saved: plain text, trimmed, at most [`NAME_MAX`] characters.
@@ -507,7 +511,7 @@ fn unused_default_name(book: &Book, c: &Candidate) -> String {
     if !taken(&plain) {
         return plain;
     }
-    let base = format!("{} · {}", publish::share::plain_text(&c.workspace), name_host(&c.server));
+    let base = format!("{} · {}", publish::share::plain_text(&c.workspace), name_site(&c.server));
     if let Some(account) = c.account.as_deref().filter(|a| !a.is_empty()) {
         let with = clean_name(&format!("{base} ({account})"));
         if !taken(&with) {
@@ -1046,7 +1050,7 @@ pub fn migrate(settings: &mut Settings, store: &dyn KeyStore) -> Result<Option<S
     }
     let mut book = Book::of(settings);
     if book.get(MIGRATED_ID).is_none() {
-        book.list.insert(0, Profile { id: MIGRATED_ID.to_string(), name: name_host(&server), server, account: None, workspace: None, identity: None, state: State::Ready, named: false });
+        book.list.insert(0, Profile { id: MIGRATED_ID.to_string(), name: name_site(&server), server, account: None, workspace: None, identity: None, state: State::Ready, named: false });
     }
     if book.active().is_none() {
         book.active = Some(MIGRATED_ID.to_string());

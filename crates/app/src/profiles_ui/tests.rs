@@ -150,7 +150,7 @@ fn the_dropdown_lists_every_profile_with_its_state_and_the_active_one() {
     assert_eq!(
         rows,
         vec![
-            Entry { id: "pa".into(), name: "Robin · mythicshot.com".into(), detail: "robin's workspace · app.mythicshot.com".into(), active: true, waiting: false },
+            Entry { id: "pa".into(), name: "Robin · mythicshot.com".into(), detail: "robin's workspace · Cloud".into(), active: true, waiting: false },
             Entry { id: "pb".into(), name: "Sandbox admin".into(), detail: "robin's workspace · localhost:3000".into(), active: false, waiting: false },
             Entry { id: "pc".into(), name: "customer1 test".into(), detail: "customer1's workspace · localhost:3000".into(), active: false, waiting: true },
         ]
