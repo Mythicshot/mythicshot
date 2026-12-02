@@ -176,4 +176,15 @@ mod tests {
         assert!(shortcut.contains(r#"Description="Mythicshot: screenshots, recordings and tours""#), "{shortcut}");
         assert!(!wxs.contains("GIF recordings"));
     }
+
+    /// The setup wizard names the app's own page: Preferences, never "Settings" (which is Windows').
+    #[test]
+    fn the_setup_wizard_names_the_apps_preferences_page() {
+        let ui = include_str!("../../../installer/ui.wxs");
+        assert_eq!(crate::settings_ui::Tab::General.label(), "General");
+        assert!(ui.contains("You can change this later in Preferences › General."), "the start-at-sign-in hint");
+        assert!(!ui.contains("Settings › General"));
+        // The Print Screen option keeps its meaning.
+        assert!(ui.contains(r#"Text="Use the &amp;Print Screen key for Mythicshot instead of Snipping Tool""#));
+    }
 }
