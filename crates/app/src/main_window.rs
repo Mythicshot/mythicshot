@@ -640,7 +640,7 @@ fn window_ui_given(ui: &mut egui::Ui, s: &mut Shared, tours_conn: &tours_ui::Con
     if s.tour.take_add_form() {
         s.profiles.add_for_tour();
     }
-    s.tour.keys = crate::onboarding::Keys::of(&s.prefs.settings);
+    s.tour.keys = crate::onboarding::Keys::of(&s.prefs.settings, &|_| false);
     crate::onboarding::take_dialog();
     let mut out = PageOut::default();
     let menu = s.menu_state();

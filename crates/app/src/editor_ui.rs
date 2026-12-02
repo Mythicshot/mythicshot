@@ -5136,4 +5136,17 @@ pub(crate) mod tests {
         tour_frame(&mut ed, &ctx, key(egui::Key::Escape));
         assert!(ed.tour_side.is_none() && ed.take_tour_skip() && !ed.closed);
     }
+
+    #[test]
+    fn escape_closes_the_editors_own_dialog_before_the_tour_skips() {
+        use crate::onboarding::{Path, SideTrip};
+        let ctx = crate::theme::test_context();
+        let mut ed = editor(EditorPrefs::default());
+        ed.tour_side = Some(SideTrip::new(Path::Local, 5, &facts()));
+        ed.confirm_close = true;
+        tour_frame(&mut ed, &ctx, vec![]);
+        tour_frame(&mut ed, &ctx, key(egui::Key::Escape));
+        assert!(!ed.confirm_close, "the editor's question took Escape");
+        assert!(ed.tour_side.is_some() && !ed.take_tour_skip(), "the tour stays");
+    }
 }

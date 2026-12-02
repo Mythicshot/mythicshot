@@ -571,6 +571,8 @@ pub struct AddFlow {
     previous: Option<String>,
     /// A sign-in was saved or renewed: the first-run tour moves on.
     succeeded: bool,
+    /// The sign-in window closed before a sign-in passed: the tour goes back a step.
+    sign_in_cancelled: bool,
     /// "Sign in again" for the profile of this name came back as another account: saved as its
     /// own profile, and not made active.
     other_of: Option<String>,
@@ -594,7 +596,7 @@ impl Drop for AddFlow {
 
 impl AddFlow {
     pub fn new(purpose: Purpose, address: String, shelf: Arc<dyn Shelf>, open: Opener, clock: Arc<dyn Clock + Send + Sync>) -> AddFlow {
-        AddFlow { purpose, place: Place::of(&address), cloud: profiles::CLOUD_SERVER.to_string(), address, step: Step::Address, sign_in: None, slot: Arc::default(), working: false, done: Arc::default(), error: None, pasting: false, paste: String::new(), pasted: Arc::default(), checking_paste: false, endings: Endings::default(), signed_in: false, connected: None, previous: None, succeeded: false, other_of: None, saved_name: String::new(), saving: None, created: None, shelf, open, clock }
+        AddFlow { purpose, place: Place::of(&address), cloud: profiles::CLOUD_SERVER.to_string(), address, step: Step::Address, sign_in: None, slot: Arc::default(), working: false, done: Arc::default(), error: None, pasting: false, paste: String::new(), pasted: Arc::default(), checking_paste: false, endings: Endings::default(), signed_in: false, connected: None, previous: None, succeeded: false, sign_in_cancelled: false, other_of: None, saved_name: String::new(), saving: None, created: None, shelf, open, clock }
     }
 
     /// The form for the app's own profiles, the real browser and the real clock.

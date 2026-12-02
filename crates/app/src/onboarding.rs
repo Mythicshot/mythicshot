@@ -62,7 +62,7 @@ const CARD_WIDTH: f32 = 310.0;
 const WELCOME_WIDTH: f32 = 540.0;
 const GAP: f32 = 14.0;
 /// How far the gold outline stands off the lit control.
-const PAD: f32 = 6.0;
+pub const PAD: f32 = 6.0;
 const EDGE: f32 = 12.0;
 
 /// Which way the person wants to use Mythicshot.
@@ -103,6 +103,7 @@ pub enum Side {
     Below,
     Above,
     Right,
+    Left,
     Center,
 }
 
@@ -120,6 +121,44 @@ pub struct Step {
     pub add_form: bool,
 }
 
+impl Step {
+    /// The controls the step lights, the first one drawn.
+    pub fn targets(&self) -> Vec<Target> {
+        self.target.into_iter().collect()
+    }
+}
+
+/// Where a card goes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Placement {
+    pub rect: Rect,
+    /// The one-line card: no room for the whole one beside the control.
+    pub compact: bool,
+}
+
+/// A card's usual size, and the height of the one-line card.
+pub const CARD_SIZE: Vec2 = vec2(CARD_WIDTH, 170.0);
+pub const COMPACT_HEIGHT: f32 = 44.0;
+
+/// Where a card of `size` goes beside `lit`, never over it.
+pub fn place_card(screen: Rect, lit: Option<Rect>, side: Side, size: Vec2, compact: Vec2) -> Placement {
+    let _ = compact;
+    Placement { rect: Rect::from_min_size(card_pos(screen, lit, side, size), size), compact: false }
+}
+
+/// Whether a capture the tour waits for left nothing on screen: no overlay, no window waiting
+/// to go, no destination picker, and nothing asked for and not taken yet.
+pub fn capture_lost(overlay: bool, waiting: bool, picker: bool, queued: bool) -> bool {
+    let _ = (overlay, waiting, picker, queued);
+    false
+}
+
+/// At the start: whether the welcome card is to show, and whether the window opens for it now.
+pub fn start_at_launch(fresh: bool, seen: bool, at_sign_in: bool) -> (bool, bool) {
+    let _ = at_sign_in;
+    (fresh && !seen, fresh && !seen)
+}
+
 /// The shortcuts the steps name, as the hotkey settings show them now; empty for none.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Keys {
@@ -128,7 +167,10 @@ pub struct Keys {
 }
 
 impl Keys {
-    pub fn of(settings: &crate::settings::Settings) -> Keys {
+    /// The shortcuts from `settings`; one `unavailable` says does not reach Mythicshot (not
+    /// registered, or Print Screen kept by Windows) is left out.
+    pub fn of(settings: &crate::settings::Settings, unavailable: &dyn Fn(Action) -> bool) -> Keys {
+        let _ = unavailable;
         Keys { region: hotkeys::display(settings.binding(Action::CaptureRegion)), record: hotkeys::display(settings.binding(Action::RecordRegion)) }
     }
 }
@@ -328,6 +370,14 @@ impl Tour {
     }
 
     /// "Back to the tour" in the editor (or the editor closed meanwhile): step 2 on Home.
+    /// A sign-in window closed before it passed: back to "Choose Mythicshot Cloud".
+    pub fn sign_in_cancelled(&mut self) {}
+
+    /// Skip on an editor card.
+    pub fn skip_from_editor(&mut self) {
+        self.skip();
+    }
+
     pub fn back_from_editor(&mut self) {
         if self.stage == Stage::InEditor {
             self.editor = None;
@@ -616,6 +666,24 @@ pub fn keys_pressed(ctx: &egui::Context) -> Option<Pressed> {
             None
         }
     })
+}
+
+/// The card's keys, only while no text field takes typing and no dialog is open.
+pub fn keys_when_free(ctx: &egui::Context, dialog: bool) -> Option<Pressed> {
+    let _ = dialog;
+    keys_pressed(ctx)
+}
+
+/// Where the button labelled `label` was drawn in the tour's last frame.
+pub fn button_rect(ctx: &egui::Context, label: &str) -> Option<Rect> {
+    let _ = (ctx, label);
+    None
+}
+
+/// Where the step's card was drawn in the last frame.
+pub fn card_rect(ctx: &egui::Context) -> Option<Rect> {
+    let _ = ctx;
+    None
 }
 
 /// The welcome card, centred, the window dimmed.

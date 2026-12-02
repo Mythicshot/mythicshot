@@ -158,3 +158,65 @@ fn leaving_the_steps_page_hides_the_tour_and_resume_brings_it_back() {
     frame_at(&ctx, &mut s, full(), vec![]);
     assert_eq!((s.nav.page(), s.tour.stage), (Page::Home, Stage::Showing(0)));
 }
+
+#[test]
+fn try_it_now_waits_while_something_is_busy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut s = shared(tmp.path());
+    s.nav.request(Page::Home);
+    s.tour.welcome();
+    s.tour.choose(Path::Local);
+    s.busy = true;
+    let ctx = crate::theme::test_context();
+    frame_at(&ctx, &mut s, full(), vec![]);
+    frame_at(&ctx, &mut s, full(), vec![]);
+    let at = onboarding::button_rect(&ctx, onboarding::TRY_IT).expect("Try it now is drawn").center();
+    for events in click(at) {
+        frame_at(&ctx, &mut s, full(), events);
+    }
+    assert_eq!((s.capture, s.tour.stage), (None, Stage::Showing(0)));
+    s.busy = false;
+    frame_at(&ctx, &mut s, full(), vec![]);
+    for events in click(at) {
+        frame_at(&ctx, &mut s, full(), events);
+    }
+    assert_eq!((s.capture, s.tour.stage), (Some(Command::Region), Stage::Capturing));
+}
+
+#[test]
+fn tab_reaches_only_the_card_and_the_lit_control() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut s = shared(tmp.path());
+    s.nav.request(Page::Home);
+    s.tour.welcome();
+    s.tour.choose(Path::Local);
+    let ctx = crate::theme::test_context();
+    frame_at(&ctx, &mut s, full(), vec![]);
+    for _ in 0..12 {
+        frame_at(&ctx, &mut s, full(), key(egui::Key::Tab));
+        frame_at(&ctx, &mut s, full(), vec![]);
+        let Some(id) = ctx.memory(|m| m.focused()) else { continue };
+        let rect = ctx.read_response(id).map(|r| r.rect).expect("the focused widget");
+        let card = onboarding::card_rect(&ctx).expect("the card");
+        let lit = onboarding::lit_rect(&ctx).expect("the light").expand(8.0);
+        assert!(card.contains_rect(rect) || lit.contains_rect(rect), "focus on a dimmed control: {rect:?} (card {card:?}, lit {lit:?})");
+    }
+}
+
+#[test]
+fn the_welcome_card_keeps_skip_reachable_in_the_smallest_window() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut s = shared(tmp.path());
+    s.nav.request(Page::Home);
+    s.tour.welcome();
+    let ctx = crate::theme::test_context();
+    let small = egui::vec2(MIN_SIZE[0], MIN_SIZE[1]);
+    frame_at(&ctx, &mut s, small, vec![]);
+    frame_at(&ctx, &mut s, small, vec![]);
+    let skip = onboarding::button_rect(&ctx, onboarding::SKIP_TOUR).expect("Skip the tour is drawn");
+    assert!(egui::Rect::from_min_size(egui::Pos2::ZERO, small).contains_rect(skip), "{skip:?}");
+    for events in click(skip.center()) {
+        frame_at(&ctx, &mut s, small, events);
+    }
+    assert_eq!(s.tour.stage, Stage::Off);
+}

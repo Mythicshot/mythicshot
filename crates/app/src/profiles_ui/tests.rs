@@ -1844,3 +1844,55 @@ fn sign_in_again_with_a_working_token_ends_it_only_after_the_new_one_is_saved() 
     assert_eq!(ends_after(&s, &f), vec![bearer(TOKEN_B)]);
     assert_eq!(shelf.keys(), vec![("profile-pc".to_string(), NEW_TOKEN.to_string())]);
 }
+
+// ---- 17. The first-run tour and the add form ----
+
+#[test]
+fn the_tour_never_replaces_an_add_or_renew_flow_in_progress() {
+    let shelf = TestShelf::with(Book { legacy: None, list: vec![profile("pa", "A", "http://127.0.0.1:1", None, None, State::Ready)], active: Some("pa".into()) }, FakeKeys::default());
+    let for_flow = shelf.clone();
+    let make: Arc<dyn Fn(Purpose, String) -> AddFlow + Send + Sync> = Arc::new(move |purpose, address| flow(&for_flow, purpose, &address));
+    let make_shelf: Arc<dyn Shelf> = shelf.clone();
+    let mut panel = Panel::with(make_shelf, make);
+    // From the list: the form opens, Mythicshot Cloud chosen.
+    panel.poll(Some(ProfilesRequest::Manage));
+    panel.add_for_tour();
+    assert!(matches!(&panel.mode, Mode::Add(f) if f.purpose == Purpose::New && f.place == Place::Cloud));
+    // A form being filled in stays as it is.
+    if let Mode::Add(f) = &mut panel.mode {
+        f.place = Place::Own;
+        f.address = "https://typed.example.com".into();
+    }
+    panel.add_for_tour();
+    assert!(matches!(&panel.mode, Mode::Add(f) if f.address == "https://typed.example.com" && f.place == Place::Own));
+    // So does a "Sign in again".
+    panel.sign_in_again("pa");
+    panel.add_for_tour();
+    assert!(matches!(&panel.mode, Mode::Add(f) if f.purpose == Purpose::Renew("pa".into())));
+}
+
+#[test]
+fn switch_to_it_counts_as_a_sign_in_and_a_closed_sign_in_window_as_cancelled() {
+    let s = ids_site("acc-c");
+    let pc = Profile { identity: Some(ided(WS_ID, "acc-c")), ..profile("pc", "customer1 test", &s.base, Some(ACCOUNT), Some("customer1"), State::Ready) };
+    let shelf = TestShelf::with(Book { legacy: None, list: vec![pc], active: Some("pc".into()) }, FakeKeys::with(&[("profile-pc", TOKEN_B)]));
+    let mut f = flow(&shelf, Purpose::New, &s.base);
+    sign_in(&mut f);
+    assert!(matches!(f.step(), Step::Same { .. }));
+    // The form with its three choices is marked for the tour's light.
+    let ctx = crate::theme::test_context();
+    for _ in 0..2 {
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| f.ui(ui));
+    }
+    assert!(crate::onboarding::rect_of(&ctx, crate::onboarding::Target::AddForm).is_some());
+    f.switch_to_it();
+    assert!(std::mem::take(&mut f.succeeded), "Switch to it moves the tour on");
+    // A sign-in window closed before it passed.
+    let s = site(|_| reply(200, r#"{"status":"pending"}"#), (200, r#"{"workspace":"customer1"}"#));
+    let shelf = TestShelf::with(Book::default(), FakeKeys::default());
+    let mut f = flow(&shelf, Purpose::New, &s.base);
+    f.begin_sign_in();
+    f.on_sign_in(SignInAction::Closed);
+    assert!(std::mem::take(&mut f.sign_in_cancelled));
+    assert!(!f.succeeded);
+}

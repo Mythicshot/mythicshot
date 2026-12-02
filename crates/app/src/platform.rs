@@ -913,6 +913,14 @@ pub fn set_foreground(_hwnd: WindowId) {}
 #[cfg(windows)]
 const RUN_KEY: windows::core::PCWSTR = windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
+/// The argument the Run entry starts Mythicshot with: a start at sign-in.
+pub const AUTOSTART_ARG: &str = "--autostart";
+
+/// The Run entry's value for the program at `exe`.
+pub fn run_value(exe: &std::path::Path) -> String {
+    format!("\"{}\"", exe.display())
+}
+
 /// Whether Mythicshot starts when the user signs in (the per-user Run key).
 #[cfg(windows)]
 pub fn autostart_enabled() -> bool {

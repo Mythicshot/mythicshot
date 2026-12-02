@@ -1,8 +1,9 @@
 use super::*;
+use eframe::egui::{Pos2, Rect, pos2, vec2};
 use crate::settings::Settings;
 
 fn default_keys() -> Keys {
-    Keys::of(&Settings::default())
+    Keys::of(&Settings::default(), &|_| false)
 }
 
 #[test]
@@ -81,12 +82,12 @@ fn the_shortcuts_named_follow_the_settings() {
     let mut s = Settings::default();
     s.hotkeys.insert(crate::hotkeys::Action::CaptureRegion, "control+KeyQ".into());
     s.hotkeys.insert(crate::hotkeys::Action::RecordRegion, String::new());
-    let keys = Keys::of(&s);
+    let keys = Keys::of(&s, &|_| false);
     assert_eq!((keys.region.as_str(), keys.record.as_str()), ("Ctrl+Q", ""));
     let texts: Vec<String> = steps(Path::Local, &keys).into_iter().map(|s| s.text).collect();
     assert!(texts[0].starts_with("Click Region or press Ctrl+Q, then drag"), "{}", texts[0]);
     // No key for Record: the step names only the tile.
-    assert!(texts[1].starts_with("Click Record. Press it again to stop."), "{}", texts[1]);
+    assert_eq!(texts[1], "Click Record. Click Stop on the recording bar to finish. In the editor, choose Tour and every click you made becomes a step.");
     assert!(texts[4].starts_with("Press Ctrl+Q to take your first screenshot."), "{}", texts[4]);
 }
 
@@ -280,4 +281,162 @@ fn the_tour_hides_off_its_page_or_behind_a_dialog_and_resumes_where_it_was() {
     t.try_it();
     t.observe(Page::Home, false, false);
     assert_eq!(t.stage, Stage::Capturing);
+}
+
+// ---- Review fixes ----
+
+#[test]
+fn a_key_that_does_not_reach_mythicshot_is_not_named() {
+    // PrtSc not registered (the installer option was off, or registering it failed).
+    let keys = Keys::of(&Settings::default(), &|a| a == crate::hotkeys::Action::CaptureRegion);
+    assert_eq!(keys.region, "");
+    let texts: Vec<String> = steps(Path::Local, &keys).into_iter().map(|s| s.text).collect();
+    assert!(texts[0].starts_with("Click Region, then drag over part of the screen."), "{}", texts[0]);
+    assert_eq!(texts[4], "Click Region on Home to take your first screenshot. If you ever want to share with a link, open Workspace.");
+    assert!(texts[1].contains("Shift+PrtSc"), "Record is registered: {}", texts[1]);
+}
+
+#[test]
+fn clicking_the_lit_preferences_entry_moves_on_and_stays_on_preferences() {
+    let mut t = Tour::default();
+    t.welcome();
+    t.choose(Path::Local);
+    for _ in 0..3 {
+        t.next();
+    }
+    t.take_go_to();
+    t.take_add_form();
+    t.observe(Page::Preferences, false, true);
+    assert_eq!(t.stage, Stage::Showing(4), "on to \"You are set\"");
+    assert_eq!(t.take_go_to(), None, "the person stays on Preferences");
+    t.observe(Page::Preferences, false, true);
+    assert_eq!(t.stage, Stage::Showing(4), "the last card shows on any page");
+}
+
+#[test]
+fn a_cancelled_sign_in_goes_back_to_choose_mythicshot_cloud() {
+    let mut t = Tour::default();
+    t.welcome();
+    t.choose(Path::Cloud);
+    for _ in 0..4 {
+        t.next();
+    }
+    assert_eq!(t.stage, Stage::Showing(4));
+    t.sign_in_cancelled();
+    assert_eq!(t.stage, Stage::Showing(3));
+    // Elsewhere it changes nothing.
+    t.sign_in_cancelled();
+    assert_eq!(t.stage, Stage::Showing(3));
+}
+
+#[test]
+fn the_code_step_lights_the_form_when_the_sign_in_window_is_gone() {
+    let keys = default_keys();
+    let code = steps(Path::Cloud, &keys).into_iter().find(|s| s.code).unwrap();
+    assert_eq!(code.targets(), [Target::CodeView, Target::AddForm]);
+    assert_eq!(steps(Path::Cloud, &keys)[0].targets(), [Target::Tiles]);
+}
+
+#[test]
+fn only_step_1_and_the_tours_own_capture_are_followed_into_the_editor() {
+    let id = eframe::egui::ViewportId::from_hash_of("editor-3");
+    let mut t = Tour::default();
+    t.welcome();
+    t.choose(Path::Local);
+    t.observe(Page::Tours, false, true);
+    assert_eq!(t.stage, Stage::Paused(0));
+    assert!(!t.follow_into_editor(id), "not while paused");
+    t.resume();
+    assert!(t.follow_into_editor(id));
+}
+
+#[test]
+fn show_me_around_during_the_editor_cards_clears_them_and_editor_buttons_act_only_there() {
+    let id = eframe::egui::ViewportId::from_hash_of("editor-4");
+    let mut t = Tour::default();
+    t.welcome();
+    t.choose(Path::Local);
+    assert!(t.follow_into_editor(id));
+    t.welcome();
+    assert_eq!((t.stage, t.editor()), (Stage::Welcome, None));
+    // Back and Skip from an editor card do nothing unless the tour is in the editor.
+    t.back_from_editor();
+    t.skip_from_editor();
+    assert_eq!(t.stage, Stage::Welcome);
+    assert!(!t.take_seen());
+    t.choose(Path::Local);
+    t.follow_into_editor(id);
+    t.skip_from_editor();
+    assert_eq!(t.stage, Stage::Off);
+    assert!(t.take_seen());
+}
+
+#[test]
+fn a_capture_the_tour_waits_for_that_left_nothing_on_screen_counts_as_cancelled() {
+    assert!(capture_lost(false, false, false, false));
+    assert!(!capture_lost(true, false, false, false), "the overlay is up");
+    assert!(!capture_lost(false, true, false, false), "waiting for the window to go");
+    assert!(!capture_lost(false, false, true, false), "the destination picker is open: never reopened over it");
+    assert!(!capture_lost(false, false, false, true), "asked for, not taken yet");
+}
+
+#[test]
+fn the_first_start_at_sign_in_waits_for_the_window_and_any_other_opens_it() {
+    assert_eq!(start_at_launch(true, false, false), (true, true));
+    assert_eq!(start_at_launch(true, false, true), (true, false), "at sign-in: the welcome waits for the window");
+    assert_eq!(start_at_launch(false, false, false), (false, false), "an update");
+    assert_eq!(start_at_launch(true, true, false), (false, false), "seen already");
+}
+
+#[test]
+fn the_tours_keys_wait_while_a_field_takes_typing_or_a_dialog_is_open() {
+    let ctx = crate::theme::test_context();
+    let enter = || vec![eframe::egui::Event::Key { key: eframe::egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: eframe::egui::Modifiers::NONE }];
+    let run = |events: Vec<eframe::egui::Event>, focus: bool, dialog: bool| {
+        let mut got = None;
+        let mut text = String::new();
+        let _ = ctx.run_ui(eframe::egui::RawInput { events, ..Default::default() }, |ui| {
+            let field = ui.text_edit_singleline(&mut text);
+            if focus {
+                field.request_focus();
+            } else {
+                field.surrender_focus();
+            }
+            got = keys_when_free(ui.ctx(), dialog);
+        });
+        got
+    };
+    // Focus settles over a frame.
+    run(vec![], true, false);
+    assert_eq!(run(enter(), true, false), None, "typing in a field");
+    run(vec![], false, false);
+    assert_eq!(run(enter(), false, true), None, "a dialog is open");
+    assert_eq!(run(enter(), false, false), Some(Pressed::Next));
+}
+
+/// The places tried for a card, and that it never covers what it points at.
+#[test]
+fn a_card_never_covers_its_lit_rectangle() {
+    let size = vec2(310.0, 170.0);
+    let compact = vec2(300.0, 44.0);
+    for screen in [Rect::from_min_size(Pos2::ZERO, vec2(920.0, 740.0)), Rect::from_min_size(Pos2::ZERO, vec2(640.0, 420.0))] {
+        for lit in [
+            Rect::from_min_size(pos2(180.0, 60.0), vec2(600.0, 240.0)),
+            Rect::from_min_size(pos2(180.0, 300.0), vec2(400.0, 100.0)),
+            Rect::from_min_size(pos2(10.0, 120.0), vec2(150.0, 36.0)),
+            Rect::from_min_size(pos2(500.0, 10.0), vec2(120.0, 400.0)),
+        ] {
+            let lit = lit.intersect(screen);
+            for side in [Side::Below, Side::Above, Side::Right, Side::Left] {
+                let at = place_card(screen, Some(lit), side, size, compact);
+                assert!(!at.rect.intersects(lit.expand(PAD)), "{screen:?} {lit:?} {side:?}: {at:?}");
+                assert!(screen.contains_rect(at.rect), "{screen:?} {lit:?} {side:?}: {at:?}");
+            }
+        }
+    }
+    // The side asked for first, when it has room.
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(920.0, 740.0));
+    let lit = Rect::from_min_size(pos2(200.0, 100.0), vec2(300.0, 100.0));
+    assert!(place_card(screen, Some(lit), Side::Below, size, compact).rect.top() > lit.bottom());
+    assert!(place_card(screen, Some(lit), Side::Right, size, compact).rect.left() > lit.right());
 }
