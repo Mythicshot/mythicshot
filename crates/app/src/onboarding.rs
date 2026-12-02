@@ -17,7 +17,7 @@
 
 use std::cell::Cell;
 
-use eframe::egui::{self, CornerRadius, Id, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
+use eframe::egui::{self, CornerRadius, Id, Rect, RichText, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 
 use crate::hotkeys::{self, Action, EditorAction};
 use crate::main_window::Page;
@@ -119,12 +119,19 @@ pub struct Step {
     pub code: bool,
     /// The step needs the Workspace page's add form.
     pub add_form: bool,
+    /// The step shows on whatever page is up (the last, centred card).
+    pub any_page: bool,
 }
 
 impl Step {
-    /// The controls the step lights, the first one drawn.
+    /// The controls the step lights, the first one drawn. The code step lights the add form
+    /// once the sign-in window is gone (its "Switch to it" and the like are clickable then).
     pub fn targets(&self) -> Vec<Target> {
-        self.target.into_iter().collect()
+        let mut list: Vec<Target> = self.target.into_iter().collect();
+        if self.code {
+            list.push(Target::AddForm);
+        }
+        list
     }
 }
 
@@ -134,29 +141,74 @@ pub struct Placement {
     pub rect: Rect,
     /// The one-line card: no room for the whole one beside the control.
     pub compact: bool,
+    /// No room anywhere in the window without covering the control (the sign-in window in the
+    /// smallest window): the card is not drawn until there is.
+    pub hidden: bool,
 }
 
 /// A card's usual size, and the height of the one-line card.
 pub const CARD_SIZE: Vec2 = vec2(CARD_WIDTH, 170.0);
 pub const COMPACT_HEIGHT: f32 = 44.0;
 
-/// Where a card of `size` goes beside `lit`, never over it.
+/// Where a card of `size` goes beside `lit`, never over it: the step's own side first, then
+/// below, above, left and right, the first with room in the window. With room on no side, the
+/// one-line card (`compact`, as wide as it can be) above or below it, else in a corner of the
+/// window clear of it; with no room even for that, hidden. Without a light, centred.
 pub fn place_card(screen: Rect, lit: Option<Rect>, side: Side, size: Vec2, compact: Vec2) -> Placement {
-    let _ = compact;
-    Placement { rect: Rect::from_min_size(card_pos(screen, lit, side, size), size), compact: false }
+    let inner = screen.shrink(EDGE);
+    let Some(lit) = lit else {
+        return Placement { rect: Rect::from_center_size(screen.center(), size.min(inner.size())), compact: false, hidden: false };
+    };
+    let keep = lit.expand(PAD);
+    let fits = |r: Rect| inner.contains_rect(r) && !r.intersects(keep);
+    let try_side = |side: Side, size: Vec2| -> Option<Rect> {
+        let (x, y) = match side {
+            Side::Below => (keep.min.x, keep.max.y + GAP),
+            Side::Above => (keep.min.x, keep.min.y - size.y - GAP),
+            Side::Right => (keep.max.x + GAP, keep.min.y),
+            Side::Left => (keep.min.x - size.x - GAP, keep.min.y),
+            Side::Center => return None,
+        };
+        // Slid along its side to stay inside the window.
+        let (x, y) = match side {
+            Side::Below | Side::Above => (x.clamp(inner.min.x, (inner.max.x - size.x).max(inner.min.x)), y),
+            _ => (x, y.clamp(inner.min.y, (inner.max.y - size.y).max(inner.min.y))),
+        };
+        Some(Rect::from_min_size(pos2(x, y), size)).filter(|r| fits(*r))
+    };
+    let mut order = vec![side];
+    for s in [Side::Below, Side::Above, Side::Left, Side::Right] {
+        if !order.contains(&s) {
+            order.push(s);
+        }
+    }
+    if let Some(rect) = order.iter().find_map(|s| try_side(*s, size)) {
+        return Placement { rect, compact: false, hidden: false };
+    }
+    let compact = vec2(compact.x.min(inner.width()), compact.y);
+    if let Some(rect) = [Side::Below, Side::Above].iter().find_map(|s| try_side(*s, compact)) {
+        return Placement { rect, compact: true, hidden: false };
+    }
+    let corners = [inner.left_top(), pos2(inner.max.x - compact.x, inner.min.y), pos2(inner.min.x, inner.max.y - compact.y), inner.max - compact];
+    match corners.iter().map(|c| Rect::from_min_size(*c, compact)).find(|r| !r.intersects(keep)) {
+        Some(rect) => Placement { rect, compact: true, hidden: false },
+        None => Placement { rect: Rect::from_min_size(corners[3], compact), compact: true, hidden: true },
+    }
 }
 
 /// Whether a capture the tour waits for left nothing on screen: no overlay, no window waiting
-/// to go, no destination picker, and nothing asked for and not taken yet.
+/// to go, no destination picker, and nothing asked for and not taken yet. The tour then shows
+/// step 1 again: it is never left invisible.
 pub fn capture_lost(overlay: bool, waiting: bool, picker: bool, queued: bool) -> bool {
-    let _ = (overlay, waiting, picker, queued);
-    false
+    !(overlay || waiting || picker || queued)
 }
 
 /// At the start: whether the welcome card is to show, and whether the window opens for it now.
+/// A first start at sign-in (in the tray) leaves the window closed; the welcome shows the first
+/// time the person opens it.
 pub fn start_at_launch(fresh: bool, seen: bool, at_sign_in: bool) -> (bool, bool) {
-    let _ = at_sign_in;
-    (fresh && !seen, fresh && !seen)
+    let show = fresh && !seen;
+    (show, show && !at_sign_in)
 }
 
 /// The shortcuts the steps name, as the hotkey settings show them now; empty for none.
@@ -170,8 +222,8 @@ impl Keys {
     /// The shortcuts from `settings`; one `unavailable` says does not reach Mythicshot (not
     /// registered, or Print Screen kept by Windows) is left out.
     pub fn of(settings: &crate::settings::Settings, unavailable: &dyn Fn(Action) -> bool) -> Keys {
-        let _ = unavailable;
-        Keys { region: hotkeys::display(settings.binding(Action::CaptureRegion)), record: hotkeys::display(settings.binding(Action::RecordRegion)) }
+        let key = |a: Action| if unavailable(a) { String::new() } else { hotkeys::display(settings.binding(a)) };
+        Keys { region: key(Action::CaptureRegion), record: key(Action::RecordRegion) }
     }
 }
 
@@ -185,15 +237,21 @@ fn first_shot(key: &str) -> String {
     if key.is_empty() { "Click Region on Home to take your first screenshot.".to_string() } else { format!("Press {key} to take your first screenshot.") }
 }
 
+/// How a recording starts and stops: with its key when it has one, else with the recording bar's
+/// Stop button.
+fn record_text(key: &str) -> String {
+    if key.is_empty() { "Click Record. Click Stop on the recording bar to finish.".to_string() } else { format!("Click Record or press {key}. Press it again to stop.") }
+}
+
 fn step(title: &'static str, text: String, target: Option<Target>, page: Page, side: Side) -> Step {
-    Step { title, text, target, page, side, code: false, add_form: false }
+    Step { title, text, target, page, side, code: false, add_form: false, any_page: target.is_none() }
 }
 
 /// The steps of `path`, naming `keys`.
 pub fn steps(path: Path, keys: &Keys) -> Vec<Step> {
     let mut list = vec![
         step("Take a screenshot", format!("Click Region{}, then drag over part of the screen. It opens in the editor, where you can add arrows and text or hide anything private.", or_press(&keys.region)), Some(Target::Tiles), Page::Home, Side::Below),
-        step("Record a GIF or a tour", format!("Click Record{}. Press it again to stop. In the editor, choose Tour and every click you made becomes a step.", or_press(&keys.record)), Some(Target::RecordTile), Page::Home, Side::Below),
+        step("Record a GIF or a tour", format!("{} In the editor, choose Tour and every click you made becomes a step.", record_text(&keys.record)), Some(Target::RecordTile), Page::Home, Side::Below),
     ];
     match path {
         Path::Local => list.extend([
@@ -277,7 +335,9 @@ impl Tour {
     fn show(&mut self, i: usize) {
         self.stage = Stage::Showing(i);
         if let Some(s) = self.steps().get(i) {
-            self.go_to = Some(s.page);
+            if !s.any_page {
+                self.go_to = Some(s.page);
+            }
             self.add_form = s.add_form;
         }
     }
@@ -357,7 +417,7 @@ impl Tour {
 
     /// An editor opened with a picture: followed into it when the capture was made at step 1.
     pub fn follow_into_editor(&mut self, id: egui::ViewportId) -> bool {
-        if !matches!(self.stage, Stage::Capturing | Stage::Showing(0) | Stage::Paused(0)) {
+        if !matches!(self.stage, Stage::Capturing | Stage::Showing(0)) {
             return false;
         }
         self.stage = Stage::InEditor;
@@ -371,11 +431,20 @@ impl Tour {
 
     /// "Back to the tour" in the editor (or the editor closed meanwhile): step 2 on Home.
     /// A sign-in window closed before it passed: back to "Choose Mythicshot Cloud".
-    pub fn sign_in_cancelled(&mut self) {}
+    pub fn sign_in_cancelled(&mut self) {
+        if let Stage::Showing(i) = self.stage
+            && i > 0
+            && self.steps().get(i).is_some_and(|s| s.code)
+        {
+            self.show(i - 1);
+        }
+    }
 
-    /// Skip on an editor card.
+    /// Skip on an editor card: only while the tour is in that editor.
     pub fn skip_from_editor(&mut self) {
-        self.skip();
+        if self.stage == Stage::InEditor {
+            self.end();
+        }
     }
 
     pub fn back_from_editor(&mut self) {
@@ -407,6 +476,16 @@ impl Tour {
             return;
         }
         let next = steps.get(i + 1);
+        // The lit sidebar entry opened its page: the tour moves on, as the person did.
+        let nav = match step.target {
+            Some(Target::NavPreferences) => Some(Page::Preferences),
+            Some(Target::NavWorkspace) => Some(Page::Workspace),
+            _ => None,
+        };
+        if nav == Some(page) && page != step.page && next.is_some_and(|n| n.page == page || n.any_page) {
+            self.show(i + 1);
+            return;
+        }
         if dialog && !step.code {
             match next {
                 Some(n) if n.code && n.page == page => self.show(i + 1),
@@ -414,7 +493,7 @@ impl Tour {
             }
             return;
         }
-        if page != step.page {
+        if page != step.page && !step.any_page {
             match next {
                 Some(n) if n.page == page => self.show(i + 1),
                 _ => self.stage = Stage::Paused(i),
@@ -590,7 +669,8 @@ fn shade(ctx: &egui::Context, salt: &str, lit: Option<Rect>) {
             continue;
         }
         egui::Area::new(Id::unique((salt, "dim", i))).order(egui::Order::Foreground).fixed_pos(part.min).interactable(true).show(ctx, |ui| {
-            let (rect, _) = ui.allocate_exact_size(part.size(), Sense::click_and_drag());
+            // Takes clicks, never the keyboard focus.
+            let (rect, _) = ui.allocate_exact_size(part.size(), Sense::click_and_drag() - Sense::FOCUSABLE);
             ui.painter().rect_filled(rect, CornerRadius::ZERO, theme::SCRIM_STRONG);
         });
     }
@@ -601,64 +681,158 @@ fn shade(ctx: &egui::Context, salt: &str, lit: Option<Rect>) {
     }
 }
 
-/// Where a card of `size` goes beside `lit`, kept inside the window.
-fn card_pos(screen: Rect, lit: Option<Rect>, side: Side, size: Vec2) -> Pos2 {
-    let (mut x, mut y) = match (lit.map(|r| r.expand(PAD)), side) {
-        (Some(r), Side::Below) => (r.min.x, r.max.y + GAP),
-        (Some(r), Side::Above) => (r.min.x, r.min.y - size.y - GAP),
-        (Some(r), Side::Right) => (r.max.x + GAP, r.min.y),
-        _ => (screen.center().x - size.x / 2.0, screen.center().y - size.y / 2.0),
-    };
-    x = x.clamp(screen.min.x + EDGE, (screen.max.x - size.x - EDGE).max(screen.min.x + EDGE));
-    y = y.clamp(screen.min.y + EDGE, (screen.max.y - size.y - EDGE).max(screen.min.y + EDGE));
-    pos2(x, y)
+fn button_id(ctx: &egui::Context, label: &str) -> Id {
+    Id::unique(("tour-button", ctx.viewport_id(), label))
 }
 
-/// A card: title, text, its place, then Skip, Back and Next (and step 1's "Try it now").
-#[allow(clippy::too_many_arguments)]
-fn card(ctx: &egui::Context, salt: &str, lit: Option<Rect>, side: Side, title: &str, text: &str, place: &str, back: bool, skip: bool, next: &str, try_it: bool) -> Option<Pressed> {
+fn card_id(ctx: &egui::Context) -> Id {
+    Id::unique(("tour-card-rect", ctx.viewport_id()))
+}
+
+/// Note where a tour button was drawn, for the tests, and where the card is.
+fn note_rect(ctx: &egui::Context, id: Id, rect: Rect) {
+    ctx.data_mut(|d| d.insert_temp(id, rect));
+}
+
+/// Where the button labelled `label` was drawn in the tour's last frame.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn button_rect(ctx: &egui::Context, label: &str) -> Option<Rect> {
+    let id = button_id(ctx, label);
+    ctx.data(|d| d.get_temp::<Rect>(id))
+}
+
+/// Where the step's card was drawn in the last frame.
+pub fn card_rect(ctx: &egui::Context) -> Option<Rect> {
+    let id = card_id(ctx);
+    ctx.data(|d| d.get_temp::<Rect>(id))
+}
+
+/// A tour button: drawn, noted, and its response.
+fn tour_button(ui: &mut egui::Ui, enabled: bool, button: egui::Button<'_>, label: &str) -> egui::Response {
+    let resp = ui.add_enabled(enabled, button);
+    note_rect(ui.ctx(), button_id(ui.ctx(), label), resp.rect);
+    resp
+}
+
+/// What a card shows.
+struct CardView<'a> {
+    title: &'a str,
+    text: &'a str,
+    place: &'a str,
+    back: bool,
+    skip: bool,
+    next: &'a str,
+    /// Step 1's "Try it now": Some(whether it can be pressed now).
+    try_it: Option<bool>,
+}
+
+/// A card: title, text, its place, then Skip, Back and Next (and step 1's "Try it now"), beside
+/// `lit` and never over it. With no room for the whole card, a one-line card: the title, the
+/// place and the buttons. Returns what was pressed, and the ids of its buttons.
+fn card(ctx: &egui::Context, salt: &str, lit: Option<Rect>, side: Side, view: &CardView<'_>) -> (Option<Pressed>, Vec<Id>) {
     let id = Id::unique((salt, "card"));
-    let size = ctx.memory(|m| m.area_rect(id)).map_or(vec2(CARD_WIDTH, 170.0), |r| r.size());
-    let pos = card_pos(ctx.content_rect(), lit, side, size);
+    let screen = ctx.content_rect();
+    let size = ctx.memory(|m| m.area_rect(id)).map_or(CARD_SIZE, |r| r.size());
+    // The full card's size, measured when it was last drawn whole.
+    let full = ctx.data(|d| d.get_temp::<Vec2>(id.with("full"))).unwrap_or(size);
+    let at = place_card(screen, lit, side, full, vec2((screen.width() - 2.0 * EDGE).min(560.0), COMPACT_HEIGHT));
     let mut pressed = None;
-    egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
-        theme::card_frame().inner_margin(theme::SPACE_4).fill(theme::RAISED).stroke(Stroke::new(1.0, theme::GOLD)).show(ui, |ui| {
+    let mut ids = Vec::new();
+    if at.hidden {
+        let none = Id::unique(("tour-card-rect", ctx.viewport_id()));
+        ctx.data_mut(|d| d.remove::<Rect>(none));
+        return (None, ids);
+    }
+    let shown = egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(at.rect.min).show(ctx, |ui| {
+        theme::card_frame().inner_margin(if at.compact { theme::SPACE_2 } else { theme::SPACE_4 }).fill(theme::RAISED).stroke(Stroke::new(1.0, theme::GOLD)).show(ui, |ui| {
             theme::roomy(ui);
-            ui.set_width(CARD_WIDTH - 2.0 * theme::SPACE_4);
-            ui.label(theme::strong(RichText::new(title).size(theme::STRONG_SIZE)));
-            ui.add(egui::Label::new(RichText::new(text).color(theme::TEXT)).wrap());
-            ui.add_space(theme::SPACE_2);
-            if try_it && ui.add(theme::primary_button(TRY_IT)).clicked() {
-                pressed = Some(Pressed::TryIt);
-            }
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(place).size(theme::SMALL_SIZE).color(theme::MUTED));
+            let inner = if at.compact { at.rect.width() - 2.0 * theme::SPACE_2 } else { CARD_WIDTH - 2.0 * theme::SPACE_4 };
+            ui.set_width(inner);
+            let buttons = |ui: &mut egui::Ui, ids: &mut Vec<Id>, pressed: &mut Option<Pressed>| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let main = if try_it { egui::Button::new(next) } else { theme::primary_button(next) };
-                    if ui.add(main).clicked() {
-                        pressed = Some(Pressed::Next);
+                    let main = if view.try_it.is_some() { egui::Button::new(view.next) } else { theme::primary_button(view.next) };
+                    let r = tour_button(ui, true, main, view.next);
+                    ids.push(r.id);
+                    if r.clicked() {
+                        *pressed = Some(Pressed::Next);
                     }
-                    if back && ui.button(BACK).clicked() {
-                        pressed = Some(Pressed::Back);
+                    if view.back {
+                        let r = tour_button(ui, true, egui::Button::new(BACK), BACK);
+                        ids.push(r.id);
+                        if r.clicked() {
+                            *pressed = Some(Pressed::Back);
+                        }
                     }
-                    if skip && ui.add(egui::Button::new(RichText::new(SKIP).color(theme::MUTED)).frame(false)).clicked() {
-                        pressed = Some(Pressed::Skip);
+                    if view.skip {
+                        let r = tour_button(ui, true, egui::Button::new(RichText::new(SKIP).color(theme::MUTED)).frame(false), SKIP);
+                        ids.push(r.id);
+                        if r.clicked() {
+                            *pressed = Some(Pressed::Skip);
+                        }
+                    }
+                    if at.compact
+                        && let Some(enabled) = view.try_it
+                    {
+                        let r = tour_button(ui, enabled, theme::primary_button(TRY_IT), TRY_IT);
+                        ids.push(r.id);
+                        if r.clicked() {
+                            *pressed = Some(Pressed::TryIt);
+                        }
+                    }
+                    ui.label(RichText::new(view.place).size(theme::SMALL_SIZE).color(theme::MUTED));
+                    if at.compact {
+                        ui.add(egui::Label::new(theme::strong(RichText::new(view.title))).truncate());
                     }
                 });
-            });
+            };
+            if at.compact {
+                ui.horizontal(|ui| buttons(ui, &mut ids, &mut pressed));
+                return;
+            }
+            ui.label(theme::strong(RichText::new(view.title).size(theme::STRONG_SIZE)));
+            ui.add(egui::Label::new(RichText::new(view.text).color(theme::TEXT)).wrap());
+            ui.add_space(theme::SPACE_2);
+            if let Some(enabled) = view.try_it {
+                let r = tour_button(ui, enabled, theme::primary_button(TRY_IT), TRY_IT);
+                ids.push(r.id);
+                if r.clicked() {
+                    pressed = Some(Pressed::TryIt);
+                }
+            }
+            ui.horizontal(|ui| buttons(ui, &mut ids, &mut pressed));
         });
     });
-    pressed
+    let rect = shown.response.rect;
+    note_rect(ctx, card_id(ctx), rect);
+    if !at.compact {
+        ctx.data_mut(|d| d.insert_temp(id.with("full"), rect.size()));
+    }
+    (pressed, ids)
 }
 
-/// The card's keys: Enter or Right is Next, Left is Back, Escape is Skip. A window whose own
-/// keys come first (the editor's) takes them before it handles its own.
+/// While a card shows, only the card's buttons and the lit control take the keyboard: focus
+/// that lands on a dimmed control goes to the card's first button, so Tab cycles the card and
+/// the light.
+fn keep_focus(ctx: &egui::Context, allowed: &[Rect], first: Option<Id>) {
+    let Some(focused) = ctx.memory(|m| m.focused()) else { return };
+    let inside = ctx.read_response(focused).is_some_and(|r| allowed.iter().any(|a| a.contains_rect(r.rect)));
+    if !inside {
+        ctx.memory_mut(|m| match first {
+            Some(first) => m.request_focus(first),
+            None => m.surrender_focus(focused),
+        });
+    }
+}
+
+/// The card's keys: Enter or Right is Next, Left is Back, Escape is Skip. Enter is left to a
+/// focused button (it presses that button).
 pub fn keys_pressed(ctx: &egui::Context) -> Option<Pressed> {
+    let button_focused = ctx.memory(|m| m.focused()).is_some();
     ctx.input_mut(|i| {
         let mut take = |k| i.consume_key(egui::Modifiers::NONE, k);
         if take(egui::Key::Escape) {
             Some(Pressed::Skip)
-        } else if take(egui::Key::Enter) || take(egui::Key::ArrowRight) {
+        } else if take(egui::Key::ArrowRight) || (!button_focused && take(egui::Key::Enter)) {
             Some(Pressed::Next)
         } else if take(egui::Key::ArrowLeft) {
             Some(Pressed::Back)
@@ -668,65 +842,66 @@ pub fn keys_pressed(ctx: &egui::Context) -> Option<Pressed> {
     })
 }
 
-/// The card's keys, only while no text field takes typing and no dialog is open.
+/// The card's keys, only while no text field takes typing and no dialog of the app or the
+/// editor is open: those keys are theirs (Escape closes the dialog first).
 pub fn keys_when_free(ctx: &egui::Context, dialog: bool) -> Option<Pressed> {
-    let _ = dialog;
-    keys_pressed(ctx)
+    if dialog || ctx.text_edit_focused() { None } else { keys_pressed(ctx) }
 }
 
-/// Where the button labelled `label` was drawn in the tour's last frame.
-pub fn button_rect(ctx: &egui::Context, label: &str) -> Option<Rect> {
-    let _ = (ctx, label);
-    None
-}
-
-/// Where the step's card was drawn in the last frame.
-pub fn card_rect(ctx: &egui::Context) -> Option<Rect> {
-    let _ = ctx;
-    None
-}
-
-/// The welcome card, centred, the window dimmed.
-fn welcome_ui(ctx: &egui::Context, tour: &mut Tour) {
+/// The welcome card, centred, the window dimmed. Its middle scrolls when the window is lower
+/// than the card, so its note and "Skip the tour" are always in view.
+fn welcome_ui(ctx: &egui::Context, tour: &mut Tour, dialog: bool) {
     shade(ctx, "tour-welcome", None);
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+    if !dialog && !ctx.text_edit_focused() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         tour.skip();
         return;
     }
     let id = Id::unique("tour-welcome-card");
-    let width = WELCOME_WIDTH.min(ctx.content_rect().width() - 2.0 * EDGE);
+    let screen = ctx.content_rect();
+    let width = WELCOME_WIDTH.min(screen.width() - 2.0 * EDGE);
     let size = ctx.memory(|m| m.area_rect(id)).map_or(vec2(width, 300.0), |r| r.size());
-    let pos = card_pos(ctx.content_rect(), None, Side::Center, size);
-    let mut chosen = None;
-    let mut skip = false;
-    egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+    let pos = place_card(screen, None, Side::Center, size, size).rect.min;
+    let (mut chosen, mut skip) = (None, false);
+    let mut ids = Vec::new();
+    let shown = egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
         theme::card_frame().inner_margin(theme::SPACE_4).fill(theme::RAISED).stroke(Stroke::new(1.0, theme::BORDER_STRONG)).show(ui, |ui| {
             theme::roomy(ui);
-            ui.set_width(width - 2.0 * theme::SPACE_4);
-            ui.set_max_width(width - 2.0 * theme::SPACE_4);
-            let mut title = egui::text::LayoutJob::default();
-            let font = egui::FontId::new(theme::HEADING_SIZE + 4.0, theme::heading_family());
-            let welcome = WELCOME_TITLE.strip_suffix("Mythicshot").unwrap_or(WELCOME_TITLE);
-            title.append(welcome, 0.0, egui::TextFormat::simple(font.clone(), theme::TEXT));
-            title.append(&WELCOME_TITLE[welcome.len()..], 0.0, egui::TextFormat::simple(font, theme::GOLD));
-            ui.label(title);
-            ui.add(egui::Label::new(RichText::new(WELCOME_TEXT).color(theme::MUTED)).wrap());
-            ui.add_space(theme::SPACE_2);
-            ui.columns(2, |cols| {
-                for (col, (path, name, text, tag)) in cols.iter_mut().zip([(Path::Local, LOCAL_CHOICE, LOCAL_CHOICE_TEXT, LOCAL_STEPS), (Path::Cloud, CLOUD_CHOICE, CLOUD_CHOICE_TEXT, CLOUD_STEPS)]) {
-                    let width = col.available_width();
-                    if choice(col, width, name, text, tag) {
-                        chosen = Some(path);
+            let inner = width - 2.0 * theme::SPACE_4;
+            ui.set_width(inner);
+            ui.set_max_width(inner);
+            // The footer's room is kept; the rest scrolls inside the card.
+            let room = (screen.height() - 2.0 * EDGE - 2.0 * theme::SPACE_4 - 70.0).max(60.0);
+            egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
+                let mut title = egui::text::LayoutJob::default();
+                let font = egui::FontId::new(theme::HEADING_SIZE + 4.0, theme::heading_family());
+                let welcome = WELCOME_TITLE.strip_suffix("Mythicshot").unwrap_or(WELCOME_TITLE);
+                title.append(welcome, 0.0, egui::TextFormat::simple(font.clone(), theme::TEXT));
+                title.append(&WELCOME_TITLE[welcome.len()..], 0.0, egui::TextFormat::simple(font, theme::GOLD));
+                ui.label(title);
+                ui.add(egui::Label::new(RichText::new(WELCOME_TEXT).color(theme::MUTED)).wrap());
+                ui.add_space(theme::SPACE_2);
+                ui.columns(2, |cols| {
+                    for (col, (path, name, text, tag)) in cols.iter_mut().zip([(Path::Local, LOCAL_CHOICE, LOCAL_CHOICE_TEXT, LOCAL_STEPS), (Path::Cloud, CLOUD_CHOICE, CLOUD_CHOICE_TEXT, CLOUD_STEPS)]) {
+                        let width = col.available_width();
+                        let (clicked, id) = choice(col, width, name, text, tag);
+                        ids.push(id);
+                        if clicked {
+                            chosen = Some(path);
+                        }
                     }
-                }
+                });
             });
             ui.add_space(theme::SPACE_2);
             ui.add(egui::Label::new(RichText::new(WELCOME_NOTE).size(theme::SMALL_SIZE).color(theme::MUTED)).wrap());
-            if ui.button(SKIP_TOUR).clicked() {
+            let r = tour_button(ui, true, egui::Button::new(SKIP_TOUR), SKIP_TOUR);
+            ids.push(r.id);
+            if r.clicked() {
                 skip = true;
             }
         });
     });
+    note_rect(ctx, card_id(ctx), shown.response.rect);
+    keep_focus(ctx, &[shown.response.rect], ids.first().copied());
     if let Some(path) = chosen {
         tour.choose(path);
     } else if skip {
@@ -735,7 +910,7 @@ fn welcome_ui(ctx: &egui::Context, tour: &mut Tour) {
 }
 
 /// One of the welcome card's two choices: a button with its name, its sentence and its count.
-fn choice(ui: &mut egui::Ui, width: f32, name: &str, text: &str, tag: &str) -> bool {
+fn choice(ui: &mut egui::Ui, width: f32, name: &str, text: &str, tag: &str) -> (bool, Id) {
     let frame = egui::Frame::new().fill(theme::SURFACE).stroke(Stroke::new(1.0, theme::BORDER_STRONG)).corner_radius(theme::RADIUS_MD).inner_margin(theme::SPACE_3);
     let inner = frame.show(ui, |ui| {
         ui.set_width(width - 2.0 * theme::SPACE_3);
@@ -745,10 +920,10 @@ fn choice(ui: &mut egui::Ui, width: f32, name: &str, text: &str, tag: &str) -> b
     });
     let resp = ui.interact(inner.response.rect, ui.scope_id().with(("tour-choice", name)), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
-    if resp.hovered() {
+    if resp.hovered() || resp.has_focus() {
         ui.painter().rect_stroke(inner.response.rect, CornerRadius::same(theme::RADIUS_MD), Stroke::new(1.0, theme::GOLD), StrokeKind::Inside);
     }
-    resp.clicked()
+    (resp.clicked(), resp.id)
 }
 
 /// The line while the tour is hidden, at the foot of the window: Resume or End. It covers
@@ -760,7 +935,7 @@ fn paused_ui(ctx: &egui::Context, tour: &mut Tour) {
     let pos = pos2(screen.center().x - size.x / 2.0, screen.max.y - size.y - EDGE);
     let (mut resume, mut end) = (false, false);
     egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
-        theme::card_frame().inner_margin(theme::SPACE_4).fill(theme::RAISED).stroke(Stroke::new(1.0, theme::GOLD)).show(ui, |ui| {
+        theme::card_frame().inner_margin(theme::SPACE_2).fill(theme::RAISED).stroke(Stroke::new(1.0, theme::GOLD)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(PAUSED).color(theme::TEXT));
                 if ui.add(theme::primary_button(RESUME)).clicked() {
@@ -780,11 +955,13 @@ fn paused_ui(ctx: &egui::Context, tour: &mut Tour) {
 }
 
 /// The tour over the main window, drawn last: the welcome card, a step's light and card, or the
-/// paused line. Some(command) when "Try it now" asks for the Region tile's capture.
-pub fn window_ui(ctx: &egui::Context, tour: &mut Tour, dialog: bool) -> Option<Command> {
+/// paused line. `dialog`: a dialog of the app is open (the step's own sign-in window included);
+/// `busy`: a capture or recording is going on, as the tiles know. Some(command) when "Try it
+/// now" asks for the Region tile's capture.
+pub fn window_ui(ctx: &egui::Context, tour: &mut Tour, dialog: bool, busy: bool) -> Option<Command> {
     match tour.stage {
         Stage::Welcome => {
-            welcome_ui(ctx, tour);
+            welcome_ui(ctx, tour, dialog);
             None
         }
         Stage::Paused(_) => {
@@ -795,22 +972,28 @@ pub fn window_ui(ctx: &egui::Context, tour: &mut Tour, dialog: bool) -> Option<C
         Stage::Showing(i) => {
             let steps = tour.steps();
             let step = steps.get(i)?.clone();
-            let lit = step.target.and_then(|t| rect_of(ctx, t));
+            let lit = step.targets().into_iter().find_map(|t| rect_of(ctx, t));
             let side = if lit.is_some() { step.side } else { Side::Center };
             shade(ctx, "tour-step", lit);
             let last = i + 1 == steps.len();
-            let mut pressed = card(ctx, "tour-step", lit, side, step.title, &step.text, &count(i + 1, steps.len()), i > 0, !last, if last { FINISH } else { NEXT }, i == 0);
-            // A dialog the step expects (the sign-in window) keeps its own keys.
-            if pressed.is_none() && !dialog {
-                pressed = keys_pressed(ctx);
+            let place = count(i + 1, steps.len());
+            let view = CardView { title: step.title, text: &step.text, place: &place, back: i > 0, skip: !last, next: if last { FINISH } else { NEXT }, try_it: (i == 0).then_some(!busy) };
+            let (mut pressed, ids) = card(ctx, "tour-step", lit, side, &view);
+            let mut allowed: Vec<Rect> = card_rect(ctx).into_iter().collect();
+            allowed.extend(lit.map(|l| l.expand(PAD + 2.0)));
+            if !dialog {
+                keep_focus(ctx, &allowed, ids.first().copied());
+            }
+            if pressed.is_none() {
+                pressed = keys_when_free(ctx, dialog);
             }
             match pressed {
                 Some(Pressed::Next) => tour.next(),
                 Some(Pressed::Back) => tour.back(),
                 Some(Pressed::Skip) if !last => tour.skip(),
                 Some(Pressed::Skip) => tour.next(),
-                Some(Pressed::TryIt) => return tour.try_it(),
-                None => {}
+                Some(Pressed::TryIt) if !busy => return tour.try_it(),
+                _ => {}
             }
             None
         }
@@ -821,8 +1004,9 @@ pub fn window_ui(ctx: &egui::Context, tour: &mut Tour, dialog: bool) -> Option<C
     }
 }
 
-/// The side trip's card over an editor window, drawn last in it. Some when it ends.
-pub fn side_ui(ctx: &egui::Context, trip: &mut SideTrip, keys: Option<Pressed>) -> Option<SideOut> {
+/// The side trip's card over an editor window, drawn last in it. `keys`: the card keys the
+/// editor took before its own (none while one of its dialogs is open). Some when it ends.
+pub fn side_ui(ctx: &egui::Context, trip: &mut SideTrip, keys: Option<Pressed>, dialog: bool) -> Option<SideOut> {
     let card_now = trip.cards.get(trip.at)?.clone();
     let lit = rect_of(ctx, card_now.target);
     let side = match card_now.target {
@@ -832,8 +1016,15 @@ pub fn side_ui(ctx: &egui::Context, trip: &mut SideTrip, keys: Option<Pressed>) 
     };
     shade(ctx, "tour-side", lit);
     let last = trip.at + 1 == trip.cards.len();
-    let pressed = card(ctx, "tour-side", lit, side, card_now.title, &card_now.text, &trip.count(), trip.at > 0, true, if last { BACK_TO_TOUR } else { NEXT }, false).or(keys);
-    match pressed {
+    let place = trip.count();
+    let view = CardView { title: card_now.title, text: &card_now.text, place: &place, back: trip.at > 0, skip: true, next: if last { BACK_TO_TOUR } else { NEXT }, try_it: None };
+    let (pressed, ids) = card(ctx, "tour-side", lit, side, &view);
+    let mut allowed: Vec<Rect> = card_rect(ctx).into_iter().collect();
+    allowed.extend(lit.map(|l| l.expand(PAD + 2.0)));
+    if !dialog {
+        keep_focus(ctx, &allowed, ids.first().copied());
+    }
+    match pressed.or(keys) {
         Some(Pressed::Next) if last => return Some(SideOut::Back),
         Some(Pressed::Next) => trip.at += 1,
         Some(Pressed::Back) if trip.at > 0 => trip.at -= 1,

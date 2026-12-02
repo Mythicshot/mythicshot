@@ -1882,7 +1882,8 @@ fn switch_to_it_counts_as_a_sign_in_and_a_closed_sign_in_window_as_cancelled() {
     // The form with its three choices is marked for the tour's light.
     let ctx = crate::theme::test_context();
     for _ in 0..2 {
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| f.ui(ui));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| f.ui(ui));
+        out.textures_delta.clear();
     }
     assert!(crate::onboarding::rect_of(&ctx, crate::onboarding::Target::AddForm).is_some());
     f.switch_to_it();

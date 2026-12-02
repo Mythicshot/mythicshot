@@ -344,13 +344,19 @@ fn the_tours_card_at_the_code_step_never_covers_the_sign_in_window() {
         let ctx = crate::theme::test_context();
         let screen = eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO, size);
         for _ in 0..3 {
-            let _ = ctx.run_ui(eframe::egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(eframe::egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 d.show(ui.ctx());
             });
+            out.textures_delta.clear();
         }
         let dialog_rect = crate::onboarding::rect_of(&ctx, Target::CodeView).expect("the sign-in window was marked");
         let at = place_card(screen, Some(dialog_rect), Side::Right, CARD_SIZE, eframe::egui::vec2(screen.width() - 24.0, COMPACT_HEIGHT));
-        assert!(!at.rect.intersects(dialog_rect), "{size:?}: card {at:?} over the window {dialog_rect:?}");
-        assert!(screen.contains_rect(at.rect), "{size:?}: {at:?}");
+        if size.x < 900.0 {
+            // The smallest window has no room beside the sign-in window: the card waits, hidden.
+            assert!(at.hidden || !at.rect.intersects(dialog_rect), "{size:?}: card {at:?} over the window {dialog_rect:?}");
+        } else {
+            assert!(!at.hidden && !at.rect.intersects(dialog_rect), "{size:?}: card {at:?} over the window {dialog_rect:?}");
+            assert!(screen.contains_rect(at.rect), "{size:?}: {at:?}");
+        }
     }
 }

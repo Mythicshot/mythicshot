@@ -640,7 +640,12 @@ fn window_ui_given(ui: &mut egui::Ui, s: &mut Shared, tours_conn: &tours_ui::Con
     if s.tour.take_add_form() {
         s.profiles.add_for_tour();
     }
-    s.tour.keys = crate::onboarding::Keys::of(&s.prefs.settings, &|_| false);
+    // A key that does not reach Mythicshot is not named: one that could not be registered, and
+    // Print Screen while Windows keeps it for Snipping Tool.
+    let (errors, snipping) = (&s.prefs.errors, s.prefs.snipping_tool);
+    let settings = &s.prefs.settings;
+    let unavailable = |a: crate::hotkeys::Action| errors.contains_key(&settings_ui::Bind::Global(a)) || (snipping == Some(true) && settings.binding(a).eq_ignore_ascii_case("PrintScreen"));
+    s.tour.keys = crate::onboarding::Keys::of(settings, &unavailable);
     crate::onboarding::take_dialog();
     let mut out = PageOut::default();
     let menu = s.menu_state();
@@ -672,9 +677,12 @@ fn window_ui_given(ui: &mut egui::Ui, s: &mut Shared, tours_conn: &tours_ui::Con
     if s.profiles.take_signed_in() {
         s.tour.signed_in();
     }
+    if s.profiles.take_sign_in_cancelled() {
+        s.tour.sign_in_cancelled();
+    }
     let dialog = crate::onboarding::take_dialog() || s.update.notice().is_some();
     s.tour.observe(s.nav.page(), dialog, s.nav.is_open());
-    if let Some(cmd) = crate::onboarding::window_ui(ui.ctx(), &mut s.tour, dialog) {
+    if let Some(cmd) = crate::onboarding::window_ui(ui.ctx(), &mut s.tour, dialog, s.busy) {
         s.capture = Some(cmd);
     }
     if let Some(page) = s.tour.take_go_to() {

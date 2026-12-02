@@ -725,7 +725,8 @@ impl Editor {
         }
         self.shift = ctx.input(|i| i.modifiers.shift);
         // The first-run tour's card keys come before the editor's own (Escape is Skip there).
-        let tour_keys = if self.tour_side.is_some() { crate::onboarding::keys_pressed(&ctx) } else { None };
+        let tour_dialog = self.publish_picker_open() || self.site_dialog_open() || self.share.is_some() || self.confirm_close;
+        let tour_keys = if self.tour_side.is_some() { crate::onboarding::keys_when_free(&ctx, tour_dialog) } else { None };
         // A pick for the guide card's spot ends when the window loses the keyboard, but not while a
         // button is held: the release would otherwise land as a click that unselects the card.
         if ctx.input(|i| !i.pointer.any_down() && i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))) {
@@ -772,7 +773,7 @@ impl Editor {
         }
         // The first-run tour's cards over this editor, last, on its real controls.
         if let Some(trip) = self.tour_side.as_mut() {
-            match crate::onboarding::side_ui(&ctx, trip, tour_keys) {
+            match crate::onboarding::side_ui(&ctx, trip, tour_keys, tour_dialog) {
                 Some(crate::onboarding::SideOut::Back) => {
                     self.tour_side = None;
                     self.tour_back = true;

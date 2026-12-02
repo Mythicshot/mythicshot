@@ -395,7 +395,7 @@ fn the_tours_keys_wait_while_a_field_takes_typing_or_a_dialog_is_open() {
     let run = |events: Vec<eframe::egui::Event>, focus: bool, dialog: bool| {
         let mut got = None;
         let mut text = String::new();
-        let _ = ctx.run_ui(eframe::egui::RawInput { events, ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(eframe::egui::RawInput { events, ..Default::default() }, |ui| {
             let field = ui.text_edit_singleline(&mut text);
             if focus {
                 field.request_focus();
@@ -404,6 +404,7 @@ fn the_tours_keys_wait_while_a_field_takes_typing_or_a_dialog_is_open() {
             }
             got = keys_when_free(ui.ctx(), dialog);
         });
+        out.textures_delta.clear();
         got
     };
     // Focus settles over a frame.
