@@ -101,6 +101,10 @@ pub struct ProjectFile {
     pub events: Vec<SavedEvent>,
     #[serde(default)]
     pub items: Vec<ItemEntry>,
+    /// The revision of the tour's draft the site said this computer's last upload made: an
+    /// update first asks whether the site's draft is still at it. Left out when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_version: Option<u64>,
 }
 
 /// The form a project's recording is kept in. A word this build does not know makes the file
@@ -899,6 +903,7 @@ pub fn to_file(key: &ProjectKey, snap: &Snapshot<'_>, now_ms: i64, frames_bytes:
         edit,
         events: snap.events.iter().filter_map(save_event).collect(),
         items,
+        draft_version: None,
     };
     (file, blobs.list, blobs.dropped)
 }

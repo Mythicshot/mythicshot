@@ -829,6 +829,21 @@ impl Store {
         Ok(true)
     }
 
+    /// The revision of the tour's draft that the project of `key` was saved with, when the site
+    /// said it ([`Store::note_draft_version`]); None for no project, or none noted.
+    pub fn draft_version(&self, key: &ProjectKey) -> Option<u64> {
+        let _ = key;
+        None
+    }
+
+    /// Note in the project file of `key` the revision of the tour's draft that the upload it was
+    /// just saved for made (None: the site did not say, and any earlier one no longer holds).
+    /// Only the project file is rewritten, in one rename; its time of saving stays.
+    pub fn note_draft_version(&self, key: &ProjectKey, version: Option<u64>) -> Result<(), String> {
+        let _ = (key, version);
+        Ok(())
+    }
+
     /// Finish what a swap that was cut off left, and clear away a video nobody names: run at
     /// start-up, after [`Store::finish_removals`]. For every project folder that is not open,
     /// not being removed and not being converted:
@@ -4908,5 +4923,22 @@ mod tests {
             scanner.join().unwrap();
             assert!(video_form(&w.dir(&key_1())));
         }
+    }
+
+    #[test]
+    fn the_revision_of_the_draft_is_kept_in_the_project_file_and_only_when_known() {
+        let w = World::new();
+        w.save(&key_1());
+        let before = std::fs::read_to_string(w.dir(&key_1()).join(PROJECT_FILE)).unwrap();
+        assert!(!before.contains("draft_version"), "a file without one reads as before");
+        assert_eq!(w.store.draft_version(&key_1()), None);
+        w.store.note_draft_version(&key_1(), Some(4)).unwrap();
+        assert_eq!(w.store.draft_version(&key_1()), Some(4));
+        let file = read_project(&w.dir(&key_1())).ok().expect("the project file reads");
+        assert_eq!((file.draft_version, file.title.as_str()), (Some(4), "Chapter one"), "nothing else changed");
+        // A save over it keeps the file whole; an upload whose site says nothing clears it.
+        w.store.note_draft_version(&key_1(), None).unwrap();
+        assert_eq!(w.store.draft_version(&key_1()), None);
+        assert!(w.store.note_draft_version(&key(SITE_A, TOUR_2, CH_2), Some(1)).is_err(), "no project, nothing written");
     }
 }

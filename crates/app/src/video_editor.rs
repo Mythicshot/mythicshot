@@ -4589,7 +4589,7 @@ mod tests {
         // The save of an update is handed no limit at all, so there is nothing it could measure:
         // the same save with one, as a new tour's, is what reports.
         let state = state_of(&ed);
-        let up = Published { tour_id: TOUR.into(), chapter_id: CH.into(), steps: 3, publish: None, stamped: None };
+        let up = Published { tour_id: TOUR.into(), chapter_id: CH.into(), steps: 3, publish: None, stamped: None, draft_version: None };
         let read = std::cell::Cell::new(0);
         let totals = |store: &Store| {
             read.set(read.get() + 1);
