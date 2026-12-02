@@ -1622,3 +1622,104 @@ fn your_own_server_signs_in_at_the_typed_address_only() {
     assert!(cloud.requests().is_empty(), "nothing went to the built-in address");
     assert!(!own.requests().is_empty());
 }
+
+// ---- 14. What Cancel may end at the site ----
+
+/// Let any end of a token the form started reach the stand-in, then say what reached it.
+fn ends_after(s: &Stub, f: &AddFlow) -> Vec<Option<String>> {
+    wait_flow_ended(f);
+    std::thread::sleep(Duration::from_millis(100));
+    ends(s)
+}
+
+#[test]
+fn cancel_never_removes_or_ends_a_profile_this_form_did_not_create() {
+    // A saved profile with a working connection, and a form that (however it got there) holds
+    // it in its saved step: Cancel only closes the form.
+    let s = abandoning_site("acc-new", 204);
+    let shelf = shelf_with_pc(&s, State::Ready);
+    let (book, keys) = (shelf.book(), shelf.keys());
+    let mut f = flow(&shelf, Purpose::New, &s.base);
+    f.step = Step::Saved { id: "pc".into(), name: "customer1 test".into() };
+    f.cancel();
+    settle(&mut f);
+    assert!(f.is_finished());
+    assert_eq!((shelf.book(), shelf.keys()), (book, keys), "the profile and its token are as they were");
+    assert!(ends_after(&s, &f).is_empty(), "nothing was ended at the site");
+    assert!(shelf.writes().is_empty());
+}
+
+#[test]
+fn a_profile_saved_by_an_earlier_form_is_never_removed_by_a_reopened_one() {
+    let s = abandoning_site("acc-new", 204);
+    let shelf = shelf_with_pc(&s, State::Ready);
+    let mut first = flow(&shelf, Purpose::New, &s.base);
+    sign_in(&mut first);
+    settle(&mut first);
+    let Step::Saved { id, name } = first.step() else { panic!("not saved") };
+    let (id, name) = (id.clone(), name.clone());
+    first.save();
+    settle(&mut first);
+    assert!(first.is_finished());
+    // The finished form's Cancel does nothing any more.
+    first.cancel();
+    settle(&mut first);
+    let (book, keys) = (shelf.book(), shelf.keys());
+    // The form opened again, holding that profile: Cancel leaves it alone.
+    let mut again = flow(&shelf, Purpose::New, &s.base);
+    again.step = Step::Saved { id: id.clone(), name };
+    again.cancel();
+    settle(&mut again);
+    assert!(again.is_finished());
+    assert_eq!((shelf.book(), shelf.keys()), (book, keys));
+    assert!(shelf.book().get(&id).is_some());
+    assert!(ends_after(&s, &first).is_empty() && ends_after(&s, &again).is_empty(), "{:?}", ends(&s));
+}
+
+#[test]
+fn cancel_of_sign_in_again_leaves_the_existing_profile_and_its_connection_exactly_as_before() {
+    // The same account: Cancel at the confirmation.
+    let s = abandoning_site("acc-c", 204);
+    let shelf = shelf_with_pc(&s, State::Ready);
+    let (book, keys) = (shelf.book(), shelf.keys());
+    let mut f = flow(&shelf, Purpose::Renew("pc".into()), &s.base);
+    sign_in(&mut f);
+    assert!(matches!(f.step(), Step::Renew { .. }));
+    f.cancel();
+    settle(&mut f);
+    assert_eq!((shelf.book(), shelf.keys()), (book.clone(), keys.clone()));
+    // Only the new, unkept connection is ended; the profile's own token never is.
+    assert!(!ends_after(&s, &f).contains(&bearer(TOKEN_B)), "{:?}", ends(&s));
+    // Another account came back from "Sign in again" and was saved as a profile of its own:
+    // Cancel takes only that one away, and only its own new token is ended.
+    let s = abandoning_site("acc-other", 204);
+    let shelf = shelf_with_pc(&s, State::Ready);
+    let (book, keys) = (shelf.book(), shelf.keys());
+    let mut f = flow(&shelf, Purpose::Renew("pc".into()), &s.base);
+    sign_in(&mut f);
+    settle(&mut f);
+    assert!(matches!(f.step(), Step::Saved { .. }) && shelf.book().list.len() == 2);
+    f.cancel();
+    settle(&mut f);
+    assert_eq!((shelf.book(), shelf.keys()), (book, keys), "the existing profile, its token and the active one are as before");
+    assert_eq!(ends_after(&s, &f), vec![bearer(NEW_TOKEN)]);
+}
+
+#[test]
+fn cancel_leaves_a_created_profile_whose_token_changed_meanwhile() {
+    let s = abandoning_site("acc-new", 204);
+    let shelf = shelf_with_pc(&s, State::Ready);
+    let mut f = flow(&shelf, Purpose::New, &s.base);
+    sign_in(&mut f);
+    settle(&mut f);
+    let Step::Saved { id, .. } = f.step() else { panic!("not saved") };
+    let id = id.clone();
+    // Meanwhile the profile got another token (signed in again elsewhere in the app).
+    lock(&shelf.inner).1.entries.borrow_mut().insert(publish::profile_key(&id), TOKEN_A.to_string());
+    f.cancel();
+    settle(&mut f);
+    assert!(f.is_finished());
+    assert!(shelf.book().get(&id).is_some(), "not the connection this form made: left alone");
+    assert!(shelf.keys().contains(&(publish::profile_key(&id), TOKEN_A.to_string())));
+    assert!(ends_after(&s, &f).is_empty(), "{:?}", ends(&s));
+}
