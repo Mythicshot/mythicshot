@@ -518,7 +518,7 @@ fn save_profile_stores_the_token_confirms_it_and_only_then_adds_the_profile() {
     // An empty name is the default one.
     let id2 = save_new(&mut b, &store, Candidate::for_test("https://app.mythicshot.com", None, "customer1", TOKEN_B), "").unwrap();
     assert_ne!(id, id2);
-    assert_eq!(b.get(&id2).unwrap().name, "customer1 · mythicshot.com");
+    assert_eq!(b.get(&id2).unwrap().name, "customer1 · Cloud");
 }
 
 #[test]
@@ -680,13 +680,13 @@ fn two_profiles_that_turn_out_to_be_one_account_stay_two_and_keep_their_own_tour
 
 #[test]
 fn a_default_name_is_the_workspace_and_the_site() {
-    assert_eq!(default_name("customer1", "https://app.mythicshot.com"), "customer1 · mythicshot.com");
+    assert_eq!(default_name("customer1", "https://app.mythicshot.com"), "customer1 · Cloud");
     assert_eq!(default_name("Acme", "https://www.acme.com/tours/"), "Acme · acme.com");
     assert_eq!(default_name("Sandbox", "http://localhost:3000"), "Sandbox · localhost:3000");
     assert_eq!(default_name("Me", "https://app.io"), "Me · app.io");
     assert_eq!(clean_name(&"x".repeat(100)).chars().count(), NAME_MAX);
     assert_eq!(clean_name(" a\u{202e}b\n "), "ab");
-    assert_eq!(profile("p1", "n", "https://app.mythicshot.com", None, Some("robin's workspace")).detail(), "robin's workspace · app.mythicshot.com");
+    assert_eq!(profile("p1", "n", "https://app.mythicshot.com", None, Some("robin's workspace")).detail(), "robin's workspace · Cloud");
     assert_eq!(profile("p1", "n", "http://localhost:3000", None, None).detail(), "localhost:3000");
 }
 
@@ -1218,4 +1218,49 @@ fn two_accounts_on_the_same_site_address_are_told_apart_by_account_and_workspace
     // A name the person typed is kept as typed, even when another profile has it.
     let z = save_new(&mut b, &store, Candidate { account: Some("third".into()), ..Candidate::with_ids(SITE, "Shared", WS_ID, "acc-3", TOKEN_A) }, &px.name).unwrap();
     assert_eq!(b.get(&z).unwrap().name, px.name);
+}
+
+// ---- 13. Mythicshot Cloud ----
+
+#[test]
+fn the_built_in_hosted_address_is_one_constant_and_only_it_is_cloud() {
+    assert_eq!(CLOUD_SERVER, "https://app.mythicshot.com");
+    for cloud in ["https://app.mythicshot.com", "https://app.mythicshot.com/", "https://APP.Mythicshot.com"] {
+        assert!(is_cloud(cloud), "{cloud}");
+    }
+    for own in ["https://tours.mythicshot.com", "https://app.mythicshot.com.example.test", "https://mythicshot.com", "https://app.mythicshot.com/demo", "http://localhost:3000", "", "not an address"] {
+        assert!(!is_cloud(own), "{own}");
+    }
+}
+
+#[test]
+fn a_profile_on_the_hosted_address_is_labelled_cloud_and_a_self_hosted_one_keeps_its_address() {
+    // Default names follow the same rule.
+    assert_eq!(default_name("customer1", CLOUD_SERVER), "customer1 · Cloud");
+    assert_eq!(default_name("Acme", "https://tours.acme.com"), "Acme · tours.acme.com");
+    assert_eq!(profile("pc", "n", CLOUD_SERVER, None, Some("Robin")).detail(), "Robin · Cloud");
+    assert_eq!(profile("pc", "n", CLOUD_SERVER, None, None).detail(), "Cloud");
+    assert_eq!(profile("pc", "n", "https://tours.acme.com", Some("billing"), Some("Acme")).detail(), "billing · Acme · tours.acme.com");
+    // The Workspace page's site row.
+    assert_eq!(site_display(CLOUD_SERVER), "Mythicshot Cloud");
+    assert_eq!(site_display("https://tours.example.com/demo/"), "tours.example.com/demo");
+}
+
+#[test]
+fn a_saved_profile_on_the_hosted_address_shows_as_cloud_with_its_stored_data_and_name_untouched() {
+    // As an earlier version saved it: a default name of that time, and a name the person typed.
+    let old = Profile { named: true, ..profile("pa", "Robin · mythicshot.com", "https://app.mythicshot.com", None, Some("Robin")) };
+    let typed = profile("pb", "My own name", "https://app.mythicshot.com/", None, Some("Robin"));
+    let mut settings = Settings::default();
+    book(vec![old.clone(), typed.clone()], "pa").write_to(&mut settings);
+    let text = serde_json::to_string(&settings.profiles).unwrap();
+    let back = Book::of(&settings);
+    assert_eq!(back.list, vec![old.clone(), typed.clone()], "nothing stored is changed");
+    assert!(!text.contains("Cloud"), "the label is never stored: {text}");
+    assert_eq!((back.list[0].name.as_str(), back.list[0].detail()), ("Robin · mythicshot.com", "Robin · Cloud".to_string()));
+    assert_eq!((back.list[1].name.as_str(), back.list[1].detail()), ("My own name", "Robin · Cloud".to_string()));
+    // A check that passes names the workspace again and leaves a chosen name alone.
+    let mut b = back.clone();
+    note_check(&mut b, "pb", "https://app.mythicshot.com", &ws("Robin", None, None));
+    assert_eq!(b.get("pb").unwrap().name, "My own name");
 }

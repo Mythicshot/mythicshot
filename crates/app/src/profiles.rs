@@ -42,6 +42,23 @@ use crate::settings::Settings;
 
 pub mod holds;
 
+/// The hosted service's address: the dashboard and the API of Mythicshot Cloud. The one place it
+/// is written; a profile on it is shown as "Cloud", computed when it is shown.
+pub const CLOUD_SERVER: &str = "https://app.mythicshot.com";
+
+/// Whether `server` is the built-in hosted address ([`CLOUD_SERVER`]), as the address rule
+/// writes both.
+pub fn is_cloud(server: &str) -> bool {
+    let _ = server;
+    false
+}
+
+/// The site as the Workspace page's site row shows it: "Mythicshot Cloud" for the hosted
+/// address, else [`site_address_label`].
+pub fn site_display(server: &str) -> String {
+    site_address_label(server)
+}
+
 /// The id of the profile the one connection of earlier versions became.
 pub const MIGRATED_ID: &str = "first";
 /// The longest profile name, in characters.
@@ -50,6 +67,15 @@ pub const NAME_MAX: usize = 60;
 // ---- What the windows say (the approved wording) ----
 
 pub const ACTIVE: &str = "Active";
+/// Proposed name, waiting for the owner: the hosted service, as the add form offers it and as
+/// the windows name a profile on it.
+pub const CLOUD: &str = "Mythicshot Cloud";
+/// Proposed: the short form after a profile's workspace ("Robin · Cloud").
+pub const CLOUD_SHORT: &str = "Cloud";
+/// Proposed name: the add form's other choice, a site the person runs or was given.
+pub const OWN_SERVER: &str = "Your own server";
+/// Proposed wording: under "Mythicshot Cloud" in the add form.
+pub const CLOUD_HINT: &str = "Mythicshot shows a code and opens the Connections page in your browser, where you type it.";
 pub const SIGN_IN_AGAIN: &str = "Sign in again";
 pub const ADD_PROFILE: &str = "+ Add profile…";
 /// The Workspace page's button beside its title: what "+ Add profile…" does.

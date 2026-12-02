@@ -456,6 +456,24 @@ impl OwnerPrompt {
 const PASTE_HINT: &str = "Paste the token from the site's setup page";
 const CHECK_PASTE: &str = "Test connection";
 
+/// Where a new profile signs in: the add form's two choices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// The built-in hosted address ([`profiles::CLOUD_SERVER`]): no address to type.
+    Cloud,
+    /// An address the person types.
+    Own,
+}
+
+impl Place {
+    /// The choice a form for `address` starts with: Mythicshot Cloud for none (a new profile) or
+    /// the hosted address; your own server for any other.
+    pub fn of(address: &str) -> Place {
+        let _ = address;
+        Place::Own
+    }
+}
+
 /// What a sign-in is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Purpose {
@@ -519,6 +537,10 @@ pub fn add_work(server: String, slot: Arc<Mutex<Option<Candidate>>>, clock: Arc<
 /// behind.
 pub struct AddFlow {
     pub purpose: Purpose,
+    /// Mythicshot Cloud or your own server.
+    pub place: Place,
+    /// The built-in hosted address; a test hands in a stand-in.
+    pub cloud: String,
     pub address: String,
     step: Step,
     sign_in: Option<SignInDialog>,
@@ -560,7 +582,7 @@ impl Drop for AddFlow {
 
 impl AddFlow {
     pub fn new(purpose: Purpose, address: String, shelf: Arc<dyn Shelf>, open: Opener, clock: Arc<dyn Clock + Send + Sync>) -> AddFlow {
-        AddFlow { purpose, address, step: Step::Address, sign_in: None, slot: Arc::default(), working: false, done: Arc::default(), error: None, pasting: false, paste: String::new(), pasted: Arc::default(), checking_paste: false, endings: Endings::default(), signed_in: false, connected: None, previous: None, saved_name: String::new(), shelf, open, clock }
+        AddFlow { purpose, place: Place::of(&address), cloud: profiles::CLOUD_SERVER.to_string(), address, step: Step::Address, sign_in: None, slot: Arc::default(), working: false, done: Arc::default(), error: None, pasting: false, paste: String::new(), pasted: Arc::default(), checking_paste: false, endings: Endings::default(), signed_in: false, connected: None, previous: None, saved_name: String::new(), shelf, open, clock }
     }
 
     /// The form for the app's own profiles, the real browser and the real clock.

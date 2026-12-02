@@ -315,6 +315,7 @@ fn a_good_sign_in_is_saved_at_once_as_the_active_profile_without_save_profile() 
     let before = Book { legacy: None, list: vec![profile("pa", "Cowfee Raid Tools · tours.example.com", "https://tours.example.com", Some("alex"), Some("Cowfee Raid Tools"), State::Ready)], active: Some("pa".into()) };
     let shelf = TestShelf::with(before, FakeKeys::with(&[("profile-pa", TOKEN_A)]));
     let mut f = flow(&shelf, Purpose::New, "");
+    f.place = Place::Own;
     assert!(!f.can_sign_in() && !f.can_save(), "nothing to sign in to yet");
     for bad in ["tours.example.com", "http://tours.example.com", "https://tours.example.com/?x"] {
         f.address = bad.into();
@@ -1526,6 +1527,7 @@ fn cancel_after_the_save_at_a_site_that_cannot_end_the_connection_says_so() {
     let mut panel = Panel::with(make_shelf, make);
     panel.add();
     let Mode::Add(f) = &mut panel.mode else { panic!("no form") };
+    f.place = Place::Own;
     f.address = s.base.clone();
     sign_in(f);
     settle(f);
@@ -1541,4 +1543,82 @@ fn cancel_after_the_save_at_a_site_that_cannot_end_the_connection_says_so() {
     }
     assert_eq!(panel.notices(), [profiles::not_ended(&name)]);
     assert_eq!(shelf.book().list.len(), 1);
+}
+
+// ---- 13. Mythicshot Cloud ----
+
+/// A form whose built-in hosted address is `cloud` (a stand-in: a test never reaches the real
+/// one), with a browser that only records what it was asked to open.
+fn cloud_flow(shelf: &Arc<TestShelf>, cloud: &str, opened: &Arc<Mutex<Vec<String>>>) -> AddFlow {
+    let record = opened.clone();
+    let dyn_shelf: Arc<dyn Shelf> = shelf.clone();
+    let mut f = AddFlow::new(Purpose::New, String::new(), dyn_shelf, Arc::new(move |url: &str| { lock(&record).push(url.to_string()); Ok(()) }), Arc::new(FakeClock::default()));
+    f.cloud = cloud.to_string();
+    f
+}
+
+#[test]
+fn adding_a_profile_offers_mythicshot_cloud_first_and_your_own_server_with_the_address_field() {
+    let shelf = TestShelf::with(Book::default(), FakeKeys::default());
+    let mut f = flow(&shelf, Purpose::New, "");
+    assert_eq!(f.place, Place::Cloud, "Mythicshot Cloud is chosen to begin with");
+    assert_eq!(f.cloud, profiles::CLOUD_SERVER);
+    assert!(f.can_sign_in(), "no address to type for Mythicshot Cloud");
+    let texts = form_texts(&mut f);
+    let cloud = texts.iter().position(|t| t == profiles::CLOUD).expect("Mythicshot Cloud");
+    let own = texts.iter().position(|t| t == profiles::OWN_SERVER).expect("Your own server");
+    assert!(cloud < own, "{texts:?}");
+    assert!(!texts.iter().any(|t| t == profiles::SITE_ADDRESS), "no address field for Mythicshot Cloud: {texts:?}");
+    assert!(texts.iter().any(|t| t == profiles::CLOUD_HINT), "{texts:?}");
+    f.place = Place::Own;
+    let texts = form_texts(&mut f);
+    assert!(texts.iter().any(|t| t == profiles::SITE_ADDRESS), "the address field as before: {texts:?}");
+    assert!(!f.can_sign_in(), "an address is needed again");
+    // Sign in again keeps to the profile's own address: a self-hosted one is never Cloud.
+    let g = flow(&shelf, Purpose::Renew("px".into()), "https://tours.example.com");
+    assert_eq!(g.place, Place::Own);
+    let h = flow(&shelf, Purpose::Renew("px".into()), profiles::CLOUD_SERVER);
+    assert_eq!(h.place, Place::Cloud);
+}
+
+#[test]
+fn mythicshot_cloud_signs_in_at_the_built_in_address_only_and_shows_the_code_with_the_page_button() {
+    let cloud = working_site();
+    let own = working_site();
+    let shelf = TestShelf::with(Book::default(), FakeKeys::default());
+    let opened: Arc<Mutex<Vec<String>>> = Arc::default();
+    let mut f = cloud_flow(&shelf, &cloud.base, &opened);
+    f.address = own.base.clone();
+    f.begin_sign_in();
+    assert_eq!(f.sign_in_dialog().map(|d| d.server().to_string()), Some(cloud.base.clone()), "straight to the code, at the built-in address");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while f.is_signing_in() {
+        assert!(Instant::now() < deadline, "the sign-in did not end");
+        f.poll_sign_in();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    settle(&mut f);
+    assert!(matches!(f.step(), Step::Saved { .. }));
+    assert_eq!(shelf.book().active().map(|p| p.server.clone()), Some(cloud.base.clone()));
+    assert!(own.requests().is_empty(), "nothing went to the address in the hidden field");
+    assert!(!cloud.requests().is_empty());
+    // The page the code is typed into was opened through the app's own opener, and nothing else.
+    assert_eq!(*lock(&opened), vec![format!("{}/connections", cloud.base)]);
+}
+
+#[test]
+fn your_own_server_signs_in_at_the_typed_address_only() {
+    let cloud = working_site();
+    let own = working_site();
+    let shelf = TestShelf::with(Book::default(), FakeKeys::default());
+    let opened: Arc<Mutex<Vec<String>>> = Arc::default();
+    let mut f = cloud_flow(&shelf, &cloud.base, &opened);
+    f.place = Place::Own;
+    f.address = own.base.clone();
+    sign_in(&mut f);
+    settle(&mut f);
+    assert!(matches!(f.step(), Step::Saved { .. }));
+    assert_eq!(shelf.book().active().map(|p| p.server.clone()), Some(own.base.clone()));
+    assert!(cloud.requests().is_empty(), "nothing went to the built-in address");
+    assert!(!own.requests().is_empty());
 }

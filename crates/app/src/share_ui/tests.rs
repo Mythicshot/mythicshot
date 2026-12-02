@@ -1303,3 +1303,15 @@ fn a_switch_since_the_last_publish_is_said_in_the_window() {
         assert!(!d.view().lines.contains(&notice));
     });
 }
+
+// ---- Mythicshot Cloud ----
+
+#[test]
+fn the_destination_on_the_hosted_address_is_mythicshot_cloud() {
+    let cloud = crate::profiles::CLOUD_SERVER;
+    assert_eq!(to_line(Some("Acme"), cloud).as_deref(), Some("To Acme on Mythicshot Cloud"));
+    assert_eq!(to_line(None, cloud).as_deref(), Some("To Mythicshot Cloud"));
+    assert_eq!(destination_line(Some("Acme"), cloud, Some("robin")).as_deref(), Some("To Acme on Mythicshot Cloud, signed in as robin"));
+    // A self-hosted site keeps its address.
+    assert_eq!(to_line(Some("Acme"), SERVER).as_deref(), Some("To Acme at tours.example.com"));
+}
